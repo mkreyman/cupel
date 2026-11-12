@@ -30,11 +30,12 @@ external APIs name the package and version (e.g. `opentelemetry 1.7.0, :otel_exp
 | 1.15 | `Sightline.Scorers.Judge`: an LLM-judge scorer over a host-supplied function | 1.14 |
 | 1.16 | Datasets screen and "Add to dataset" on the trace detail screen | 1.12, 1.13 |
 | 1.17 | Experiments screen: list, results, two experiments side by side | 1.14, 1.10 |
+| 1.18 | Crash isolation: a fault in Sightline stops recording, never the host (release 1) | 1.1, 1.5, 1.6, 1.7 |
 
 Each story's `dependencies` field is the authority; this table mirrors it. No story waits on an
 event outside this epic.
 
-**Releases.** Release 1 (traces) is 1.1-1.12 on `epic/sightline-r1`. Release 2 (evals) is
+**Releases.** Release 1 (traces) is 1.1-1.12 and 1.18 on `epic/sightline-r1`. Release 2 (evals) is
 1.13-1.17 on `epic/sightline-r2`, cut from master after release 1 merges.
 
 **Hub files**
@@ -64,7 +65,7 @@ merges, so the lanes are planned per release:
 |---|---|---|---|
 | 1 | A: store | 1.1, 1.2, 1.3, 1.5, 1.6, 1.8 | 1.5 on 1.4 |
 | 1 | B: redaction, retention, screens | 1.4, 1.9, 1.11, 1.12 | 1.4 on 1.1; 1.9 on 1.2; 1.11 on 1.3 and 1.10 |
-| 1 | C: dashboard, OpenTelemetry | 1.10, 1.7 | 1.10 on 1.1; 1.7 on 1.5 |
+| 1 | C: dashboard, OpenTelemetry, crash isolation | 1.10, 1.7, 1.18 | 1.10 on 1.1; 1.7 on 1.5; 1.18 on 1.6 |
 | 2 | A: evals | 1.13, 1.14, 1.15 | none |
 | 2 | B: eval screens | 1.16, 1.17 | 1.16 on 1.13; 1.17 on 1.14 |
 
@@ -112,7 +113,7 @@ How the lanes share one branch:
 | resolver | `Sightline.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Sightline.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/sightline/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
-| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]` |
+| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]`, `[:sightline, :internal_error]`, `[:sightline, :supervisor, :down]` (1.18) |
 | test helpers | `Sightline.Test.Repo`, `Sightline.Test.FailingRepo` (1.3), `Sightline.DataCase`, `Sightline.ConnCase`, `Sightline.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
 | demo host | `dev.exs`, run with `mix dev`: a Phoenix endpoint on port 4040 with the dashboard at `/sightline` and seeded traces |
 | fixed strings | "No traces yet. Sightline records a trace the first time your app calls `Sightline.trace/3` or an instrumented LLM client." (1.11); "This trace has no spans, or they were pruned." (1.12); "Sightline needs a resolver before it can show this page." (1.10); "You do not have access to Sightline. Ask whoever runs this app to grant it." (1.10); "Sightline could not reach the database. Try again in a moment." (1.11) |
@@ -208,7 +209,14 @@ and a review finding against one is fixed in the story that broke it.
    `Sightline.Datasets`, `Sightline.Evals` and `Sightline.OpenTelemetry.Exporter` is
    `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
-6. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are
+6. **Let it crash inside, never into the host.** Sightline is a `:temporary` subtree with its own
+   bounded restart intensity, so it can neither restart-loop inside the host's supervisor nor
+   spend the host's intensity; when it gives up, every entry point drops spans and returns. No
+   public function raises because of Sightline's own code (only the host's own exception leaves
+   `trace/3` and `span/3`). Mailbox, buffer and per-field bytes are all bounded, so it cannot
+   exhaust the host's memory. Inside, a crashed writer, pruner or eval task is simply restarted
+   or recorded as an error. US-1.18 owns this; every other story keeps to it.
+7. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are
    `:telemetry` events the host can attach to; `Logger` is used only for the two configuration
    warnings (no redactor, unpriced model), each logged once.
 
