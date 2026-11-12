@@ -43,12 +43,12 @@ event outside this epic.
 | hub file | owner story | other stories that edit it |
 |---|---|---|
 | `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`) |
-| `lib/sightline/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14 (each adds its keys) |
-| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9 |
+| `lib/sightline/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18 (each adds its keys) |
+| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the rescue boundary) |
 | `lib/sightline/migration.ex` | 1.2 | 1.13 (version 2) |
 | `lib/sightline/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter) |
 | `lib/sightline/web/load.ex` | 1.11 | 1.12 (the `:timeout_message` option), 1.16, 1.17 (callers) |
-| `lib/sightline/writer.ex` | 1.5 | 1.8 (the cost step) |
+| `lib/sightline/writer.ex` | 1.5 | 1.8 (the cost step), 1.18 (size checks, truncation after redaction) |
 | `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
 | `lib/sightline/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
 | `lib/sightline/web/layout.ex` (navigation) | 1.10 | 1.16, 1.17 |
@@ -57,7 +57,7 @@ event outside this epic.
 
 ## Lanes
 
-From `scripts/lane_plan.py` over all 17 stories: serial 5.35M tokens, critical path 2.13M
+From `scripts/lane_plan.py` over all 18 stories: serial 5.65M tokens, critical path 2.13M
 (1.1, 1.2, 1.3, 1.13, 1.14, 1.17), reached with 4 lanes. Release 2 is cut only after release 1
 merges, so the lanes are planned per release:
 
@@ -209,12 +209,13 @@ and a review finding against one is fixed in the story that broke it.
    `Sightline.Datasets`, `Sightline.Evals` and `Sightline.OpenTelemetry.Exporter` is
    `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
-6. **Let it crash inside, never into the host.** Sightline is a `:temporary` subtree with its own
-   bounded restart intensity, so it can neither restart-loop inside the host's supervisor nor
-   spend the host's intensity; when it gives up, every entry point drops spans and returns. No
-   public function raises because of Sightline's own code (only the host's own exception leaves
-   `trace/3` and `span/3`). Mailbox, buffer and per-field bytes are all bounded, so it cannot
-   exhaust the host's memory. Inside, a crashed writer, pruner or eval task is simply restarted
+6. **Let it crash inside, never into the host.** Sightline is a `:transient` subtree with its own
+   bounded restart intensity; giving up exits with `:shutdown`, so it neither restart-loops inside
+   the host's supervisor nor spends the host's intensity, and every entry point then drops spans
+   and returns until the host calls `Supervisor.restart_child/2`. No public function raises
+   because of Sightline's own code (only the host's own exception leaves `trace/3` and
+   `span/3`). Span size, the writer's mailbox and memory, and each stored field are bounded, so it
+   cannot exhaust the host's memory; truncation runs after redaction, never before. Inside, a crashed writer, pruner or eval task is simply restarted
    or recorded as an error. US-1.18 owns this; every other story keeps to it.
 7. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are
    `:telemetry` events the host can attach to; `Logger` is used only for the two configuration
