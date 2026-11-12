@@ -1,0 +1,11 @@
+/_build/
+/cover/
+/deps/
+/doc/
+/.fetch
+erl_crash.dump
+*.ez
+sightline-*.tar
+/tmp/
+/priv/static/assets/*.map
+.elixir_ls/
