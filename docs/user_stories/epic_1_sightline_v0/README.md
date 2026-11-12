@@ -44,11 +44,12 @@ event outside this epic.
 |---|---|---|
 | `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`) |
 | `lib/sightline/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18 (each adds its keys) |
-| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the rescue boundary) |
+| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the Guardian tree, the rescue boundary) |
 | `lib/sightline/migration.ex` | 1.2 | 1.13 (version 2) |
 | `lib/sightline/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter) |
 | `lib/sightline/web/load.ex` | 1.11 | 1.12 (the `:timeout_message` option), 1.16, 1.17 (callers) |
 | `lib/sightline/writer.ex` | 1.5 | 1.8 (the cost step), 1.18 (size checks, truncation after redaction) |
+| `lib/sightline/backoff.ex` | 1.5 | 1.18 (the Guardian's restart delay) |
 | `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
 | `lib/sightline/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
 | `lib/sightline/web/layout.ex` (navigation) | 1.10 | 1.16, 1.17 |
@@ -113,7 +114,7 @@ How the lanes share one branch:
 | resolver | `Sightline.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Sightline.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/sightline/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
-| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]`, `[:sightline, :internal_error]`, `[:sightline, :supervisor, :down]` (1.18) |
+| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]`, `[:sightline, :internal_error]`, `[:sightline, :tree, :down]`, `[:sightline, :tree, :up]` (1.18) |
 | test helpers | `Sightline.Test.Repo`, `Sightline.Test.FailingRepo` (1.3), `Sightline.DataCase`, `Sightline.ConnCase`, `Sightline.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
 | demo host | `dev.exs`, run with `mix dev`: a Phoenix endpoint on port 4040 with the dashboard at `/sightline` and seeded traces |
 | fixed strings | "No traces yet. Sightline records a trace the first time your app calls `Sightline.trace/3` or an instrumented LLM client." (1.11); "This trace has no spans, or they were pruned." (1.12); "Sightline needs a resolver before it can show this page." (1.10); "You do not have access to Sightline. Ask whoever runs this app to grant it." (1.10); "Sightline could not reach the database. Try again in a moment." (1.11) |
@@ -121,8 +122,8 @@ How the lanes share one branch:
 ## Failure design
 
 1. **What happens during a partition?** Sightline's only remote is the host's Postgres. The
-   writer keeps its buffer while the database is unreachable, retries with backoff (1 s doubling
-   to 30 s), and past the bound drops the oldest spans, counting them in
+   writer keeps its buffer while the database is unreachable, retries with jittered backoff
+   (0.5-1 s doubling to 15-30 s, `Sightline.Backoff`), and past the bound drops the oldest spans, counting them in
    `[:sightline, :writer, :dropped]`. The host's process only sends a message; it never waits on,
    or fails because of, Sightline. The dashboard shows the database error as a flash and keeps
    the last page it loaded.
@@ -209,10 +210,13 @@ and a review finding against one is fixed in the story that broke it.
    `Sightline.Datasets`, `Sightline.Evals` and `Sightline.OpenTelemetry.Exporter` is
    `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
-6. **Let it crash inside, never into the host.** Sightline is a `:transient` subtree with its own
-   bounded restart intensity; giving up exits with `:shutdown`, so it neither restart-loops inside
-   the host's supervisor nor spends the host's intensity, and every entry point then drops spans
-   and returns until the host calls `Supervisor.restart_child/2`. No public function raises
+6. **Let it crash inside, never into the host.** Sightline's work tree (writer, pruner)
+   restarts at most 3 times in 5 s; past that it exits, and `Sightline.Guardian` restarts it
+   after a jittered exponential delay (1 s doubling to 5 min, reset after 60 s up), so it never
+   restart-loops inside the host's supervisor, never spends the host's intensity, and comes back
+   by itself. Meanwhile every entry point drops spans and returns. Every retry in Sightline,
+   database or restart, goes through `Sightline.Backoff` with jitter, so nodes never retry in
+   lock step. No public function raises
    because of Sightline's own code (only the host's own exception leaves `trace/3` and
    `span/3`). Span size, the writer's mailbox and memory, and each stored field are bounded, so it
    cannot exhaust the host's memory; truncation runs after redaction, never before. Inside, a crashed writer, pruner or eval task is simply restarted
