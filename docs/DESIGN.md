@@ -63,7 +63,7 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 |---|---|---|---|---|---|
 | `ecto_sql` | required | 3.14.0 | 2026-05-19 | 5.8M | the store |
 | `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
-| `phoenix_live_view` | required | 1.2.13 | 2026-11-10 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-11-10) |
+| `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
 | `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
 | `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Sightline calls it directly |
 | `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Sightline's own events |
@@ -81,7 +81,7 @@ Considered and dropped, because Sightline can do the job in a few dozen lines of
 | `req_llm`, `langchain`, `agent_obs` | integrations | none needed: they produce OpenTelemetry spans, which the exporter reads |
 | `tailwind`, `esbuild` at runtime | dashboard assets | assets are built when the package is released and shipped in `priv/static`; `esbuild` is a dev-only dependency |
 
-Dev and test only: `ex_doc`, `credo`, `dialyxir`, `esbuild`. None ship to the host.
+Dev and test only: `ex_doc`, `credo`, `dialyxir`, `esbuild`, `bandit` (the `mix dev` endpoint), `lazy_html` (`Phoenix.LiveViewTest` parses HTML with it). None ship to the host.
 
 A new runtime dependency needs the same check before it is added: released in the last
 12 months (or stable by design, said so here), widely used, and not something

@@ -41,14 +41,14 @@ event outside this epic.
 
 | hub file | owner story | other stories that edit it |
 |---|---|---|
-| `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild`) |
+| `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`) |
 | `lib/sightline/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14 (each adds its keys) |
-| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.5, 1.6, 1.9 |
+| `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9 |
 | `lib/sightline/migration.ex` | 1.2 | 1.13 (version 2) |
 | `lib/sightline/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter) |
 | `lib/sightline/writer.ex` | 1.5 | 1.8 (the cost step) |
-| `.github/workflows/ci.yml` | 1.1 | 1.10 (asset freshness, e2e setup) |
-| `lib/sightline/web/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
+| `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
+| `lib/sightline/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
 | `lib/sightline/web/layout.ex` (navigation) | 1.10 | 1.16, 1.17 |
 | `dev.exs` (the demo host) | 1.10 | 1.11, 1.12, 1.14, 1.16, 1.17 (seed data) |
 | `CHANGELOG.md` | 1.1 | every story |
@@ -105,7 +105,7 @@ How the lanes share one branch:
 | datasets | `Sightline.Datasets` (`lib/sightline/datasets.ex`), `get_dataset_by_name/3`; schemas `Sightline.Dataset` (`sightline_datasets`), `Sightline.Example` (`sightline_examples`, `unwrap/1`); migration version 2 creates all four eval tables |
 | evals | `Sightline.Evals` (`lib/sightline/evals.ex`), `summary/2`, `compare/3`, `Sightline.Evals.CLI` (the mix task's body); schemas `Sightline.Experiment` (`sightline_experiments`), `Sightline.Result` (`sightline_results`); `Sightline.Scorer` behaviour with `name/1`; `Sightline.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`; host eval modules implement `Sightline.Eval` (`dataset/0`, `task/1`, `scorers/0`, optional `task_version/0`); config keys `eval_concurrency` (4), `eval_timeout_ms` (60000) |
 | dashboard config | `:dashboard_query_timeout` (5000 ms), `:dashboard_store` (default `Sightline.Store`; tests use `Sightline.Test.ScriptedStore`) |
-| element ids (shared) | `nav-traces`, `nav-datasets` (1.16), `nav-experiments` (1.17), `flash-error`, `sightline-span-panel` (1.12) |
+| element ids (shared) | `sightline-nav-traces`, `sightline-nav-datasets` (1.16), `sightline-nav-experiments` (1.17), `flash-error`, `sightline-span-panel` (1.12) |
 | router macro | `Sightline.Router.sightline_dashboard(path, opts)` (`lib/sightline/router.ex`) |
 | resolver | `Sightline.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Sightline.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/sightline/web/live/`) |
