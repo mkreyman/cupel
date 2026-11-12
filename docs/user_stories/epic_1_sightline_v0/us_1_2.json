@@ -1,0 +1,55 @@
+{
+  "id": "US-1.2",
+  "title": "Versioned migration and the Sightline.Span schema",
+  "epic": {"id": "epic_1", "name": "Sightline v0 (traces, then evals)"},
+  "priority": "high",
+  "phase": "release_1_traces",
+  "story": {"as_a": "developer of a Phoenix application adding Sightline", "i_want_to": "generate one migration that calls Sightline.Migration.up(version: 1) and get the spans table in my own database", "so_that": "traces live next to my data, upgrade by adding a migration for the next version, and a deploy that re-runs the migration does not fail"},
+  "rationale": "Sightline stores spans in the host's Postgres, so it cannot own a migrations folder: the host generates a migration that calls Sightline.Migration, the way Oban's hosts call Oban.Migration. Versioning lets release 2 (US-1.13) add tables with up(version: 2). A deploy can re-run a migration after its work was done but before it was recorded, so every step must succeed a second time. The Span schema and its to_row/1 check are the one place a span map becomes a row, so the store (US-1.3) and the writer (US-1.5) cannot disagree on what a valid span is.",
+  "acceptance_criteria": [
+    {"id": "AC-1.2.1", "description": "Sightline.Migration.up(version: 1) creates table sightline_spans in the configured prefix with exactly the columns, types and nullability listed in technical_notes."},
+    {"id": "AC-1.2.2", "description": "A second row with the same (trace_id, span_id), inserted with ON CONFLICT (trace_id, span_id) DO NOTHING, leaves one row: the unique index sightline_spans_trace_id_span_id_index enforces it."},
+    {"id": "AC-1.2.3", "description": "After up(version: 1) the indexes sightline_spans_scope_started_at_index on (scope, started_at) and sightline_spans_started_at_index on (started_at) exist."},
+    {"id": "AC-1.2.4", "description": "Running up(version: 1) twice, and down(version: 1) twice after that, each succeeds, and the second up leaves the same columns and indexes as the first."},
+    {"id": "AC-1.2.5", "description": "Sightline.Migration.down(version: 1) drops sightline_spans and its indexes."},
+    {"id": "AC-1.2.6", "description": "Sightline.Migration.migrated_version(repo, prefix) returns 1 after up(version: 1) and 0 when sightline_spans does not exist; up records the version as the table comment."},
+    {"id": "AC-1.2.7", "description": "Sightline.Span.to_row(span_map) returns {:ok, row} with every insertable field for a span from Sightline.Fixtures.span/1, and {:error, {:invalid, field}} when trace_id, span_id or name is missing or blank, kind is not one of the seven OpenInference kinds, status is not :ok or :error, or started_at is not a DateTime."},
+    {"id": "AC-1.2.8", "description": "Sightline.Span.to_row/1 keeps a list or a binary as input or output (a messages list, a raw prompt string), and the row round-trips through the jsonb column unchanged."}
+  ],
+  "test_cases": [
+    {"id": "TC-1.2.1", "verifies": ["AC-1.2.1", "AC-1.2.3", "AC-1.2.6"], "name": "up(version: 1) builds the table, indexes and version comment in a throwaway prefix (DataCase)", "type": "integration", "preconditions": ["prefix = \"sl_mig_#{System.unique_integer([:positive])}\"", "the migration is run through Ecto.Migrator.up/4 with a test migration module calling Sightline.Migration.up(version: 1, prefix: prefix)"], "steps": ["read information_schema.columns for sightline_spans in prefix", "read pg_indexes for the table", "Sightline.Migration.migrated_version(Sightline.Test.Repo, prefix)"]},
+    {"id": "TC-1.2.2", "verifies": ["AC-1.2.2"], "name": "the unique index stores a re-sent span once (DataCase)", "type": "integration", "preconditions": ["row = elem(Span.to_row(Sightline.Fixtures.span(%{})), 1)"], "steps": ["Repo.insert_all(Span, [row], on_conflict: :nothing, conflict_target: [:trace_id, :span_id])", "repeat the same call", "Repo.aggregate(Span, :count)"]},
+    {"id": "TC-1.2.3", "verifies": ["AC-1.2.4", "AC-1.2.5"], "name": "up, up, down, down in a throwaway prefix (DataCase)", "type": "integration", "preconditions": ["prefix as in TC-1.2.1"], "steps": ["up(version: 1); snapshot columns and indexes", "up(version: 1); compare with the snapshot", "down(version: 1); assert the table is gone and migrated_version returns 0", "down(version: 1)"]},
+    {"id": "TC-1.2.4", "verifies": ["AC-1.2.7"], "name": "Span.to_row/1 accepts a fixture span and names each invalid field (unit)", "type": "unit", "preconditions": ["import Sightline.Fixtures"], "steps": ["Span.to_row(span(%{}))", "Span.to_row(span(%{kind: :foo}))", "Span.to_row(span(%{trace_id: \"\"}))", "Span.to_row(span(%{status: :weird}))", "Span.to_row(Map.delete(span(%{}), :started_at))"]},
+    {"id": "TC-1.2.5", "verifies": ["AC-1.2.8"], "name": "list and string payloads round-trip through jsonb (DataCase)", "type": "integration", "preconditions": ["span(%{input: [%{\"role\" => \"user\", \"content\" => \"hi\"}], output: \"plain text\"})"], "steps": ["insert the row", "Repo.get_by!(Span, span_id: span.span_id)"]}
+  ],
+  "technical_notes": [
+    "Created by this story: lib/sightline/migration.ex (Sightline.Migration), lib/sightline/migration/v1.ex (Sightline.Migration.V1, up/1 and down/1), lib/sightline/span.ex (Sightline.Span), lib/sightline/types/json.ex (Sightline.Types.JSON), test/support/migrations/20261112000000_sightline_v1.exs (calls up(version: 1) for the test repo, US-1.1's harness runs it).",
+    "Columns of sightline_spans: id bigserial primary key; trace_id text NOT NULL; span_id text NOT NULL; parent_span_id text NULL; scope text NULL; kind text NOT NULL; name text NOT NULL; model text NULL; provider text NULL; input jsonb NULL; output jsonb NULL; input_tokens integer NULL; output_tokens integer NULL; cost numeric(20,10) NULL; status text NOT NULL; error text NULL; started_at timestamptz NOT NULL; duration_us bigint NULL; attributes jsonb NOT NULL DEFAULT '{}'; inserted_at timestamptz NOT NULL DEFAULT now(). Field list from DESIGN.md \"The span record\".",
+    "Idempotent forms only (README Names: migration): create_if_not_exists table and indexes, execute \"CREATE SCHEMA IF NOT EXISTS\" when prefix is not public, drop_if_exists in down, COMMENT ON TABLE (naturally repeatable) for the version. ecto_sql 3.14.0: Ecto.Migration.create_if_not_exists/1, drop_if_exists/1, execute/1. Up and down are called from the host's def up / def down, never from change, because Ecto cannot reverse these forms inside change.",
+    "Sightline.Migration.up(opts): opts :version (default the current version, 1) and :prefix (default \"public\"); applies every version from migrated_version + 1 to :version; each version module is idempotent, so applying an already-applied version is harmless. down(opts) removes versions from the installed one down to and including :version. US-1.13 adds Sightline.Migration.V2 and bumps the current version.",
+    "Index choice: the unique (trace_id, span_id) index is also the trace_id lookup index (leading column), so no separate trace_id index is created. (scope, started_at) serves the scoped trace list (US-1.3); (started_at) serves the unscoped list and the pruner's age scan (US-1.9).",
+    "Sightline.Span: Ecto.Schema, schema \"sightline_spans\"; kind is Ecto.Enum [:llm, :tool, :agent, :chain, :retriever, :embedding, :other]; status is Ecto.Enum [:ok, :error]; input, output and attributes use Sightline.Types.JSON; cost :decimal; started_at and inserted_at :utc_datetime_usec. Sightline.Types.JSON is an Ecto.Type with type :map whose cast/dump/load pass any JSON-encodable term (map, list, binary, number, boolean, nil) through, so a messages list or a raw string stores as jsonb (postgrex 0.22.4 encodes jsonb with Jason).",
+    "Span.to_row/1 validates in plain Elixir (no changeset): required binaries non-blank, kind and status in the enum lists, started_at a DateTime truncated to microseconds, token counts nil or non-negative integers; it returns a map of the insertable fields (all but id and inserted_at). Unknown keys in the span map are ignored. It is the only place a span map becomes a row (US-1.3 calls it).",
+    "Migration tests run in a fresh prefix per test inside the sandbox transaction (Postgres DDL is transactional, so the rollback removes it). Whether Ecto.Migrator.up/4 runs inside a sandboxed connection is UNGROUNDED; if it cannot, the migration tests call the V1 functions through Ecto.Migration.Runner in one async: false module, which still writes no global state."
+  ],
+  "dependencies": [
+    "US-1.1"
+  ],
+  "non_goals": [
+    "Reading and writing spans (insert_all, list_traces, get_trace): US-1.3.",
+    "Datasets, examples, experiments and results tables (migration version 2): US-1.13.",
+    "A mix task that generates the host's migration file: the README install snippet shows the three lines by hand."
+  ],
+  "failure_modes": {"partition": "n/a: the migration runs inside the host's own mix ecto.migrate or release migrate step, against the one database it migrates; Sightline adds no remote.", "state": "AC-1.2.6: the installed version lives in the table comment in the host's database, so any node reading migrated_version/2 gets the same answer after a deploy or restart.", "retry": "AC-1.2.4: every step is idempotent, so a migration re-run after a dropped connection that already applied it succeeds; AC-1.2.2: a re-sent span is stored once.", "slow": "AC-1.2.3: the (scope, started_at) and (started_at) indexes keep the list and pruner reads of later stories bounded as the table grows.", "reach": "n/a: no process; the migration runs where the host runs its migrations."},
+  "definition_of_done": [
+    "On a scratch database, mix ecto.migrate with the test migration, then psql \\d sightline_spans shows the columns of technical_notes, the unique index and the two indexes, and obj_description on the table returns '1'.",
+    "Running the same migration a second time after DELETE FROM schema_migrations exits 0."
+  ],
+  "defaults": [
+    "scope is nullable: a span with no scope is shown to a viewer whose resolver returns :all and never to one restricted to a list (owner may change).",
+    "cost numeric(20,10) (owner may change)."
+  ],
+  "expected_size": {"insertions": 260, "files": 5},
+  "estimated_tokens": 300000
+}

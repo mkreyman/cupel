@@ -1,0 +1,54 @@
+{
+  "id": "US-1.8",
+  "title": "Sightline.Cost: price table and cost on each LLM span",
+  "epic": {"id": "epic_1", "name": "Sightline v0"},
+  "priority": "medium",
+  "phase": "release_1_traces",
+  "story": {"as_a": "developer of a host application paying for LLM calls", "i_want_to": "configure a price per model and see the cost of every LLM span", "so_that": "I can tell which request, prompt or model is expensive without exporting usage to a spreadsheet"},
+  "rationale": "Token counts arrive on spans from every ingest path, but a count is not what a developer acts on; a dollar figure is. Prices change every few months and differ per contract, so DESIGN.md (What it is made of, 5) has Sightline ship no prices and multiply by a table the host configures. An unpriced model must show a blank cost and say why once, never a zero that reads as free.",
+  "acceptance_criteria": [
+    {"id": "AC-1.8.1", "description": "Sightline.Cost.compute(span_map, prices) returns (input_tokens * price.input + output_tokens * price.output) / 1_000_000 as a Decimal, exactly, with no rounding, where price = prices[span_map.model]; a nil token count counts as 0."},
+    {"id": "AC-1.8.2", "description": "compute/2 returns nil when span_map.model is nil, when prices has no entry for that exact (case-sensitive) model string, or when both token counts are nil."},
+    {"id": "AC-1.8.3", "description": "Sightline.Config.validate!/1 accepts prices: %{model => %{input: price, output: price}} where each price is a non-negative Decimal, integer or decimal string, and stores each as a Decimal; the default is %{}."},
+    {"id": "AC-1.8.4", "description": "Sightline.Config.validate!/1 raises ArgumentError with the message `Sightline :prices for \"<model>\": input and output must be non-negative Decimals, integers or decimal strings (USD per 1M tokens), got: <inspect of the entry>` for a float, a negative number, an unparseable string or a missing :input or :output key."},
+    {"id": "AC-1.8.5", "description": "Sightline.Cost.apply(span_map, prices, warned) returns {span_map with :cost set to compute/2's value, warned} when span_map.cost is nil, and returns span_map unchanged when cost is already set by the caller."},
+    {"id": "AC-1.8.6", "description": "When apply/3 finds a span with a model, at least one token count, and no price, it logs a warning `No price for model <model>: cost is blank.` and returns warned with the model added; a model already in warned logs nothing."},
+    {"id": "AC-1.8.7", "description": "Sightline.Writer (provided by US-1.5) runs Sightline.Cost.apply/3 on every span in handle_cast right after redaction, before buffering, with config.prices and a warned set held in its own state, so a batch of 1,000 spans of one unpriced model inserts 1,000 rows with cost NULL and logs the warning once."}
+  ],
+  "test_cases": [
+    {"id": "TC-1.8.1", "verifies": ["AC-1.8.1"], "name": "compute/2 multiplies exactly per 1M tokens", "type": "unit", "preconditions": ["prices = %{\"claude-x\" => %{input: Decimal.new(\"3.00\"), output: Decimal.new(\"15.00\")}}"], "steps": ["Cost.compute(%{model: \"claude-x\", input_tokens: 1234, output_tokens: 567}, prices)", "Cost.compute(%{model: \"claude-x\", input_tokens: 1000, output_tokens: nil}, prices)"], "expected_results": ["Decimal.equal?(result, Decimal.new(\"0.012207\")) (3.702 + 8.505 = 12.207 per 1M)", "Decimal.equal?(result2, Decimal.new(\"0.003\"))"]},
+    {"id": "TC-1.8.2", "verifies": ["AC-1.8.2"], "name": "compute/2 returns nil for no model, an unknown or differently-cased model, and no tokens", "type": "unit", "preconditions": ["prices as in TC-1.8.1"], "steps": ["Cost.compute(%{model: nil, input_tokens: 5, output_tokens: 5}, prices)", "Cost.compute(%{model: \"Claude-X\", input_tokens: 5, output_tokens: 5}, prices)", "Cost.compute(%{model: \"claude-x\", input_tokens: nil, output_tokens: nil}, prices)"]},
+    {"id": "TC-1.8.3", "verifies": ["AC-1.8.3"], "name": "Config normalizes prices to Decimal and defaults to an empty map", "type": "unit", "preconditions": ["the base config keys US-1.1 requires (repo: Sightline.Test.Repo)"], "steps": ["Config.validate!(repo: Sightline.Test.Repo).prices == %{}", "Config.validate!(repo: Sightline.Test.Repo, prices: %{\"m\" => %{input: 3, output: \"15.5\"}}).prices[\"m\"] equals %{input: Decimal.new(3), output: Decimal.new(\"15.5\")}"]},
+    {"id": "TC-1.8.4", "verifies": ["AC-1.8.4"], "name": "Config refuses floats, negatives, junk strings and missing keys with the fixed message", "type": "unit", "preconditions": [], "steps": ["for entry <- [%{input: 3.0, output: 1}, %{input: -1, output: 1}, %{input: \"abc\", output: 1}, %{input: 1}]: assert_raise ArgumentError, ~r/^Sightline :prices for \"m\": input and output must be non-negative/, fn -> Config.validate!(repo: Sightline.Test.Repo, prices: %{\"m\" => entry}) end"]},
+    {"id": "TC-1.8.5", "verifies": ["AC-1.8.5"], "name": "apply/3 fills a nil cost and keeps a caller-supplied cost", "type": "unit", "preconditions": ["prices as in TC-1.8.1"], "steps": ["{span, _} = Cost.apply(%{model: \"claude-x\", input_tokens: 1000, output_tokens: 0, cost: nil}, prices, MapSet.new())", "{span2, _} = Cost.apply(%{model: \"claude-x\", input_tokens: 1000, output_tokens: 0, cost: Decimal.new(\"9\")}, prices, MapSet.new())", "span2.cost == Decimal.new(\"9\")"]},
+    {"id": "TC-1.8.6", "verifies": ["AC-1.8.6"], "name": "the unpriced-model warning is logged once per model", "type": "unit", "preconditions": ["model = \"unpriced-#{System.unique_integer([:positive])}\" so concurrent async tests cannot log the same line"], "steps": ["log = capture_log(fn -> {_, w} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, MapSet.new()); Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, w) end)", "count occurrences of \"No price for model #{model}: cost is blank.\" in log"], "expected_results": ["exactly one occurrence"]},
+    {"id": "TC-1.8.7", "verifies": ["AC-1.8.7"], "name": "writer pipeline prices a batch and warns once (DataCase)", "type": "integration", "preconditions": ["cfg = Sightline.Fixtures.config(prices: %{\"claude-x\" => %{input: \"3\", output: \"15\"}}); writer = start_supervised!({Sightline.Writer, config: cfg, name: unique_name}), allowed on the test's sandbox connection", "1,000 Sightline.Fixtures.span(%{model: \"other-#{unique}\", input_tokens: 10, cost: nil}) and one span(%{model: \"claude-x\", input_tokens: 1000, output_tokens: 1000, cost: nil})"], "steps": ["Sightline.Writer.enqueue(span, server: unique_name) for each; Sightline.Writer.flush(unique_name)", "SELECT count(*) FROM sightline_spans WHERE model = 'other-…' AND cost IS NULL; SELECT cost FROM sightline_spans WHERE model = 'claude-x'"], "expected_results": ["1000; the claude-x row's cost equals Cost.compute/2 of its map; the warning appears once in capture_log"]}
+  ],
+  "technical_notes": [
+    "lib/sightline/cost.ex holds compute/2 (README fixed name: compute(span_map, prices) :: Decimal.t() | nil) and apply/3 (:: {span_map, MapSet.t(String.t())}). Both are pure apart from apply/3's Logger.warning call; neither reads Sightline.Config.get/0, so tests pass prices in.",
+    "Arithmetic: Decimal.mult then Decimal.div by Decimal.new(1_000_000). Division by a power of ten is exact in Decimal's default context (precision 28), so no rounding is needed for token counts below 10^15. The sightline_spans.cost column is numeric(20,10) (provided by US-1.2), so Postgres rounds the stored value to 10 decimal places; the smallest realistic cost, one token at $0.01 per 1M, is 1.0E-8 and survives.",
+    "Decimal is the decimal package, a required dependency in DESIGN.md § Dependencies (added to mix.exs by US-1.1). The :prices key is added to Sightline.Config (hub, owner US-1.1); validate!/1 normalizes integers with Decimal.new/1 and strings with Decimal.parse/1, refusing a string with trailing junk.",
+    "Writer hook: lib/sightline/writer.ex (provided by US-1.5) redacts each span in handle_cast (its AC-1.5.4); this story adds Cost.apply/3 on the redacted map there, so a retried batch is never repriced. The warned MapSet is a field of the writer's GenServer state, so the once-per-model rule holds per node and resets when the writer restarts.",
+    "Every reader of cost: the trace list and trace detail screens (US-1.11, US-1.12) display it per README User journey 4; nothing else reads it in release 1."
+  ],
+  "dependencies": [
+    "US-1.5"
+  ],
+  "non_goals": [
+    "Bundled or fetched price lists: DESIGN.md forbids them because they go stale.",
+    "Cached-input, reasoning or audio token prices: v0 prices input and output tokens only; other counts stay in attributes.",
+    "Repricing spans already stored when the table changes: cost is fixed at insert."
+  ],
+  "failure_modes": {"partition": "n/a: compute/2 and apply/3 are pure functions run inside the writer; the database path and its partition handling are US-1.5's.", "state": "AC-1.8.7: the price table lives in config (validated once, AC-1.8.3) and the warned set lives in the writer's state; a writer restart only means the warning can be logged once more.", "retry": "AC-1.8.5: apply/3 never overwrites a cost already set, so a span the writer retries keeps the same cost, and compute/2 is deterministic for a given table.", "slow": "n/a: no I/O; pricing is in-memory arithmetic per span inside the writer's batch.", "reach": "AC-1.8.7: pricing runs in the writer process of the node that received the span, before its insert."},
+  "definition_of_done": [
+    "In the dev host configured with prices: %{\"claude-x\" => %{input: \"3\", output: \"15\"}}, Sightline.Writer.enqueue(Sightline.Fixtures.span(%{model: \"claude-x\", input_tokens: 1000, output_tokens: 1000, cost: nil})) leads within 2 s to SELECT cost FROM sightline_spans ORDER BY started_at DESC LIMIT 1 returning 0.018.",
+    "The same call with model \"nope\" stores cost NULL and the dev log shows \"No price for model nope: cost is blank.\" once across three calls."
+  ],
+  "defaults": [
+    "Model lookup: exact, case-sensitive string match (owner may change, e.g. to a prefix match for dated model names).",
+    "A caller-supplied cost wins over the computed one (owner may change).",
+    "No rounding at compute time; display rounding is README User journey 4's."
+  ],
+  "expected_size": {"insertions": 150, "files": 3},
+  "estimated_tokens": 150000
+}

@@ -1,0 +1,167 @@
+# Sightline design
+
+Sightline gives an Elixir/Phoenix application what Arize Phoenix and Langfuse give a
+Python one: a record of every LLM call, tool call and agent step, a screen to read
+them on, and an eval runner that turns real traces into datasets and scores new
+versions of a prompt or a model against them. Unlike those tools it is a library,
+not a service. It writes to the host application's own Postgres, and its dashboard
+is a LiveView mounted in the host's router, the way LiveDashboard and Oban Web are.
+
+## Why it exists (prior art, 2026-11-12)
+
+The capture side is already solved on Hex, and Sightline does not redo it:
+
+| package | what it does | latest | recent downloads |
+|---|---|---|---|
+| `req_llm` | `:telemetry` on every request, an OpenTelemetry bridge producing GenAI client spans | 1.30.0, 2026-11-03 | 500k |
+| `langchain` | `LangChain.OpenTelemetry`, a subset of the GenAI semantic conventions | 0.15.8, 2026-11-02 | 231k |
+| `agent_obs` | agent loop, tool and LLM spans with OpenInference attributes; a handler for Arize Phoenix | 0.1.7, 2026-09-03 | 8k |
+| `langfuse` | unofficial Langfuse SDK | 0.2.0, 2026-03-31 | 2k |
+
+Every one of them exports to a service outside the application. Nothing on Hex
+stores traces in the application's database, shows them in a LiveView, or runs
+evals over them. That is the gap. KB finding `be0bcb35` records the scan.
+
+## What it is made of
+
+1. **Ingest.** Three ways in, all producing the same span record:
+   - `Sightline.trace/3` and `Sightline.span/3` wrap a function, as `:telemetry.span/3`
+     does, for an application that calls an LLM through its own client.
+   - `Sightline.record_llm_call/1` records a finished call after the fact.
+   - `Sightline.OpenTelemetry.Exporter`, an OpenTelemetry span exporter, reads spans
+     that ReqLLM, LangChain, agent_obs or any OpenTelemetry instrumentation already
+     produce, and maps the GenAI semantic conventions and OpenInference attributes onto
+     the span record. It compiles only when the host has `:opentelemetry`.
+2. **Redaction.** A `Sightline.Redactor` behaviour runs on every span before it is
+   written. Built-ins drop keys, mask by regex, and replace message content with a
+   hash. A host that handles PHI configures it; with none configured Sightline stores
+   what it is given and logs once at boot that no redactor is set.
+3. **Writer.** One buffered writer process per node batches spans into the database.
+   The calling process only sends a message; it never waits on the database.
+4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
+   the host generates (`Sightline.Migration`, as Oban does). Every list is paginated.
+5. **Cost.** Token counts multiplied by a price table the host configures. Sightline
+   ships no prices, because a bundled list goes stale.
+6. **Retention.** A pruner process deletes spans older than the configured age in
+   bounded batches.
+7. **Dashboard.** `sightline_dashboard "/sightline"` in the host router mounts a trace
+   list and a trace detail screen (span tree, messages, tool calls with arguments and
+   results, tokens, cost, latency, errors). Access goes through a resolver the host
+   supplies. It ships its own small CSS and JS, so it does not depend on the host's
+   Tailwind or bundler.
+8. **Evals** (release 2). Datasets of examples, many of them copied from real traces;
+   an experiment runs a task function over a dataset and scores each output with
+   scorers; a screen compares two experiments side by side. An LLM-judge scorer calls
+   a function the host supplies, so Sightline needs no HTTP client.
+
+## Design principles
+
+Sightline follows the Elixir library guidelines: it reads no application environment, takes
+every setting as an option, and injects every collaborator through a behaviour with a default,
+so a host's tests never touch global state to steer it. Its surface is declarative (a child
+spec, a router macro, `use Sightline.Eval` with options), its core is pure functions over plain
+maps, and processes exist only for batching, scheduling and concurrency. The epic README's
+`## Design principles` is the binding list.
+
+## Dependencies
+
+Every runtime dependency is one the host application almost certainly already has,
+and each is actively maintained. Figures from the Hex API on 2026-11-12.
+
+| dependency | kind | latest | released | recent downloads | why it stays |
+|---|---|---|---|---|---|
+| `ecto_sql` | required | 3.14.0 | 2026-05-19 | 5.8M | the store |
+| `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
+| `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
+| `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
+| `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Sightline calls it directly |
+| `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Sightline's own events |
+| `opentelemetry_api` | optional | 1.5.0 | 2025-10-17 | 3.0M | the exporter only |
+| `opentelemetry` | optional | 1.7.0 | 2025-10-17 | 2.8M | the exporter's behaviour; the repo released `opentelemetry_exporter` 1.11.0 on 2026-09-16, so the project is active and the API is stable by design |
+
+Considered and dropped, because Sightline can do the job in a few dozen lines of its own:
+
+| package | what it would have done | what Sightline does instead |
+|---|---|---|
+| `nimble_options` | validate configuration | `Sightline.Config` validates its own small keyword list |
+| `oban` | schedule the pruner and eval runs | a supervised pruner process (its delete is idempotent, so two nodes running it is harmless); an eval run starts its own `Task.Supervisor` and uses `Task.async_stream/3` |
+| `req` | call a model for the LLM-judge scorer | the host passes a judge function, which already uses the host's own client |
+| `protobuf`, an OTLP receiver | accept spans over the network | an in-process exporter; a service that wants OTLP over the network can run an OpenTelemetry Collector |
+| `req_llm`, `langchain`, `agent_obs` | integrations | none needed: they produce OpenTelemetry spans, which the exporter reads |
+| `tailwind`, `esbuild` at runtime | dashboard assets | assets are built when the package is released and shipped in `priv/static`; `esbuild` is a dev-only dependency |
+
+Dev and test only: `ex_doc`, `credo`, `dialyxir`, `esbuild`, `bandit` (the `mix dev` endpoint), `lazy_html` (`Phoenix.LiveViewTest` parses HTML with it). None ship to the host.
+
+A new runtime dependency needs the same check before it is added: released in the last
+12 months (or stable by design, said so here), widely used, and not something
+Sightline can write in under a day.
+
+## The span record
+
+One table holds every span; a trace is the set of spans sharing a `trace_id`, and its
+root span is the one with no parent.
+
+| field | meaning |
+|---|---|
+| `trace_id`, `span_id`, `parent_span_id` | OpenTelemetry ids (hex strings) |
+| `scope` | an opaque string the host sets per span, usually a tenant id; the dashboard filters by it and the resolver may restrict a viewer to their scopes |
+| `kind` | `llm`, `tool`, `agent`, `chain`, `retriever`, `embedding`, `other` (OpenInference span kinds) |
+| `name` | what the host or instrumentation called it |
+| `model`, `provider` | for an `llm` span |
+| `input`, `output` | JSON, after redaction: messages in, message out, or a tool's arguments and result |
+| `input_tokens`, `output_tokens`, `cost` | counts, and cost from the price table (null when unpriced) |
+| `status`, `error` | `ok` or `error`, and the error text |
+| `started_at`, `duration_us` | wall clock start, duration |
+| `attributes` | every other attribute, JSON |
+
+`(trace_id, span_id)` is unique, so a span that arrives twice is stored once.
+
+## Failure design
+
+- **Partition.** Sightline talks to one thing, the host's database. When it cannot be
+  reached the writer keeps its buffer, retries with backoff, and past the buffer's
+  bound drops the oldest spans and counts them (`[:sightline, :writer, :dropped]`).
+  The host's request never waits on Sightline and never fails because of it.
+- **State.** Spans in flight live in the writer's memory and are lost if the node dies
+  before a flush (at most one flush interval, default 1 s, or one batch). Everything
+  written lives in Postgres. Configuration lives in the host's config.
+- **Retry.** Span inserts are `ON CONFLICT DO NOTHING` on `(trace_id, span_id)`. An eval
+  result is unique on `(experiment_id, example_id)`, so re-running an interrupted
+  experiment fills in only the missing examples. The pruner's delete is idempotent.
+- **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
+  buffer, which is bounded. Dashboard queries are paginated and indexed on
+  `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
+  lookups by trace. An eval task gets a per-example timeout
+  (default 60 s) and a timed-out example is recorded as an error, not retried.
+- **Reach.** The writer and pruner run under `Sightline`'s supervisor in each host
+  node. The dashboard reads the database, so any node serves any trace. An experiment
+  runs in the process that started it (a mix task or an IEx call); its results are in
+  the database, so the screen shows progress from any node.
+
+## Security
+
+- The dashboard is reachable only through the host's router, inside the host's own
+  authentication pipeline, and only when a resolver is configured. Without one, or when the resolver refuses
+  the viewer, a request is redirected to `<mount>/forbidden`, which answers 403 (a LiveView
+  cannot answer 403 on its first render). The one exception is a dev host that sets
+  `allow_dev: true`.
+- The resolver decides who may view, and which scopes a viewer sees.
+- Redaction runs before storage, so redacted content never reaches the database.
+
+## Releases
+
+- **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard.
+- **Release 2, evals:** datasets, experiments, scorers, eval screens.
+
+HomeCareBilling is the first host. Moving HCB's three eval tools (`HomeCareBilling.Mcp.Eval`,
+`mix hcb.paper_capture.eval`, `HomeCareBilling.AI.ReplayLLM`) onto Sightline is an HCB
+epic, written after release 2, not part of this repository.
+
+## Defaults the owner may change
+
+- Name: Sightline (free on Hex on 2026-11-12). License: Apache-2.0.
+- Repository private until the owner chooses to publish it and the Hex package.
+- Writer: batch 100 spans or 1 s; buffer bound 10,000 spans; insert timeout 15 s.
+- Retention: 30 days; pruner every hour, 5,000 rows per delete.
+- Dashboard page size 50.
+- Eval concurrency 4; per-example timeout 60 s.
