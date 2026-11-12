@@ -46,6 +46,7 @@ event outside this epic.
 | `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9 |
 | `lib/sightline/migration.ex` | 1.2 | 1.13 (version 2) |
 | `lib/sightline/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter) |
+| `lib/sightline/web/load.ex` | 1.11 | 1.12 (the `:timeout_message` option), 1.16, 1.17 (callers) |
 | `lib/sightline/writer.ex` | 1.5 | 1.8 (the cost step) |
 | `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
 | `lib/sightline/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
@@ -103,7 +104,7 @@ How the lanes share one branch:
 | cost | `Sightline.Cost` (`lib/sightline/cost.ex`): `compute(span_map, prices) :: Decimal.t() \| nil`, `apply/3` (the writer step); config key `:prices` |
 | pruner | `Sightline.Pruner` (`lib/sightline/pruner.ex`), `prune/2`; deletes by `started_at` only |
 | datasets | `Sightline.Datasets` (`lib/sightline/datasets.ex`), `get_dataset_by_name/3`; schemas `Sightline.Dataset` (`sightline_datasets`), `Sightline.Example` (`sightline_examples`, `unwrap/1`); migration version 2 creates all four eval tables |
-| evals | `Sightline.Evals` (`lib/sightline/evals.ex`), `summary/2`, `compare/3`, `Sightline.Evals.CLI` (the mix task's body); schemas `Sightline.Experiment` (`sightline_experiments`), `Sightline.Result` (`sightline_results`); `Sightline.Scorer` behaviour with `name/1`; `Sightline.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`; host eval modules implement `Sightline.Eval` (`dataset/0`, `task/1`, `scorers/0`, optional `task_version/0`); config keys `eval_concurrency` (4), `eval_timeout_ms` (60000) |
+| evals | `Sightline.Evals` (`lib/sightline/evals.ex`), `summary/2`, `compare/3`, `Sightline.Evals.CLI` (the mix task's body); schemas `Sightline.Experiment` (`sightline_experiments`), `Sightline.Result` (`sightline_results`); `Sightline.Scorer` behaviour with `name/1`; `Sightline.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`; host eval modules declare `use Sightline.Eval, dataset: ..., scorers: [...], task_version: ...` and define only `task/1` (the macro generates `dataset/0`, `scorers/0`, `task_version/0`); config keys `eval_concurrency` (4), `eval_timeout_ms` (60000) |
 | dashboard config | `:dashboard_query_timeout` (5000 ms), `:dashboard_store` (default `Sightline.Store`; tests use `Sightline.Test.ScriptedStore`) |
 | dashboard helpers (1.11, used by 1.12 and 1.16) | `Sightline.Web.Load` (`lib/sightline/web/load.ex`): `result(socket, store_result, opts \\ [])`, `opts[:timeout_message]` replacing the timeout flash; `Sightline.Web.Format` (`lib/sightline/web/format.ex`) |
 | element ids (shared) | `sightline-nav-traces`, `sightline-nav-datasets` (1.16), `sightline-nav-experiments` (1.17), `flash-error`, `sightline-span-panel` (1.12) |
@@ -175,6 +176,42 @@ How the lanes share one branch:
 
 There is no API or MCP layer in this package, so no API parity table.
 
+## Design principles
+
+Sightline is a public library, so it follows the Elixir library guidelines
+(https://hexdocs.pm/elixir/library-guidelines.html) and these rules. Every story is built to them,
+and a review finding against one is fixed in the story that broke it.
+
+1. **No application environment.** Library code never calls `Application.get_env/2`,
+   `fetch_env/2` or `compile_env/2`. Every setting arrives as an option on the child spec
+   (`{Sightline, repo: ..., redactors: [...], prices: %{...}}`), the router macro, or the
+   function call, and is validated by `Sightline.Config`. CI enforces it with
+   `git grep -nE 'Application\.(get|fetch|compile)_env' -- lib/`, which must find nothing
+   (1.1 adds the step).
+2. **Dependency injection, never global state.** Each collaborator is an option backed by a
+   behaviour with a default: the repo, the store (`:dashboard_store`), the sink (`:sink`), the
+   writer's insert (`:insert_fun`), the judge (`judge_fn`), the clock (`:now`, a
+   0-arity function defaulting to `DateTime.utc_now/0`). A test passes its own and runs
+   `async: true`.
+3. **Declarative surface.** The host declares data; Sightline turns it into behaviour. The child
+   spec, `sightline_dashboard "/sightline", resolver: MyApp.SightlineResolver`, redactors and
+   prices as lists and maps, and eval modules as `use Sightline.Eval, dataset: ..., scorers: [...]`
+   with only `task/1` written as code. Options are validated where they are declared: at compile
+   time for `use` and the router macro, at start for the child spec, with an error naming the
+   option.
+4. **Functional core, processes at the edge.** Attribute mapping, redaction, cost, the scope rule
+   and scorers are pure functions over plain maps, unit-tested without a process or a database.
+   Processes exist only for runtime concerns: the writer (batching), the pruner (schedule) and an
+   eval run (concurrency). No process is started for code organisation.
+5. **Public API is small and documented.** Everything outside `Sightline`, `Sightline.Router`,
+   `Sightline.Redactor`, `Sightline.Resolver`, `Sightline.Scorer`, `Sightline.Eval`,
+   `Sightline.Datasets`, `Sightline.Evals` and `Sightline.OpenTelemetry.Exporter` is
+   `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
+   reasons; only functions ending in `!` raise.
+6. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are
+   `:telemetry` events the host can attach to; `Logger` is used only for the two configuration
+   warnings (no redactor, unpriced model), each logged once.
+
 ## What "done" means, for every story
 
 1. Every acceptance criterion is named by a test case's `verifies`, and that test passes.
@@ -189,6 +226,8 @@ There is no API or MCP layer in this package, so no API parity table.
    success, empty and error states, at 1440 px and 390 px, and the screenshots were read.
 6. Every list it adds is paginated (default 50).
 7. No new runtime dependency unless `docs/DESIGN.md` § Dependencies lists it.
+8. The story's code follows `## Design principles` above: no application environment, every
+   collaborator injected, options declared and validated where they are declared, pure core.
 
 ## Which layer proves what
 

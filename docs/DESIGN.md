@@ -54,6 +54,15 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    scorers; a screen compares two experiments side by side. An LLM-judge scorer calls
    a function the host supplies, so Sightline needs no HTTP client.
 
+## Design principles
+
+Sightline follows the Elixir library guidelines: it reads no application environment, takes
+every setting as an option, and injects every collaborator through a behaviour with a default,
+so a host's tests never touch global state to steer it. Its surface is declarative (a child
+spec, a router macro, `use Sightline.Eval` with options), its core is pure functions over plain
+maps, and processes exist only for batching, scheduling and concurrency. The epic README's
+`## Design principles` is the binding list.
+
 ## Dependencies
 
 Every runtime dependency is one the host application almost certainly already has,

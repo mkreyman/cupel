@@ -48,7 +48,7 @@
   ],
   "failure_modes": {"partition": "AC-1.11.7: an unreachable database shows \"Sightline could not reach the database. Try again in a moment.\" and keeps the last loaded rows; the host app is untouched.", "state": "AC-1.11.3: the filter and page state live in the URL, so a reload, a reconnect or a new node rebuilds the same page; nothing is cached between loads.", "retry": "n/a: the screen only reads; a repeated load issues the same SELECT and changes nothing.", "slow": "AC-1.11.7: each load is bounded by dashboard_query_timeout (5 s default) and a timeout tells the developer to narrow the time range; the AC-1.11.5 probe reads one root span (limit 1, newest first) and its timeout shows the no-time-range string.", "reach": "n/a: the LiveView runs in the viewer's own connection process on whichever node serves it and reads Postgres, so any node serves any trace (README 'Failure design' 5)."},
   "definition_of_done": [
-    "Persona: the host developer looking for a failing request. Run `mix dev`, open /sightline at 390 px then 1440 px: success (seeded rows), filtered-empty (model=none), true empty (a fresh dev database) and the banner; read the screenshots.",
+    "Persona: the host developer looking for a failing request. Run `mix dev`, open /sightline at 390 px then 1440 px: success (seeded rows), filtered-empty (model=none), true empty (a fresh dev database), no traces in the last 30 days (only an older seeded trace, with #sightline-newest-trace), the probe-timeout flash, and the banner; read the screenshots.",
     "Error state: in the demo host stop Postgres (`docker stop` of the dev container) and change a filter: the unreachable flash shows and the rows stay; start it again and the next filter change loads."
   ],
   "expected_size": {"insertions": 650, "files": 7},
@@ -61,6 +61,7 @@
   ],
   "ui_components": [
     "Sightline.Web.TraceListLive",
+    "#sightline-newest-trace (the 30-day empty state's link to the newest trace)",
     "Sightline.Web.Format",
     "Sightline.Web.Load",
     "#sightline-trace-filters",
