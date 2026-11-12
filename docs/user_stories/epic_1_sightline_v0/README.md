@@ -122,8 +122,8 @@ How the lanes share one branch:
 ## Failure design
 
 1. **What happens during a partition?** Sightline's only remote is the host's Postgres. The
-   writer keeps its buffer while the database is unreachable, retries with backoff (1 s doubling
-   to 30 s), and past the bound drops the oldest spans, counting them in
+   writer keeps its buffer while the database is unreachable, retries with jittered backoff
+   (0.5-1 s doubling to 15-30 s, `Sightline.Backoff`), and past the bound drops the oldest spans, counting them in
    `[:sightline, :writer, :dropped]`. The host's process only sends a message; it never waits on,
    or fails because of, Sightline. The dashboard shows the database error as a flash and keeps
    the last page it loaded.
