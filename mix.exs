@@ -37,7 +37,8 @@ defmodule Cupel.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
-  # Each runtime floor is the lowest version CI's lowest-deps job passes with (dep_floor/2).
+  # Each runtime floor, the optional OpenTelemetry ones included, is the lowest version CI's
+  # lowest-deps job passes with (dep_floor/2).
   # ecto_sql 3.12 is the first whose Ecto (3.12) leaves the query prefix off a CTE name;
   # the pruner's delete joins its CTE under a prefix.
   defp deps do
@@ -46,7 +47,7 @@ defmodule Cupel.MixProject do
       {:postgrex, dep_floor("~> 0.19", "0.19.0")},
       # The bundled client (priv/static/cupel.js) is LiveView 1.2.13, so the server stays on
       # the 1.2 minor (hardening #11 item 25).
-      {:phoenix_live_view, "~> 1.2.0"},
+      {:phoenix_live_view, dep_floor("~> 1.2.0", "1.2.0")},
       # Cupel.MCP.Plug is a Plug; phoenix already brings plug, so this fetches nothing new.
       {:plug, dep_floor("~> 1.15", "1.15.0")},
       {:jason, dep_floor("~> 1.4", "1.4.0")},
@@ -55,8 +56,8 @@ defmodule Cupel.MixProject do
       # Optional: Cupel.OpenTelemetry.Exporter compiles only when the host has them (US-1.7).
       # runtime: false keeps Cupel from starting the SDK, which is the host's to configure
       # and start (and global state in Cupel's own tests).
-      {:opentelemetry_api, "~> 1.5", optional: true, runtime: false},
-      {:opentelemetry, "~> 1.7", optional: true, runtime: false},
+      {:opentelemetry_api, dep_floor("~> 1.5", "1.5.0"), optional: true, runtime: false},
+      {:opentelemetry, dep_floor("~> 1.7", "1.7.0"), optional: true, runtime: false},
       # Dev and test only (DESIGN.md § Dependencies): the asset build, the `mix dev` demo
       # endpoint, and the HTML parser Phoenix.LiveViewTest uses. None ship to the host.
       {:esbuild, "~> 0.10.1", only: :dev, runtime: false},

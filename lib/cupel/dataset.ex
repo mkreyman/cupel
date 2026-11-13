@@ -15,6 +15,7 @@ defmodule Cupel.Dataset do
   alias Cupel.Span
 
   @max_name 200
+  @max_name_bytes 800
   @max_description 2_000
   @max_scope_bytes 1_024
 
@@ -50,7 +51,10 @@ defmodule Cupel.Dataset do
     |> validate_text([:scope, :name, :description])
     # Bounded so a name and scope always fit the unique index (a row of at most about
     # 2.7 KB) and a caller cannot store unbounded text per dataset (hardening #11 item 23).
+    # The name in bytes too: 200 graphemes can hold kilobytes of combining marks, and
+    # 800 + 1,024 bytes fits the index uncompressed (hardening #12 review 6).
     |> validate_length(:name, max: @max_name)
+    |> validate_length(:name, max: @max_name_bytes, count: :bytes)
     |> validate_length(:description, max: @max_description)
     |> validate_length(:scope, max: @max_scope_bytes, count: :bytes)
     |> validate_change(:scope, fn :scope, scope ->

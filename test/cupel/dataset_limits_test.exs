@@ -33,6 +33,40 @@ defmodule Cupel.DatasetLimitsTest do
              Datasets.create_dataset(%{name: String.duplicate("x", 3_000)}, config: down)
   end
 
+  # Hardening #12 review 6: 200 graphemes can be ~6 KB (a letter and many combining marks
+  # each), which no index row holds, so the name is bounded in bytes too. Pseudo-random
+  # marks and scope characters, so Postgres cannot compress the row under the limit.
+  defp marks(seed, n),
+    do: for(k <- 1..n, into: "", do: <<0x300 + :erlang.phash2({seed, k}, 112)::utf8>>)
+
+  defp heavy_name(graphemes, marks_each),
+    do: for(g <- 1..graphemes, into: "", do: "a" <> marks(g, marks_each))
+
+  defp dense_scope,
+    do: for(k <- 1..512, into: "", do: <<0x400 + :erlang.phash2({:scope, k}, 256)::utf8>>)
+
+  test "a name of at most 800 bytes, so name and scope fit the unique index" do
+    cfg = config([])
+    name = heavy_name(200, 14)
+    assert String.length(name) == 200
+    assert byte_size(name) > 5_000
+
+    assert {:error, cs} =
+             Datasets.create_dataset(%{name: name, scope: dense_scope()}, config: cfg)
+
+    assert errors(cs, :name) == ["should be at most 800 byte(s)"]
+
+    # The longest name in bytes beside the longest scope is stored.
+    longest = heavy_name(25, 15) <> "abcdefghijklmnopqrstuvwxy"
+    assert byte_size(longest) == 800
+    assert byte_size(dense_scope()) == 1_024
+
+    assert {:ok, dataset} =
+             Datasets.create_dataset(%{name: longest, scope: dense_scope()}, config: cfg)
+
+    assert dataset.name == longest
+  end
+
   test "a scope of at most 1,024 bytes" do
     down = config(repo: Cupel.Test.FailingRepo)
 

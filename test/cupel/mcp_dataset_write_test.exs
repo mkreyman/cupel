@@ -5,7 +5,7 @@ defmodule Cupel.MCPDatasetWriteTest do
 
   alias Cupel.{Datasets, Store}
 
-  @bad_name "Invalid argument dataset_name: Cupel cannot store this name (at most 200 characters of text)."
+  @bad_name "Invalid argument dataset_name: Cupel cannot store this name (at most 200 characters and 800 bytes of text)."
 
   defp rpc(conn, method, params) do
     message = %{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params}

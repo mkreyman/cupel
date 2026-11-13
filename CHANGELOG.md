@@ -356,6 +356,9 @@ All notable changes to this project are documented in this file. The format foll
 - CI runs the suite on Elixir 1.20 / OTP 28 with Postgres 16 and on Elixir 1.17 / OTP 26
   with Postgres 12, the latter once more with every runtime dependency at its floor
   (`CUPEL_LOWEST_DEPS=1`) (hardening, #11 item 42)
+- The lowest-deps job also pins `phoenix_live_view` at 1.2.0 and the optional
+  `opentelemetry_api` 1.5.0 and `opentelemetry` 1.7.0, so every floor `mix.exs` states is a
+  tested one (hardening, #12 review 16)
 - Every GitHub Action in CI is pinned to a full commit SHA, its release tag in a comment
   (hardening, #11 item 43)
 - The README installs `{:cupel, "~> 0.1"}` from Hex and states the release status
@@ -429,6 +432,12 @@ All notable changes to this project are documented in this file. The format foll
   most 1,024 bytes, refused in the changeset before any query; a name that overflowed the
   unique index used to read as "unavailable". The dashboard's name field and the MCP
   `dataset_name` argument state the limit (hardening, #11 item 23)
+- A dataset name is also at most 800 bytes, so 200 characters heavy with combining marks
+  are refused with the validation message instead of failing the unique index as
+  "unavailable"; the dashboard and MCP messages state both limits (hardening, #12 review 6).
+- `cupel_dashboard`'s `:resolver` and `:dashboard_repo` must be module names: `true`,
+  `false` or a plain atom such as `:repo` now fails the router's compile instead of failing
+  on the first mount (hardening, #12 review 7).
 - `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
   the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
   (hardening, #11 item 25)
@@ -475,6 +484,10 @@ All notable changes to this project are documented in this file. The format foll
   or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
   below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
   them the task still exits 0 when examples fail (hardening, #11 item 32).
+- `mix cupel.eval --fail-on-error` and `--min-score` exit 2 when the experiment is still
+  unfinished after the run (another run of it held some examples, or examples were added
+  during the run), naming how many examples have no result; a run without either flag
+  still exits 0 (hardening, #12 review 11).
 - Two runs of one experiment at once split the pending examples instead of both running
   each one: a run claims an example with a Postgres advisory lock (on one extra connection
   it opens with the repo's settings) before running it, and the claims end with the run

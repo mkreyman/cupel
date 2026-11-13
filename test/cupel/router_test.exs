@@ -156,6 +156,13 @@ defmodule Cupel.RouterTest do
         Router.__options__([resolver: "R"], :prod)
       end
 
+      # Hardening #12 review 7: a boolean or plain atom is not a module name.
+      for bad <- [true, false, :resolver] do
+        assert_raise ArgumentError, ~r/option :resolver must be a module name/, fn ->
+          Router.__options__([resolver: bad], :prod)
+        end
+      end
+
       assert_raise ArgumentError, ~r/options must be a keyword list/, fn ->
         Router.__options__([:resolver], :prod)
       end
