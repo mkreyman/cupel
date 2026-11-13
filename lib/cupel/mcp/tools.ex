@@ -137,6 +137,10 @@ defmodule Cupel.MCP.Tools do
     end
   end
 
+  @doc "The text a viewer reads when a tool fails inside Cupel (a handler or its encoding)."
+  @spec internal_error_message() :: String.t()
+  def internal_error_message, do: @internal
+
   # A raise, throw or exit in a handler is Cupel's own fault: the viewer gets a generic
   # tool error and the host gets [:cupel, :internal_error] with the reason (AC-1.19.7).
   defp run(module, fun, args, context) do

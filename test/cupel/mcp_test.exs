@@ -21,6 +21,27 @@ defmodule Cupel.MCPTest do
     def query(_sql, _params \\ [], _opts \\ []), do: raise("boom from the repo")
   end
 
+  defmodule UnencodableRepo do
+    @moduledoc false
+    # Returns one span whose input Jason cannot encode, so the handler succeeds and the
+    # fault happens while the plug encodes its result.
+    @spec all(term(), keyword()) :: [Cupel.Span.t()]
+    def all(_query, _opts \\ []) do
+      [
+        %Cupel.Span{
+          trace_id: "t1",
+          span_id: "s1",
+          scope: "acme",
+          kind: :llm,
+          name: "llm.chat",
+          status: :ok,
+          started_at: ~U[2026-11-01 00:00:00.000000Z],
+          input: %{"pid" => {:not, :json}}
+        }
+      ]
+    end
+  end
+
   defp rpc(conn, method, params \\ nil, id \\ 1) do
     message =
       %{"jsonrpc" => "2.0", "method" => method}
@@ -565,6 +586,38 @@ defmodule Cupel.MCPTest do
       assert_receive {:internal_error, %{function: :search_traces, kind: :error, reason: reason}}
       assert reason =~ "boom from the repo"
       assert_receive {:mcp_call, _, %{tool: "search_traces", outcome: :tool_error}}
+    end
+
+    # Review #6 finding 10: a result the plug cannot encode is a tool error too.
+    test "a result that cannot be encoded is a generic tool error, never an HTTP 500", %{
+      conn: conn
+    } do
+      name = unique_name()
+      test = self()
+      id = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        id,
+        [:cupel, :internal_error],
+        fn _, _, metadata, _ ->
+          if metadata.name == name, do: send(test, {:internal_error, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      forward_calls(name)
+
+      config = %{name: name, repo: Cupel.MCPTest.UnencodableRepo, mcp_include_content: true}
+
+      assert {true, "Cupel hit an internal error running this tool. Try again in a moment."} =
+               conn
+               |> viewer(@allowed, config)
+               |> call_tool("get_trace", %{"trace_id" => "t1", "span_id" => "s1"})
+
+      assert_receive {:internal_error, %{function: :tools_call, kind: :error, reason: reason}}
+      assert reason =~ "not, :json"
+      assert_receive {:mcp_call, _, %{tool: "get_trace", outcome: :tool_error}}
     end
 
     test "store errors are tool errors, never an HTTP 500", %{conn: conn} do

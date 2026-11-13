@@ -15,6 +15,7 @@ defmodule Cupel.MCP.Plug do
   import Plug.Conn
 
   alias Cupel.Config
+  alias Cupel.InternalError
   alias Cupel.MCP.Result
   alias Cupel.MCP.Tools
   alias Cupel.Web.Auth
@@ -123,12 +124,18 @@ defmodule Cupel.MCP.Plug do
     args = Map.get(params, "arguments")
     max = context.config.mcp_max_result_bytes
 
+    # A fault while running or encoding the tool is Cupel's own: a generic tool error and
+    # [:cupel, :internal_error], never an HTTP 500 (AC-1.19.7, AC-1.21.5).
+    internal = {Tools.internal_error_message(), true, :tool_error}
+
     {text, error?, outcome} =
-      case Tools.call(access, name, args, context) do
-        {:ok, payload, list_key} -> {Result.encode(payload, list_key, max), false, :ok}
-        {:tool_error, message} -> {message, true, :tool_error}
-        :unknown -> {"Unknown tool #{name}.", true, :tool_error}
-      end
+      InternalError.safely(context.config.name, :tools_call, internal, fn ->
+        case Tools.call(access, name, args, context) do
+          {:ok, payload, list_key} -> {Result.encode(payload, list_key, max), false, :ok}
+          {:tool_error, message} -> {message, true, :tool_error}
+          :unknown -> {"Unknown tool #{name}.", true, :tool_error}
+        end
+      end)
 
     emit(context.config.name, name, outcome, started, byte_size(text))
     reply(conn, 200, result(id, %{content: [%{type: "text", text: text}], isError: error?}))

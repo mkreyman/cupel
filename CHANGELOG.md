@@ -101,8 +101,9 @@ All notable changes to this project are documented in this file. The format foll
   panel's top moves into the viewport, so it fails when the scroll-to dispatch or its
   listener is removed (review #6, finding 9).
 - An MCP tool argument sent as JSON `null` counts as absent, so its default applies and a
-  required one is reported missing; a fault inside a tool handler is a generic `isError`
-  result plus `[:cupel, :internal_error]`, never an HTTP 500 (review #6, finding 10).
+  required one is reported missing; a fault inside a tool handler or while encoding its
+  result is a generic `isError` result plus `[:cupel, :internal_error]`, never an HTTP 500
+  (review #6, finding 10).
 - `query_sql`'s statement check treats `E'...'` as an escape string only when the `E`
   stands alone, so `date'...'` and `x.e'...'` are read as plain literals (review #6,
   finding 11).
