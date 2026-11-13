@@ -91,3 +91,14 @@ All notable changes to this project are documented in this file. The format foll
   `statement_timeout` and `search_path`; any other mount refuses both.
   `mix cupel.gen.skill [--force]` writes `.claude/skills/cupel/SKILL.md` with the same
   guides (US-1.21).
+
+### Fixed
+
+- OpenTelemetry ingest moves every attribute that carries prompt, completion, message,
+  tool or document text (OpenInference and GenAI conventions) out of `attributes` into
+  `input` or `output`, so every redactor sees it; `HashContent` alone no longer leaves
+  such text in clear (review #6 finding 6). A JSON scalar string stays a string.
+- The store's reads never send Postgres text it would refuse: a trace id, `:model`,
+  `:name` or `:scope` filter with a NUL byte or invalid UTF-8 is not found or matches
+  nothing instead of reporting the database unavailable, and such `:scopes` entries are
+  dropped (review #6 finding 5).

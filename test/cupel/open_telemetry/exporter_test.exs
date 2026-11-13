@@ -359,14 +359,168 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert span.attributes == %{"other" => 1}
     end
 
-    test "flattened OpenInference message keys and llm cost stay in attributes" do
-      attrs = %{
-        "llm.input_messages.0.message.role" => "user",
-        "llm.token_count.total" => 160,
-        "llm.cost.total" => 0.01
+    test "llm cost and token totals stay in attributes" do
+      attrs = %{"llm.token_count.total" => 160, "llm.cost.total" => 0.01}
+      assert export_one(record(attributes: attrs)).attributes == attrs
+    end
+  end
+
+  # Review #6 finding 6: content attributes move into input and output.
+  describe "content attributes" do
+    test "flattened message keys join the main value under a structured input and output" do
+      span =
+        export_one(
+          record(
+            attributes: %{
+              "input.value" => ~s([{"role":"user","content":"hi"}]),
+              "llm.input_messages.0.message.role" => "user",
+              "llm.input_messages.0.message.content" => "hi",
+              "llm.prompt_template.variables" => ~s({"name":"x"}),
+              "output.value" => "hello",
+              "llm.output_messages.0.message.content" => "hello",
+              "llm.token_count.total" => 3
+            }
+          )
+        )
+
+      assert span.input == %{
+               "value" => [%{"role" => "user", "content" => "hi"}],
+               "attributes" => %{
+                 "llm.input_messages.0.message.role" => "user",
+                 "llm.input_messages.0.message.content" => "hi",
+                 "llm.prompt_template.variables" => %{"name" => "x"}
+               }
+             }
+
+      assert span.output == %{
+               "value" => "hello",
+               "attributes" => %{"llm.output_messages.0.message.content" => "hello"}
+             }
+
+      assert span.attributes == %{"llm.token_count.total" => 3}
+    end
+
+    test "without a main key the content sits under attributes alone" do
+      span =
+        export_one(
+          record(
+            attributes: %{
+              "gen_ai.system_instructions" => "be brief",
+              "retrieval.documents.0.document.content" => "doc"
+            }
+          )
+        )
+
+      assert span.input == %{"attributes" => %{"gen_ai.system_instructions" => "be brief"}}
+
+      assert span.output == %{
+               "attributes" => %{"retrieval.documents.0.document.content" => "doc"}
+             }
+
+      assert span.attributes == %{}
+    end
+
+    test "a main key that loses precedence is kept, not dropped" do
+      span =
+        export_one(
+          record(
+            attributes: %{
+              "gen_ai.input.messages" => ~s([{"role":"user","content":"a"}]),
+              "input.value" => "b"
+            }
+          )
+        )
+
+      assert span.input == %{
+               "value" => [%{"role" => "user", "content" => "a"}],
+               "attributes" => %{"input.value" => "b"}
+             }
+    end
+
+    test "every content key of both conventions leaves attributes; lookalikes stay" do
+      input_side = [
+        "input.value",
+        "gen_ai.input.messages",
+        "gen_ai.tool.call.arguments",
+        "gen_ai.system_instructions",
+        "gen_ai.retrieval.query.text",
+        "tool.parameters",
+        "reranker.query",
+        "embedding.text",
+        "audio.transcript",
+        "llm.input_messages.0.message.content",
+        "llm.prompts.0.prompt.text",
+        "llm.prompt_template.template",
+        "input.documents.0.document.content",
+        "gen_ai.prompt",
+        "gen_ai.prompt.0.content",
+        "tool_call.function.arguments",
+        "message.content",
+        "message_content.text",
+        "document.content",
+        "reranker.input_documents.0.document.content",
+        "embedding.embeddings.0.embedding.text"
+      ]
+
+      output_side = [
+        "output.value",
+        "gen_ai.output.messages",
+        "gen_ai.tool.call.result",
+        "llm.function_call",
+        "gen_ai.evaluation.explanation",
+        "evaluation.explanation",
+        "annotation.explanation",
+        "llm.output_messages.0.message.content",
+        "llm.choices.0.completion.text",
+        "output.documents.0.document.content",
+        "gen_ai.completion",
+        "gen_ai.completion.0.content",
+        "retrieval.documents.0.document.content",
+        "gen_ai.retrieval.documents",
+        "reranker.output_documents.0.document.content"
+      ]
+
+      kept = %{
+        "gen_ai.prompt.name" => "p",
+        "messages_sent" => "n",
+        "llm.tools.0.tool.json_schema" => "{}",
+        "gen_ai.usage.input_tokens.extra" => "x"
       }
 
-      assert export_one(record(attributes: attrs)).attributes == attrs
+      attrs =
+        Map.merge(kept, Map.new(input_side ++ output_side, &{&1, "text of " <> &1}))
+
+      span = export_one(record(attributes: attrs))
+
+      assert span.attributes == kept
+
+      everything_in = Map.put(span.input["attributes"], "value", span.input["value"])
+      everything_out = Map.put(span.output["attributes"], "value", span.output["value"])
+
+      for key <- input_side do
+        assert ("text of " <> key) in Map.values(everything_in), key
+      end
+
+      for key <- output_side do
+        assert ("text of " <> key) in Map.values(everything_out), key
+      end
+    end
+
+    test "a nil content value is dropped; a JSON scalar string stays a string" do
+      span =
+        export_one(
+          record(
+            attributes: %{
+              "input.value" => "123456789",
+              "output.value" => "true",
+              "llm.output_messages.0.message.content" => nil
+            }
+          )
+        )
+
+      assert span.input == "123456789"
+      assert span.output == "true"
+      assert span.attributes == %{}
     end
   end
 

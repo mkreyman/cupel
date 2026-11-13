@@ -11,6 +11,11 @@ defmodule Cupel.Store do
   # :model and :status filters look only at spans the viewer can see. Any other :scopes
   # value is treated as an empty list, so a bad value never widens what a viewer sees.
   #
+  # Caller text Postgres would refuse (a NUL byte, invalid UTF-8; Span.text?/1, the check
+  # Span.to_row applies on write) never reaches a query: such a trace_id is not found, such
+  # a :model, :name or :scope filter matches nothing, and such an entry of a :scopes list or
+  # of trace_totals' ids is dropped.
+  #
   # Database failures come back as {:error, :timeout | :unavailable}, and a call with no
   # :config while no instance is started as {:error, :not_started}; nothing raises.
 
@@ -80,11 +85,13 @@ defmodule Cupel.Store do
   root's scope), `:from` (inclusive) and `:to` (exclusive) on the root's `started_at`,
   `:model` (some visible span of the trace used it) and `:status` (`:error` when some
   visible span errored, `:ok` when none did) and `:name` (the root's name contains it,
-  case-insensitively). A filter given as `nil` is not applied.
+  case-insensitively). A filter given as `nil` is not applied; a `:model`, `:name` or
+  `:scope` string that is not valid UTF-8 or holds a NUL byte matches nothing.
   """
   @spec list_traces(keyword()) :: {:ok, [Span.t()]} | error()
   def list_traces(opts \\ []) do
-    with {:ok, scopes} <- visible_scopes(opts),
+    with :ok <- text_filters(opts),
+         {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
       query =
         opts
@@ -106,7 +113,8 @@ defmodule Cupel.Store do
   """
   @spec count_traces(keyword()) :: {:ok, non_neg_integer()} | error()
   def count_traces(opts \\ []) do
-    with {:ok, scopes} <- visible_scopes(opts),
+    with :ok <- text_filters(opts),
+         {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
       query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
       wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
@@ -119,7 +127,8 @@ defmodule Cupel.Store do
   @doc """
   Returns the spans of `trace_id` the viewer can see, in start order (`started_at` then
   `id`, ascending), as `{:ok, %{spans: spans, truncated: truncated}}`, or
-  `{:error, :not_found}` when there is none.
+  `{:error, :not_found}` when there is none, or when `trace_id` is not valid UTF-8 or holds
+  a NUL byte (no stored trace can have such an id).
 
   At most `:max_spans` spans (default 2,000) are read, so one runaway trace never loads
   unbounded rows; `truncated` is true when the trace has more visible spans than that, and
@@ -130,7 +139,8 @@ defmodule Cupel.Store do
   def get_trace(trace_id, opts \\ [])
 
   def get_trace(trace_id, opts) when is_binary(trace_id) do
-    with {:ok, scopes} <- visible_scopes(opts),
+    with :ok <- text(trace_id),
+         {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
       query =
         from(s in Span,
@@ -175,14 +185,18 @@ defmodule Cupel.Store do
   over the spans the viewer can see (`:scopes`, as `get_trace/2`): the distinct models in
   name order, input plus output tokens, the summed cost (`nil` when every visible span's
   cost is `nil`) and whether any visible span errored. A trace with no visible span is
-  absent from the map. Options: `:config`, `:scopes`, `:timeout`.
+  absent from the map, and so is an id that is not valid UTF-8 or holds a NUL byte.
+  Options: `:config`, `:scopes`, `:timeout`.
   """
   @spec trace_totals([String.t()], keyword()) :: {:ok, %{String.t() => totals()}} | error()
-  def trace_totals(trace_ids, opts \\ [])
+  def trace_totals(trace_ids, opts \\ []) when is_list(trace_ids) do
+    case Enum.filter(trace_ids, &Span.text?/1) do
+      [] -> {:ok, %{}}
+      ids -> totals(ids, opts)
+    end
+  end
 
-  def trace_totals([], _opts), do: {:ok, %{}}
-
-  def trace_totals(trace_ids, opts) when is_list(trace_ids) do
+  defp totals(trace_ids, opts) do
     with {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
       query =
@@ -413,6 +427,16 @@ defmodule Cupel.Store do
     end
   end
 
+  # :none when a :model, :name or :scope filter is text no stored span can hold, so the read
+  # answers with nothing and binds no value Postgres would refuse.
+  defp text_filters(opts) do
+    if Enum.all?([:model, :name, :scope], &(not is_binary(opts[&1]) or Span.text?(opts[&1]))),
+      do: :ok,
+      else: :none
+  end
+
+  defp text(value), do: if(Span.text?(value), do: :ok, else: :none)
+
   # :none when the viewer can see no scope at all, so the read answers without a query.
   defp visible_scopes(opts) do
     case scopes(opts) do
@@ -423,9 +447,15 @@ defmodule Cupel.Store do
 
   defp scopes(opts) do
     case Keyword.get(opts, :scopes, :all) do
-      :all -> :all
-      scopes when is_list(scopes) -> if Enum.all?(scopes, &is_binary/1), do: scopes, else: []
-      _ -> []
+      :all ->
+        :all
+
+      # An entry Postgres would refuse as text names no stored scope, so it is dropped.
+      scopes when is_list(scopes) ->
+        if Enum.all?(scopes, &is_binary/1), do: Enum.filter(scopes, &Span.text?/1), else: []
+
+      _ ->
+        []
     end
   end
 

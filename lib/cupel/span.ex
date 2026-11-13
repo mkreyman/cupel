@@ -183,7 +183,13 @@ defmodule Cupel.Span do
   defp json_key?(key) when is_integer(key), do: true
   defp json_key?(_), do: false
 
-  defp text?(value),
+  @doc """
+  True when `value` is a string Postgres accepts as text: valid UTF-8 with no NUL byte.
+  The one predicate for text written by `to_row/1` and for caller text a read binds as a
+  query parameter (`Cupel.Store`).
+  """
+  @spec text?(term()) :: boolean()
+  def text?(value),
     do: is_binary(value) and String.valid?(value) and not String.contains?(value, <<0>>)
 
   defp invalid(field), do: {:error, {:invalid, field}}

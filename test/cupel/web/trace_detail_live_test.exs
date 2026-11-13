@@ -320,6 +320,15 @@ defmodule Cupel.Web.TraceDetailLiveTest do
     refute same =~ "globex"
   end
 
+  # Review #6 finding 5: a NUL byte in the id is not found, not a database error.
+  test "a trace id with a NUL byte gets the not-found page", %{conn: conn} do
+    agent_trace()
+    {:ok, view, _} = live(viewer(conn, :all), path("abc%00"))
+
+    assert text(view, "#cupel-trace-empty") == @not_found
+    refute has_element?(view, "#flash-error")
+  end
+
   # TC-1.12.7 (AC-1.12.6): a viewer with no scope gets the same page and no read.
   test "a viewer with no scope gets the not-found page without a store call", %{conn: conn} do
     %{trace_id: id} = agent_trace()

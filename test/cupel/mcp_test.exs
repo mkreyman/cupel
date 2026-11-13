@@ -462,6 +462,25 @@ defmodule Cupel.MCPTest do
                  "span_id" => "nope"
                })
     end
+
+    # Review #6 finding 5: text Postgres would refuse is not found, not a database error.
+    test "a NUL byte in a trace id or a search filter finds nothing", %{conn: conn} = ctx do
+      conn = viewer(conn)
+      text = "No trace with that id is visible to you."
+      assert {true, ^text} = call_tool(conn, "get_trace", %{"trace_id" => "\u0000"})
+
+      assert {true, ^text} =
+               call_tool(conn, "get_trace", %{"trace_id" => ctx.root.trace_id <> "\u0000"})
+
+      for {arg, value} <- [
+            {"model", "m1\u0000"},
+            {"name_contains", "\u0000"},
+            {"scope", "acme\u0000"}
+          ] do
+        assert {false, %{"traces" => [], "total" => 0}} =
+                 call_tool(conn, "search_traces", %{"since" => "7d", arg => value})
+      end
+    end
   end
 
   # TC-1.19.5

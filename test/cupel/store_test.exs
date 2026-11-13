@@ -437,4 +437,55 @@ defmodule Cupel.StoreTest do
       assert Store.get_trace(123, config: cfg) == {:error, :not_found}
     end
   end
+
+  # Review #6 finding 5: a caller string that Span.to_row would refuse on write (a NUL byte,
+  # invalid UTF-8) never reaches Postgres, so a healthy database is never :unavailable.
+  describe "text the database would refuse" do
+    setup %{cfg: cfg} do
+      [root | _] =
+        insert!(
+          trace(spans: 2, scope: "a", model: "m", name: "n", status: :error),
+          cfg
+        )
+
+      %{id: root.trace_id}
+    end
+
+    @bad ["x\0", <<0>>, <<0xFF>>, "m" <> <<0xC3>>]
+
+    test "get_trace with such a trace_id is not found", %{cfg: cfg, id: id} do
+      for bad <- @bad ++ [id <> <<0>>] do
+        assert Store.get_trace(bad, config: cfg) == {:error, :not_found}, inspect(bad)
+      end
+    end
+
+    test "a text filter with such a value matches nothing", %{cfg: cfg} do
+      for key <- [:model, :name, :scope], bad <- @bad do
+        assert Store.list_traces([{key, bad}, config: cfg]) == {:ok, []}, inspect({key, bad})
+        assert Store.count_traces([{key, bad}, config: cfg]) == {:ok, 0}, inspect({key, bad})
+      end
+    end
+
+    test "a scopes list drops such entries", %{cfg: cfg, id: id} do
+      for bad <- @bad do
+        assert root_ids(Store.list_traces(config: cfg, scopes: ["a", bad])) == [id]
+        assert Store.count_traces(config: cfg, scopes: [bad, "a"]) == {:ok, 1}
+        assert {:ok, %{spans: [_, _]}} = Store.get_trace(id, config: cfg, scopes: ["a", bad])
+        assert {:ok, %{^id => _}} = Store.trace_totals([id], config: cfg, scopes: [bad, "a"])
+        assert {:ok, [%{calls: 2}]} = Store.usage(config: cfg, scopes: ["a", bad])
+
+        assert Store.list_traces(config: cfg, scopes: [bad]) == {:ok, []}
+        assert Store.get_trace(id, config: cfg, scopes: [bad]) == {:error, :not_found}
+        assert Store.usage(config: cfg, scopes: [bad]) == {:ok, []}
+      end
+    end
+
+    test "trace_totals skips such ids", %{cfg: cfg, id: id} do
+      for bad <- @bad do
+        assert {:ok, totals} = Store.trace_totals([bad, id], config: cfg)
+        assert Map.keys(totals) == [id]
+        assert Store.trace_totals([bad], config: cfg) == {:ok, %{}}
+      end
+    end
+  end
 end

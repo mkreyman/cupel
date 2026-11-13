@@ -46,11 +46,48 @@ if Code.ensure_loaded?(:otel_exporter) do
     | `name` | for a tool span `gen_ai.tool.name`, `tool.name`; else the span's name |
     | `error` | the status message, else `error.type` |
 
-    A JSON string in `input` or `output` is decoded; any other value is stored as given. A
-    token count given as an integer string is parsed. Every attribute the table does not
-    consume (including the flattened `llm.input_messages.N.*` keys, `llm.token_count.total`
-    and `llm.cost.*`) stays in `attributes` under its original key; consumed keys, deprecated
-    aliases included, do not. Cupel computes its own cost.
+    A string in `input` or `output` that is a JSON object or array is decoded; any other
+    value, a string holding a JSON number or `true` included, is stored as given, so text
+    stays text for the redactors. A token count given as an integer string is parsed.
+
+    ## Content attributes
+
+    An attribute that carries prompt, completion, message, tool-argument, tool-result or
+    document text never stays in `attributes`: it moves into `input` or `output`, the two
+    fields every redactor (`Cupel.Redactor.HashContent` included) rewrites. A key is a
+    content key when it equals one of the keys below, or starts with one of the prefixes
+    below followed by `.` (so `llm.input_messages` covers
+    `llm.input_messages.0.message.content`):
+
+      * input side, keys: `input.value`, `gen_ai.input.messages`,
+        `gen_ai.tool.call.arguments`, `gen_ai.system_instructions`,
+        `gen_ai.retrieval.query.text`, `tool.parameters`, `reranker.query`, `embedding.text`,
+        `audio.transcript`
+      * input side, prefixes: `llm.input_messages`, `llm.prompts`, `llm.prompt_template`,
+        `input.documents`, `gen_ai.prompt` (deprecated; `gen_ai.prompt.name`, a prompt's
+        name, is not content), `tool_call`, `message`, `message_content`, `document`,
+        `reranker.input_documents`, `embedding.embeddings`
+      * output side, keys: `output.value`, `gen_ai.output.messages`,
+        `gen_ai.tool.call.result`, `llm.function_call`, `gen_ai.evaluation.explanation`,
+        `evaluation.explanation`, `annotation.explanation`
+      * output side, prefixes: `llm.output_messages`, `llm.choices`, `output.documents`,
+        `gen_ai.completion` (deprecated), `retrieval.documents`, `gen_ai.retrieval.documents`,
+        `reranker.output_documents`
+
+    The `input` row of the table above picks the main value. When the span carries no other
+    input-side content key, `input` is that value alone, as before. When it does, `input` is
+    a map: `%{"value" => main, "attributes" => %{key => value}}`, where `"attributes"` holds
+    every other input-side content key under its original attribute key (a JSON object or
+    array string decoded, as above), and `"value"` is absent when no main key is present.
+    `output` is built the same way from the output-side keys. A content key whose value is
+    `nil` is dropped. Tool definitions (`llm.tools.*`, `gen_ai.tool.definitions`,
+    `gen_ai.tool.description`) are written by the developer, not the user, and stay in
+    `attributes`.
+
+    Every other attribute the table does not consume (`llm.token_count.total`,
+    `llm.cost.*`, `llm.invocation_parameters`, `http.*`, ...) stays in `attributes` under its
+    original key; consumed keys, deprecated aliases included, do not. Cupel computes its own
+    cost.
 
     Sources, read 2026-11-12:
 
@@ -133,7 +170,52 @@ if Code.ensure_loaded?(:otel_exporter) do
                        @model_keys ++
                        @provider_keys ++
                        @input_token_keys ++
-                       @output_token_keys ++ @input_keys ++ @output_keys
+                       @output_token_keys
+
+    # Content attributes (see the moduledoc): every key that carries prompt, completion,
+    # message, tool or document text, and the side whose redactors must see it. A prefix
+    # matches the key itself or the key followed by ".". Main keys (@input_keys,
+    # @output_keys) are listed here too.
+    @input_content_keys @input_keys ++
+                          [
+                            "gen_ai.system_instructions",
+                            "gen_ai.retrieval.query.text",
+                            "tool.parameters",
+                            "reranker.query",
+                            "embedding.text",
+                            "audio.transcript"
+                          ]
+    @input_content_prefixes [
+      "llm.input_messages",
+      "llm.prompts",
+      "llm.prompt_template",
+      "input.documents",
+      "gen_ai.prompt",
+      "tool_call",
+      "message",
+      "message_content",
+      "document",
+      "reranker.input_documents",
+      "embedding.embeddings"
+    ]
+    @output_content_keys @output_keys ++
+                           [
+                             "llm.function_call",
+                             "gen_ai.evaluation.explanation",
+                             "evaluation.explanation",
+                             "annotation.explanation"
+                           ]
+    @output_content_prefixes [
+      "llm.output_messages",
+      "llm.choices",
+      "output.documents",
+      "gen_ai.completion",
+      "retrieval.documents",
+      "gen_ai.retrieval.documents",
+      "reranker.output_documents"
+    ]
+    # Matched by a content prefix but holding no content.
+    @not_content ["gen_ai.prompt.name"]
 
     @remote_parent_key "cupel.remote_parent_span_id"
 
@@ -197,7 +279,7 @@ if Code.ensure_loaded?(:otel_exporter) do
       consumed =
         [scope_attribute | @always_consumed] ++ error_consumed ++ name_consumed
 
-      rest = Map.drop(attrs, consumed)
+      {inputs, outputs, rest} = attrs |> Map.drop(consumed) |> split_content()
       rest = if remote, do: Map.put(rest, @remote_parent_key, remote), else: rest
 
       %{
@@ -209,8 +291,8 @@ if Code.ensure_loaded?(:otel_exporter) do
         name: name,
         model: first(attrs, @model_keys),
         provider: first(attrs, @provider_keys),
-        input: attrs |> first(@input_keys) |> decode(),
-        output: attrs |> first(@output_keys) |> decode(),
+        input: place(inputs, @input_keys),
+        output: place(outputs, @output_keys),
         input_tokens: attrs |> first(@input_token_keys) |> tokens(),
         output_tokens: attrs |> first(@output_token_keys) |> tokens(),
         cost: nil,
@@ -352,10 +434,60 @@ if Code.ensure_loaded?(:otel_exporter) do
       end)
     end
 
+    # Splits the unconsumed attributes into input-side content, output-side content and the
+    # rest. Every content key leaves the rest, whatever its value.
+    defp split_content(attrs) do
+      Enum.reduce(attrs, {%{}, %{}, %{}}, fn {key, value}, {inputs, outputs, rest} ->
+        case content_side(key) do
+          :input -> {Map.put(inputs, key, value), outputs, rest}
+          :output -> {inputs, Map.put(outputs, key, value), rest}
+          nil -> {inputs, outputs, Map.put(rest, key, value)}
+        end
+      end)
+    end
+
+    defp content_side(key) when key in @not_content, do: nil
+
+    defp content_side(key) do
+      cond do
+        content?(key, @input_content_keys, @input_content_prefixes) -> :input
+        content?(key, @output_content_keys, @output_content_prefixes) -> :output
+        true -> nil
+      end
+    end
+
+    defp content?(key, keys, prefixes) do
+      key in keys or
+        Enum.any?(prefixes, &(key == &1 or String.starts_with?(key, &1 <> ".")))
+    end
+
+    # The first main key present is the value; any other content key of the side goes under
+    # "attributes" (see the moduledoc). A nil value is dropped.
+    defp place(content, main_keys) do
+      content = Map.reject(content, fn {_key, value} -> is_nil(value) end)
+      main_key = Enum.find(main_keys, &Map.has_key?(content, &1))
+      others = Map.delete(content, main_key)
+
+      cond do
+        others == %{} and main_key == nil ->
+          nil
+
+        others == %{} ->
+          decode(content[main_key])
+
+        true ->
+          others = Map.new(others, fn {key, value} -> {key, decode(value)} end)
+          placed = %{"attributes" => others}
+          if main_key, do: Map.put(placed, "value", decode(content[main_key])), else: placed
+      end
+    end
+
+    # Only a JSON object or array is decoded: a string holding a JSON number or literal
+    # stays a string, so a redactor that rewrites text still sees it.
     defp decode(value) when is_binary(value) do
       case Jason.decode(value) do
-        {:ok, decoded} -> decoded
-        {:error, _} -> value
+        {:ok, decoded} when is_map(decoded) or is_list(decoded) -> decoded
+        _ -> value
       end
     end
 

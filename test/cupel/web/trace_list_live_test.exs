@@ -233,6 +233,18 @@ defmodule Cupel.Web.TraceListLiveTest do
       refute render(view) =~ @no_traces
     end
 
+    # Review #6 finding 5: a NUL byte in a filter matches nothing; it is not a database error.
+    test "a filter holding a NUL byte matches nothing", %{conn: conn} do
+      root!(name: "x")
+
+      for query <- ["model=%00", "q=a%00b"] do
+        {:ok, view, _} = live(viewer(conn, :all), "/cupel?range=30d&" <> query)
+
+        assert has_element?(view, "#cupel-traces-empty", @no_match), query
+        refute has_element?(view, "#flash-error"), query
+      end
+    end
+
     test "the default 24h range counts as a filter", %{conn: conn} do
       root!(started_at: ago(3 * 86_400))
       {:ok, view, _} = live(viewer(conn, :all), "/cupel")
