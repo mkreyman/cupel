@@ -1,0 +1,387 @@
+defmodule Cupel.StoreTest do
+  use Cupel.DataCase, async: true
+
+  alias Cupel.Span
+  alias Cupel.Store
+  alias Cupel.Test.RepoErrors
+
+  setup do
+    %{cfg: config([])}
+  end
+
+  defp insert!(spans, cfg) do
+    assert {:ok, %{invalid: 0}} = Store.insert_all(spans, config: cfg)
+    spans
+  end
+
+  defp root_ids({:ok, spans}), do: Enum.map(spans, & &1.trace_id)
+
+  # TC-1.3.1
+  describe "insert_all/2" do
+    test "writes valid spans, skips invalid ones, and stores a re-sent batch once", %{cfg: cfg} do
+      spans = trace(spans: 3) ++ [span(%{kind: :foo})]
+
+      assert Store.insert_all(spans, config: cfg) == {:ok, %{inserted: 3, invalid: 1}}
+
+      assert Store.insert_all(Enum.take(spans, 3), config: cfg) ==
+               {:ok, %{inserted: 0, invalid: 0}}
+
+      assert Repo.aggregate(Span, :count) == 3
+    end
+
+    test "stores a span sent twice in one batch once", %{cfg: cfg} do
+      span = span(%{})
+      assert Store.insert_all([span, span], config: cfg) == {:ok, %{inserted: 1, invalid: 0}}
+    end
+
+    test "an empty or all-invalid batch makes no database call" do
+      cfg = config(repo: Cupel.Test.FailingRepo)
+      assert Store.insert_all([], config: cfg) == {:ok, %{inserted: 0, invalid: 0}}
+
+      assert Store.insert_all([span(%{name: ""})], config: cfg) ==
+               {:ok, %{inserted: 0, invalid: 1}}
+    end
+
+    test "writes a batch larger than one chunk", %{cfg: cfg} do
+      spans = for _ <- 1..2_101, do: span(%{})
+      assert Store.insert_all(spans, config: cfg) == {:ok, %{inserted: 2_101, invalid: 0}}
+      assert Repo.aggregate(Span, :count) == 2_101
+    end
+
+    test "writes into the configured prefix" do
+      prefix = "sl_store_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE TABLE "#{prefix}".cupel_spans (LIKE public.cupel_spans INCLUDING ALL)]
+      )
+
+      cfg = config(prefix: prefix)
+
+      assert {:ok, %{inserted: 3}} = Store.insert_all(trace(spans: 3), config: cfg)
+      assert Repo.aggregate(Span, :count) == 0
+      assert {:ok, 1} = Store.count_traces(config: cfg)
+    end
+  end
+
+  # TC-1.3.2
+  describe "database errors" do
+    test "come back as tagged tuples, never raised" do
+      cfg = config(repo: Cupel.Test.FailingRepo)
+
+      assert Store.insert_all([span(%{})], config: cfg, raise: RepoErrors.timeout()) ==
+               {:error, :timeout}
+
+      assert Store.list_traces(config: cfg, raise: %Postgrex.Error{}) == {:error, :unavailable}
+
+      assert Store.list_traces(
+               config: cfg,
+               raise: %Postgrex.Error{postgres: %{code: :undefined_table}}
+             ) == {:error, :unavailable}
+
+      assert Store.get_trace("abc",
+               config: cfg,
+               raise: %DBConnection.ConnectionError{message: "connection refused"}
+             ) == {:error, :unavailable}
+
+      assert Store.count_traces(config: cfg) == {:error, :unavailable}
+    end
+
+    test "a query past its timeout is :timeout in both shapes" do
+      cfg = config(repo: Cupel.Test.FailingRepo)
+
+      for error <- [RepoErrors.timeout(), RepoErrors.checkout_timeout()] do
+        assert Store.insert_all([span(%{})], config: cfg, raise: error) == {:error, :timeout}
+        assert Store.list_traces(config: cfg, raise: error) == {:error, :timeout}
+        assert Store.count_traces(config: cfg, raise: error) == {:error, :timeout}
+        assert Store.get_trace("abc", config: cfg, raise: error) == {:error, :timeout}
+      end
+
+      cfg = config(repo: Cupel.Test.TimeoutRepo)
+      assert Store.list_traces(config: cfg) == {:error, :timeout}
+    end
+
+    test "PagedFailingRepo serves page 1 and fails every later page", %{cfg: cfg} do
+      insert!(trace(spans: 2), cfg)
+      paged = config(repo: Cupel.Test.PagedFailingRepo)
+
+      assert {:ok, [_]} = Store.list_traces(config: paged)
+      assert {:ok, [_]} = Store.list_traces(config: paged, offset: 0)
+      assert Store.count_traces(config: paged) == {:ok, 1}
+      assert Store.list_traces(config: paged, offset: 50) == {:error, :unavailable}
+    end
+
+    test "a repo that is not started is :unavailable" do
+      cfg = config(repo: Cupel.Test.UnstartedRepo)
+      assert Store.list_traces(config: cfg) == {:error, :unavailable}
+      assert Store.count_traces(config: cfg) == {:error, :unavailable}
+      assert Store.get_trace("abc", config: cfg) == {:error, :unavailable}
+      assert Store.insert_all([span(%{})], config: cfg) == {:error, :unavailable}
+    end
+
+    test "an exception that is not a database error is not swallowed" do
+      cfg = config(repo: Cupel.Test.FailingRepo)
+
+      assert_raise ArgumentError, fn ->
+        Store.list_traces(config: cfg, raise: %ArgumentError{message: "bug"})
+      end
+    end
+  end
+
+  # TC-1.3.3
+  describe "list_traces/1" do
+    setup %{cfg: cfg} do
+      base = ~U[2026-11-12 00:00:00.000000Z]
+
+      traces =
+        for i <- 1..55 do
+          insert!(trace(spans: 3, started_at: DateTime.add(base, i * 60, :second)), cfg)
+        end
+
+      %{traces: traces}
+    end
+
+    test "returns roots only, newest first, 50 per page", %{cfg: cfg, traces: traces} do
+      newest_first = traces |> Enum.reverse() |> Enum.map(&hd(&1).trace_id)
+
+      assert {:ok, page1} = Store.list_traces(config: cfg)
+      assert length(page1) == 50
+      assert Enum.all?(page1, &match?(%Span{parent_span_id: nil}, &1))
+      assert Enum.map(page1, & &1.trace_id) == Enum.take(newest_first, 50)
+
+      assert root_ids(Store.list_traces(config: cfg, offset: 50)) == Enum.drop(newest_first, 50)
+      assert {:ok, capped} = Store.list_traces(config: cfg, limit: 1_000)
+      assert length(capped) == 55
+    end
+
+    test "caps a page at 200 rows", %{cfg: cfg} do
+      insert!(for(_ <- 1..200, do: span(%{})), cfg)
+      assert {:ok, page} = Store.list_traces(config: cfg, limit: 1_000)
+      assert length(page) == 200
+    end
+
+    test "breaks a started_at tie by id descending", %{cfg: cfg} do
+      at = ~U[2030-01-01 00:00:00.000000Z]
+      [a] = insert!([span(%{started_at: at})], cfg)
+      [b] = insert!([span(%{started_at: at})], cfg)
+      assert {:ok, [first, second | _]} = Store.list_traces(config: cfg)
+      assert {first.span_id, second.span_id} == {b.span_id, a.span_id}
+    end
+
+    test "ignores a bad limit or offset", %{cfg: cfg} do
+      assert {:ok, page} = Store.list_traces(config: cfg, limit: 0, offset: -3)
+      assert length(page) == 50
+      assert {:ok, page} = Store.list_traces(config: cfg, limit: "10")
+      assert length(page) == 50
+    end
+  end
+
+  # TC-1.3.4
+  describe "filters" do
+    setup %{cfg: cfg} do
+      a_root = span(%{scope: "tenant-a", started_at: ~U[2026-11-12 10:00:00Z]})
+
+      a = [
+        a_root,
+        span(%{
+          trace_id: a_root.trace_id,
+          parent_span_id: a_root.span_id,
+          scope: "tenant-a",
+          model: "claude-sonnet-4-5",
+          started_at: ~U[2026-11-12 10:00:01Z]
+        })
+      ]
+
+      b_root = span(%{scope: "tenant-b", started_at: ~U[2026-11-12 12:00:00Z]})
+
+      b = [
+        b_root,
+        span(%{
+          trace_id: b_root.trace_id,
+          parent_span_id: b_root.span_id,
+          kind: :tool,
+          scope: "tenant-b",
+          status: :error,
+          model: "gpt-5",
+          started_at: ~U[2026-11-12 12:00:01Z]
+        })
+      ]
+
+      insert!(a ++ b, cfg)
+      %{a: a_root.trace_id, b: b_root.trace_id}
+    end
+
+    test "each filter narrows the list", %{cfg: cfg, a: a, b: b} do
+      assert root_ids(Store.list_traces(config: cfg, scope: "tenant-a")) == [a]
+      assert root_ids(Store.list_traces(config: cfg, model: "gpt-5")) == [b]
+      assert root_ids(Store.list_traces(config: cfg, status: :error)) == [b]
+      assert root_ids(Store.list_traces(config: cfg, status: :ok)) == [a]
+
+      assert root_ids(
+               Store.list_traces(
+                 config: cfg,
+                 from: ~U[2026-11-12 11:00:00Z],
+                 to: ~U[2026-11-12 13:00:00Z]
+               )
+             ) == [b]
+    end
+
+    test "from is inclusive and to is exclusive", %{cfg: cfg, a: a, b: b} do
+      assert root_ids(Store.list_traces(config: cfg, from: ~U[2026-11-12 10:00:00Z])) == [b, a]
+      assert root_ids(Store.list_traces(config: cfg, to: ~U[2026-11-12 12:00:00Z])) == [a]
+    end
+
+    test "filters combine", %{cfg: cfg} do
+      assert {:ok, []} = Store.list_traces(config: cfg, scope: "tenant-a", status: :error)
+      assert {:ok, 0} = Store.count_traces(config: cfg, scope: "tenant-a", model: "gpt-5")
+    end
+
+    test "a nil filter value is no filter", %{cfg: cfg, a: a, b: b} do
+      assert root_ids(Store.list_traces(config: cfg, scope: nil, model: nil, status: nil)) == [
+               b,
+               a
+             ]
+    end
+  end
+
+  # TC-1.3.5
+  describe "count_traces/1" do
+    test "matches the filtered total and ignores limit and offset", %{cfg: cfg} do
+      base = ~U[2026-11-12 00:00:00Z]
+
+      for i <- 1..55 do
+        status = if i <= 5, do: :error, else: :ok
+        [root | children] = trace(spans: 3, started_at: DateTime.add(base, i * 60, :second))
+        children = Enum.map(children, &%{&1 | status: status})
+        insert!([root | children], cfg)
+      end
+
+      assert Store.count_traces(config: cfg) == {:ok, 55}
+      assert Store.count_traces(config: cfg, status: :error, limit: 1, offset: 3) == {:ok, 5}
+      assert Store.count_traces(config: cfg, status: :ok) == {:ok, 50}
+    end
+  end
+
+  # TC-1.3.6
+  describe "scopes" do
+    setup %{cfg: cfg} do
+      [ta | _] = insert!(trace(spans: 2, scope: "tenant-a"), cfg)
+      [tb | _] = insert!(trace(spans: 2, scope: "tenant-b"), cfg)
+      [tn | _] = insert!(trace(spans: 2, scope: nil), cfg)
+      %{a: ta.trace_id, b: tb.trace_id, n: tn.trace_id}
+    end
+
+    test "a viewer restricted to one scope never sees another", %{cfg: cfg, a: a, b: b, n: n} do
+      only_a = [config: cfg, scopes: ["tenant-a"]]
+
+      assert root_ids(Store.list_traces(only_a)) == [a]
+      assert Store.count_traces(only_a) == {:ok, 1}
+      assert Store.get_trace(b, only_a) == {:error, :not_found}
+      assert Store.get_trace(n, only_a) == {:error, :not_found}
+      assert {:ok, [_, _]} = Store.get_trace(a, only_a)
+
+      assert Store.list_traces(config: cfg, scopes: []) == {:ok, []}
+      assert Store.count_traces(config: cfg, scopes: []) == {:ok, 0}
+      assert Store.get_trace(a, config: cfg, scopes: []) == {:error, :not_found}
+
+      assert {:ok, all} = Store.list_traces(config: cfg, scopes: :all)
+      assert all |> Enum.map(& &1.trace_id) |> Enum.sort() == Enum.sort([a, b, n])
+      assert Store.count_traces(config: cfg) == {:ok, 3}
+
+      assert Store.list_traces(config: cfg, scope: "tenant-b", scopes: ["tenant-a"]) == {:ok, []}
+    end
+
+    test "an untagged child is visible wherever its root is", %{cfg: cfg} do
+      root = span(%{scope: "tenant-a", started_at: ~U[2026-11-12 10:00:00Z]})
+
+      children =
+        for i <- 1..2 do
+          span(%{
+            trace_id: root.trace_id,
+            parent_span_id: root.span_id,
+            scope: nil,
+            started_at: DateTime.add(root.started_at, i, :second)
+          })
+        end
+
+      insert!([root | children], cfg)
+
+      assert {:ok, spans} = Store.get_trace(root.trace_id, config: cfg, scopes: ["tenant-a"])
+      assert length(spans) == 3
+    end
+
+    test "a child in another scope is hidden and decides no filter", %{cfg: cfg} do
+      root = span(%{scope: "tenant-a", started_at: ~U[2026-11-12 10:00:00Z]})
+
+      child =
+        span(%{
+          trace_id: root.trace_id,
+          parent_span_id: root.span_id,
+          scope: "tenant-b",
+          status: :error,
+          model: "gpt-5",
+          started_at: ~U[2026-11-12 10:00:01Z]
+        })
+
+      insert!([root, child], cfg)
+      only_a = [config: cfg, scopes: ["tenant-a"]]
+
+      refute root.trace_id in root_ids(Store.list_traces([{:model, "gpt-5"} | only_a]))
+      refute root.trace_id in root_ids(Store.list_traces([{:status, :error} | only_a]))
+      assert root.trace_id in root_ids(Store.list_traces([{:status, :ok} | only_a]))
+
+      assert {:ok, [visible]} = Store.get_trace(root.trace_id, only_a)
+      assert visible.span_id == root.span_id
+
+      # Under :all the same child decides both filters.
+      assert root.trace_id in root_ids(Store.list_traces(config: cfg, model: "gpt-5"))
+      assert root.trace_id in root_ids(Store.list_traces(config: cfg, status: :error))
+    end
+
+    test "a nil-scope span whose root is missing is shown only under :all", %{cfg: cfg} do
+      orphan = span(%{parent_span_id: "00000000000000aa", scope: nil})
+      insert!([orphan], cfg)
+
+      assert Store.get_trace(orphan.trace_id, config: cfg, scopes: ["tenant-a"]) ==
+               {:error, :not_found}
+
+      assert {:ok, [_]} = Store.get_trace(orphan.trace_id, config: cfg)
+    end
+
+    test "a scopes value that is not a list of strings shows nothing", %{cfg: cfg, a: a} do
+      assert Store.list_traces(config: cfg, scopes: "tenant-a") == {:ok, []}
+      assert Store.count_traces(config: cfg, scopes: nil) == {:ok, 0}
+      assert Store.get_trace(a, config: cfg, scopes: [:tenant_a]) == {:error, :not_found}
+    end
+  end
+
+  # TC-1.3.7
+  describe "get_trace/2" do
+    test "returns the trace's spans in start order", %{cfg: cfg} do
+      root = span(%{started_at: ~U[2026-11-12 10:00:00Z]})
+
+      children =
+        for s <- [3, 1, 2] do
+          span(%{
+            trace_id: root.trace_id,
+            parent_span_id: root.span_id,
+            started_at: DateTime.add(root.started_at, s, :second),
+            name: "s#{s}"
+          })
+        end
+
+      insert!(Enum.reverse([root | children]), cfg)
+
+      assert {:ok, spans} = Store.get_trace(root.trace_id, config: cfg)
+      assert Enum.map(spans, & &1.name) == ["span", "s1", "s2", "s3"]
+
+      assert Store.get_trace("0000000000000000000000000000ffff", config: cfg) ==
+               {:error, :not_found}
+    end
+
+    test "a trace_id that is not a string is not found", %{cfg: cfg} do
+      assert Store.get_trace(nil, config: cfg) == {:error, :not_found}
+      assert Store.get_trace(123, config: cfg) == {:error, :not_found}
+    end
+  end
+end

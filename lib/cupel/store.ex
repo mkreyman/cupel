@@ -1,0 +1,310 @@
+defmodule Cupel.Store do
+  @moduledoc false
+
+  # Every read and write of cupel_spans. Plain functions in the caller's process against
+  # the host's repo (config.repo, in config.prefix); no state between calls.
+  #
+  # Scope rule: opts[:scopes] is :all (default, unrestricted) or a list of scope strings.
+  # A trace's scope is its root span's scope; a span's effective scope is its own, or its
+  # root's when its own is nil. With a list, list/count return only traces whose root
+  # scope is in it, get_trace returns only spans whose effective scope is in it, and the
+  # :model and :status filters look only at spans the viewer can see. Any other :scopes
+  # value is treated as an empty list, so a bad value never widens what a viewer sees.
+  #
+  # Database failures come back as {:error, :timeout | :unavailable}; nothing raises.
+
+  import Ecto.Query
+
+  alias Cupel.Config
+  alias Cupel.Span
+
+  @insert_timeout 15_000
+  @read_timeout 5_000
+  # 18 bound columns x 1,000 rows stays under Postgres's 65,535 parameters.
+  @chunk_size 1_000
+  @page_size 50
+  @max_page_size 200
+
+  @type error :: {:error, :timeout | :unavailable}
+  @type scopes :: :all | [String.t()]
+
+  @doc """
+  Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
+  each idempotent, so a retry after a partial success writes only what is missing. Spans
+  `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. Options: `:config`
+  (default `Cupel.Config.get/0`), `:timeout` per chunk (default 15,000 ms).
+  """
+  @spec insert_all([map()], keyword()) ::
+          {:ok, %{inserted: non_neg_integer(), invalid: non_neg_integer()}} | error()
+  def insert_all(spans, opts \\ []) when is_list(spans) do
+    {rows, invalid} = to_rows(spans)
+
+    case rows do
+      [] ->
+        {:ok, %{inserted: 0, invalid: invalid}}
+
+      rows ->
+        config = config(opts)
+
+        repo_opts =
+          repo_opts(opts, config, @insert_timeout) ++
+            [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
+
+        wrap(fn ->
+          {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
+        end)
+    end
+  end
+
+  defp insert_chunks(rows, repo, repo_opts) do
+    rows
+    |> Enum.chunk_every(@chunk_size)
+    |> Enum.reduce(0, fn chunk, acc ->
+      {count, _} = repo.insert_all(Span, chunk, repo_opts)
+      acc + count
+    end)
+  end
+
+  @doc """
+  Lists root spans (one per trace), newest first (`started_at` then `id`, descending).
+
+  Options: `:config`, `:scopes` (default `:all`), `:limit` (default 50, at most 200),
+  `:offset` (default 0), `:timeout` (default 5,000 ms), and the filters `:scope` (the
+  root's scope), `:from` (inclusive) and `:to` (exclusive) on the root's `started_at`,
+  `:model` (some visible span of the trace used it) and `:status` (`:error` when some
+  visible span errored, `:ok` when none did). A filter given as `nil` is not applied.
+  """
+  @spec list_traces(keyword()) :: {:ok, [Span.t()]} | error()
+  def list_traces(opts \\ []) do
+    case scopes(opts) do
+      [] ->
+        {:ok, []}
+
+      scopes ->
+        config = config(opts)
+
+        query =
+          opts
+          |> traces_query(scopes)
+          |> order_by([span: s], desc: s.started_at, desc: s.id)
+          |> limit(^limit(opts))
+          |> offset(^offset(opts))
+
+        wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+    end
+  end
+
+  @doc """
+  Counts the traces `list_traces/1` matches with the same filters and scopes, ignoring
+  `:limit` and `:offset`.
+  """
+  @spec count_traces(keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_traces(opts \\ []) do
+    case scopes(opts) do
+      [] ->
+        {:ok, 0}
+
+      scopes ->
+        config = config(opts)
+        query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
+        wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
+    end
+  end
+
+  @doc """
+  Returns every span of `trace_id` the viewer can see, in start order (`started_at` then
+  `id`, ascending), or `{:error, :not_found}` when there is none. Options: `:config`,
+  `:scopes`, `:timeout`.
+  """
+  @spec get_trace(String.t(), keyword()) :: {:ok, [Span.t()]} | {:error, :not_found} | error()
+  def get_trace(trace_id, opts \\ [])
+
+  def get_trace(trace_id, opts) when is_binary(trace_id) do
+    case scopes(opts) do
+      [] ->
+        {:error, :not_found}
+
+      scopes ->
+        config = config(opts)
+
+        query =
+          from(s in Span,
+            as: :span,
+            where: s.trace_id == ^trace_id,
+            order_by: [asc: s.started_at, asc: s.id]
+          )
+          |> visible_spans(scopes)
+
+        wrap(fn ->
+          query
+          |> config.repo.all(repo_opts(opts, config, @read_timeout))
+          |> found()
+        end)
+    end
+  end
+
+  def get_trace(_trace_id, _opts), do: {:error, :not_found}
+
+  defp found([]), do: {:error, :not_found}
+  defp found(spans), do: {:ok, spans}
+
+  ## Queries
+
+  defp traces_query(opts, scopes) do
+    from(s in Span, as: :span, where: is_nil(s.parent_span_id))
+    |> restrict_roots(scopes)
+    |> filter_root_scope(opts[:scope])
+    |> filter_from(opts[:from])
+    |> filter_to(opts[:to])
+    |> filter_model(opts[:model], scopes)
+    |> filter_status(opts[:status], scopes)
+  end
+
+  defp restrict_roots(query, :all), do: query
+  defp restrict_roots(query, scopes), do: where(query, [span: s], s.scope in ^scopes)
+
+  defp filter_root_scope(query, scope) when is_binary(scope),
+    do: where(query, [span: s], s.scope == ^scope)
+
+  defp filter_root_scope(query, _), do: query
+
+  defp filter_from(query, %DateTime{} = from), do: where(query, [span: s], s.started_at >= ^from)
+  defp filter_from(query, _), do: query
+
+  defp filter_to(query, %DateTime{} = to), do: where(query, [span: s], s.started_at < ^to)
+  defp filter_to(query, _), do: query
+
+  defp filter_model(query, model, scopes) when is_binary(model) do
+    spans = scopes |> trace_spans() |> where([c], c.model == ^model)
+    where(query, exists(subquery(spans)))
+  end
+
+  defp filter_model(query, _, _), do: query
+
+  defp filter_status(query, :error, scopes),
+    do: where(query, exists(subquery(errored_spans(scopes))))
+
+  defp filter_status(query, :ok, scopes),
+    do: where(query, not exists(subquery(errored_spans(scopes))))
+
+  defp filter_status(query, _, _), do: query
+
+  defp errored_spans(scopes), do: scopes |> trace_spans() |> where([c], c.status == ^:error)
+
+  # The spans of the outer root's trace that the viewer can see. The outer root's scope is
+  # already in the list, so a child's effective scope is COALESCE(child.scope, root.scope).
+  defp trace_spans(:all) do
+    from(c in Span, where: c.trace_id == parent_as(:span).trace_id, select: 1)
+  end
+
+  defp trace_spans(scopes) do
+    from(c in Span,
+      where: c.trace_id == parent_as(:span).trace_id,
+      where: coalesce(c.scope, parent_as(:span).scope) in ^scopes,
+      select: 1
+    )
+  end
+
+  defp visible_spans(query, :all), do: query
+
+  # The root is found with a lateral join on the same trace (the earliest span with no
+  # parent), so a trace with no stored root leaves its nil-scope spans hidden.
+  defp visible_spans(query, scopes) do
+    root =
+      from(r in Span,
+        where: r.trace_id == parent_as(:span).trace_id and is_nil(r.parent_span_id),
+        order_by: [asc: r.started_at, asc: r.id],
+        limit: 1,
+        select: %{scope: r.scope}
+      )
+
+    from(s in query,
+      left_lateral_join: r in subquery(root),
+      on: true,
+      where: coalesce(s.scope, r.scope) in ^scopes
+    )
+  end
+
+  ## Options
+
+  defp config(opts) do
+    case Keyword.get(opts, :config) do
+      %Config{} = config -> config
+      _ -> Config.get()
+    end
+  end
+
+  defp scopes(opts) do
+    case Keyword.get(opts, :scopes, :all) do
+      :all -> :all
+      scopes when is_list(scopes) -> if Enum.all?(scopes, &is_binary/1), do: scopes, else: []
+      _ -> []
+    end
+  end
+
+  defp limit(opts) do
+    case Keyword.get(opts, :limit) do
+      n when is_integer(n) and n > 0 -> min(n, @max_page_size)
+      _ -> @page_size
+    end
+  end
+
+  defp offset(opts) do
+    case Keyword.get(opts, :offset) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 0
+    end
+  end
+
+  # The caller's options other than the Store's own go through to the repo (a real Ecto
+  # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
+  # :raise), with the instance's prefix.
+  @store_opts [:config, :scopes, :scope, :from, :to, :model, :status, :limit, :offset]
+
+  defp repo_opts(opts, config, default_timeout) do
+    opts
+    |> Keyword.drop(@store_opts)
+    |> Keyword.put(:prefix, config.prefix)
+    |> Keyword.put_new(:timeout, default_timeout)
+  end
+
+  defp to_rows(spans) do
+    {rows, invalid} =
+      Enum.reduce(spans, {[], 0}, fn span, {rows, invalid} ->
+        case Span.to_row(span) do
+          {:ok, row} -> {[row | rows], invalid}
+          {:error, _} -> {rows, invalid + 1}
+        end
+      end)
+
+    {Enum.reverse(rows), invalid}
+  end
+
+  ## Errors
+
+  # db_connection 2.10.2 / postgrex 0.22.4: a query past its :timeout makes the pool
+  # disconnect and Postgrex cancel the statement, so the caller sees a Postgrex.Error with
+  # code :query_canceled (a statement_timeout gives the same code); on an owned (sandbox)
+  # connection it sees a ConnectionError saying the client "timed out because it ...
+  # checked out the connection". Every other connection or Postgres error is :unavailable,
+  # and so is a repo that is not started.
+  defp wrap(fun) do
+    fun.()
+  rescue
+    e in DBConnection.ConnectionError ->
+      if e.message =~ "timed out because it", do: {:error, :timeout}, else: {:error, :unavailable}
+
+    e in Postgrex.Error ->
+      case e do
+        %{postgres: %{code: :query_canceled}} -> {:error, :timeout}
+        _ -> {:error, :unavailable}
+      end
+
+    e in RuntimeError ->
+      if String.starts_with?(e.message, "could not lookup Ecto repo"),
+        do: {:error, :unavailable},
+        else: reraise(e, __STACKTRACE__)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+end

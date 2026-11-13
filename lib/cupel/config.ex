@@ -11,7 +11,8 @@ defmodule Cupel.Config do
     prefix: [type: :string, default: "public"],
     # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
     dashboard_query_timeout: [type: :pos_integer, default: 5_000],
-    dashboard_store: [type: :module, default: Cupel.Store]
+    dashboard_store: [type: :module, default: Cupel.Store],
+    redactors: [type: :redactors, default: []]
   ]
 
   @keys Keyword.keys(@schema)
@@ -23,7 +24,8 @@ defmodule Cupel.Config do
           repo: module(),
           prefix: String.t(),
           dashboard_query_timeout: pos_integer(),
-          dashboard_store: module()
+          dashboard_store: module(),
+          redactors: [{module(), keyword()}]
         }
 
   @type type ::
@@ -36,6 +38,7 @@ defmodule Cupel.Config do
           | {:list, type()}
           | {:in, [term()]}
           | {:fun, non_neg_integer()}
+          | :redactors
 
   @doc "The keys every configuration accepts."
   @spec keys() :: [atom()]
@@ -63,6 +66,8 @@ defmodule Cupel.Config do
     end)
 
     Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
+
+    opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
 
     struct!(__MODULE__, opts)
   end
@@ -139,6 +144,35 @@ defmodule Cupel.Config do
   defp valid?(value, {:in, values}), do: value in values
   defp valid?(value, {:fun, arity}), do: is_function(value, arity)
 
+  defp valid?(value, :redactors) do
+    is_list(value) and
+      Enum.all?(value, fn
+        {module, opts} -> valid?(module, :module) and is_list(opts) and Keyword.keyword?(opts)
+        module -> valid?(module, :module)
+      end)
+  end
+
+  # Turns each validated value into the shape the struct holds. A redactor entry becomes
+  # {module, opts} (a bare module gets []), and its module must be loaded and export redact/2,
+  # so a typo fails the boot instead of every span at write time.
+  defp normalize(:redactors, redactors) do
+    Enum.map(redactors, fn entry ->
+      {module, opts} =
+        case entry do
+          {module, opts} -> {module, opts}
+          module -> {module, []}
+        end
+
+      unless Code.ensure_loaded?(module) and function_exported?(module, :redact, 2) do
+        raise ArgumentError, "Cupel redactor #{inspect(module)} does not define redact/2"
+      end
+
+      {module, opts}
+    end)
+  end
+
+  defp normalize(_key, value), do: value
+
   defp describe(:module), do: "a module"
   defp describe(:atom), do: "an atom"
   defp describe(:string), do: "a string"
@@ -148,6 +182,7 @@ defmodule Cupel.Config do
   defp describe({:list, t}), do: "a list of #{plural(t)}"
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
+  defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
 
   defp plural(:module), do: "modules"
   defp plural(:atom), do: "atoms"

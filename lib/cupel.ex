@@ -17,6 +17,8 @@ defmodule Cupel do
 
   alias Cupel.Config
 
+  require Logger
+
   @typedoc "One span, as every ingest path produces it and the store writes it."
   @type span_map :: %{
           trace_id: String.t(),
@@ -65,6 +67,11 @@ defmodule Cupel do
   @impl Supervisor
   def init(%Config{} = config) do
     :ok = Config.put(config)
+
+    if config.redactors == [] do
+      Logger.warning(Cupel.Redactor.no_redactor_warning(), cupel: config.name)
+    end
+
     Supervisor.init([], strategy: :one_for_one)
   end
 end
