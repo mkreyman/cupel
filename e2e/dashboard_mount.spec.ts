@@ -33,10 +33,16 @@ for (const width of [390, 1440]) {
       const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
       expect(scrollWidth).toBeLessThanOrEqual(width);
 
-      const link = page.locator("#cupel-nav-traces");
-      await expect(link).toHaveAttribute("aria-current", "page");
-      const box = await link.boundingBox();
-      expect(box!.height).toBeGreaterThanOrEqual(44);
+      await expect(page.locator("#cupel-nav-traces")).toHaveAttribute("aria-current", "page");
+
+      // G30 (AC-1.10.8): every navigation link, not only the current one, is at least 44 px.
+      const links = page.locator("#cupel-nav a");
+      const ids = await links.evaluateAll((els) => els.map((el) => el.id));
+      expect(ids).toEqual(["cupel-nav-traces", "cupel-nav-datasets", "cupel-nav-experiments"]);
+      for (const id of ids) {
+        const box = await page.locator(`#${id}`).boundingBox();
+        expect(box!.height, `#${id} height`).toBeGreaterThanOrEqual(44);
+      }
 
       // Header and navigation share one row.
       const brand = await page.locator(".cupel-brand").boundingBox();

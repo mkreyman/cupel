@@ -1,5 +1,10 @@
 defmodule Cupel.Scorers.ExactMatch do
-  @moduledoc false
+  @moduledoc """
+  A built-in `Cupel.Scorer`: `true` when the task's output equals the example's expected
+  value, both unwrapped with `Cupel.Example.unwrap/1`. Takes no options.
+
+      use Cupel.Eval, dataset: "tickets", scorers: [Cupel.Scorers.ExactMatch], ...
+  """
 
   # True when the unwrapped output equals the unwrapped expected value
   # (Cupel.Example.unwrap/1 on both sides).
@@ -9,6 +14,7 @@ defmodule Cupel.Scorers.ExactMatch do
   alias Cupel.Example
 
   @impl Cupel.Scorer
+  @spec score(Example.t(), term(), keyword()) :: {:ok, boolean(), map()}
   def score(%Example{expected: expected}, output, _opts) do
     {:ok, unwrap(output) == Example.unwrap(expected), %{}}
   end

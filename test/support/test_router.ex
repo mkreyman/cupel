@@ -46,7 +46,8 @@ defmodule Cupel.Test.Router do
 
     cupel_dashboard "/cupel",
       resolver: Cupel.Test.Resolver,
-      config: {Cupel.Test.DashboardConfig, :build, []}
+      config: {Cupel.Test.DashboardConfig, :build, []},
+      now: {Cupel.Test.Clock, :now, []}
 
     cupel_dashboard "/locked", as: :cupel_locked
 

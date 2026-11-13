@@ -1,5 +1,9 @@
 defmodule Cupel.Dataset do
-  @moduledoc false
+  @moduledoc """
+  A named set of examples in one scope (table `cupel_datasets`), as the `Cupel.Datasets`
+  functions return it. `example_count` is filled by `Cupel.Datasets.list_datasets/1` and
+  `Cupel.Datasets.get_dataset/2`.
+  """
 
   # One row of cupel_datasets: a named set of examples in one scope (nil is one scope).
   # example_count is virtual, filled by Cupel.Datasets.list_datasets/1 and get_dataset/2.
@@ -28,11 +32,10 @@ defmodule Cupel.Dataset do
     timestamps(type: :utc_datetime_usec)
   end
 
-  @doc """
-  The changeset `Cupel.Datasets.create_dataset/2` inserts: `:name` is required, every text
-  field must be text Postgres accepts (`Cupel.Span.text?/1`), and `:scope` is nil or a
-  non-empty string, because the unique index coalesces a nil scope to `""`.
-  """
+  @doc false
+  # The changeset Cupel.Datasets.create_dataset/2 inserts: :name is required, every text
+  # field must be text Postgres accepts (Cupel.Span.text?/1), and :scope is nil or a
+  # non-empty string, because the unique index coalesces a nil scope to "".
   @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(dataset, attrs) do
     dataset

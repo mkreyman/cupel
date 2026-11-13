@@ -1,5 +1,10 @@
 defmodule Cupel.Result do
-  @moduledoc false
+  @moduledoc """
+  One example's outcome in one experiment (table `cupel_results`). `status` is `:ok`,
+  `:error` or `:timeout`; `output` is the task's output wrapped as `%{"value" => output}`
+  (read it with `Cupel.Example.unwrap/1`), nil for an error or a timeout; `scores` maps
+  each scorer's name to `%{"score" => float, "details" => map}` or `%{"error" => reason}`.
+  """
 
   # One row of cupel_results: one example's outcome in one experiment. `output` is the
   # task's output wrapped as %{"value" => output} (Cupel.Example.unwrap/1 reads it), nil

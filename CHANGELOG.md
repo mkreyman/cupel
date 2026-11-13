@@ -199,3 +199,20 @@ All notable changes to this project are documented in this file. The format foll
 - A truncated struct, tuple or other value that is not plain JSON is stored as a marker
   without a `"head"`, so content a redactor left unchanged never reaches storage; a plain
   JSON value's head is the start of its JSON (review #6, finding 7).
+- The dashboard's access decision expires: the session records when the resolver decided,
+  and a reconnect, live navigation or patch with a session older than the new
+  `cupel_dashboard` option `:session_max_age` (seconds, default 3600) reloads the same page
+  in full, so the resolver runs again and a revoked viewer loses access within that time.
+  The new `:now` option (`{module, function, args}`) is the clock it is measured with
+  (gap analysis, G27).
+- The trace page shows the writer's headless truncation marker (a struct or tuple) as
+  "Cupel stored only the size of this value: <n> KB." instead of the marker's raw JSON
+  (gap analysis, G28).
+- A cost that rounds up to a dollar reads "$1.00", not "$1.0000": the decimal places are
+  chosen by the rounded value (gap analysis, G29).
+- `Cupel.Migration`, the built-in scorers (`Cupel.Scorers.ExactMatch`, `.Contains`,
+  `.JsonMatch`, `.Judge`) and the structs hosts receive (`Cupel.Dataset`, `Cupel.Example`,
+  `Cupel.Experiment`, `Cupel.Result`) are documented public modules (gap analysis, G31).
+- The stories now say what the code does for a page past the end: LiveView 1.2 applies a
+  `push_patch` made inside `mount`, so a first load lands on the last page with no redirect
+  (gap analysis, G32).

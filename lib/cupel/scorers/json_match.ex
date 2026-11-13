@@ -1,5 +1,12 @@
 defmodule Cupel.Scorers.JsonMatch do
-  @moduledoc false
+  @moduledoc """
+  A built-in `Cupel.Scorer`: the fraction (0.0 to 1.0) of keys whose values match between
+  the task's output (a map, or a string holding a JSON object) and the example's expected
+  map. `keys:` limits the comparison (default every expected key); the details name the
+  mismatched keys. The output is compared as JSON, so atom keys match their strings.
+
+      scorers: [{Cupel.Scorers.JsonMatch, keys: ["intent", "priority"]}]
+  """
 
   # The fraction of keys whose values match between the output (a map, or a string holding
   # a JSON object) and the expected map, over opts[:keys] (default every expected key,
@@ -11,6 +18,7 @@ defmodule Cupel.Scorers.JsonMatch do
   alias Cupel.Example
 
   @impl Cupel.Scorer
+  @spec score(Example.t(), term(), keyword()) :: {:ok, float(), map()} | {:error, String.t()}
   def score(%Example{expected: expected}, output, opts) do
     case Example.unwrap(expected) do
       %{} = exp when not is_struct(exp) -> compare(exp, output, keys(exp, opts))

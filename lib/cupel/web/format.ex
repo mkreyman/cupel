@@ -37,13 +37,17 @@ defmodule Cupel.Web.Format do
 
   def duration(_), do: ""
 
-  @doc "A cost in USD: 4 decimals below $1, else 2; blank when nil."
+  @doc """
+  A cost in USD: 4 decimals below $1, else 2; blank when nil. The places are chosen by the
+  value rounded to 4 decimals, so 0.99995 reads "$1.00", not "$1.0000".
+  """
   @spec cost(Decimal.t() | nil) :: String.t()
   def cost(nil), do: ""
 
   def cost(%Decimal{} = cost) do
-    places = if Decimal.lt?(Decimal.abs(cost), 1), do: 4, else: 2
-    "$" <> (cost |> Decimal.round(places) |> Decimal.to_string(:normal))
+    fine = Decimal.round(cost, 4)
+    rounded = if Decimal.lt?(Decimal.abs(fine), 1), do: fine, else: Decimal.round(cost, 2)
+    "$" <> Decimal.to_string(rounded, :normal)
   end
 
   def cost(_), do: ""

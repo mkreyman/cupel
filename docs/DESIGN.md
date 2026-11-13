@@ -133,7 +133,10 @@ root span is the one with no parent.
   The host's request never waits on Cupel and never fails because of it.
 - **State.** Spans in flight live in the writer's memory and are lost if the node dies
   before a flush (at most one flush interval, default 1 s, or one batch). Everything
-  written lives in Postgres. Configuration lives in the host's config.
+  written lives in Postgres. Configuration is the options of the host's child spec
+  (`{Cupel, repo: ..., ...}`), validated by `Cupel.Config` when the instance starts and
+  kept in `:persistent_term` under the instance's name; Cupel reads no application
+  environment.
 - **Retry.** Span inserts are `ON CONFLICT DO NOTHING` on `(trace_id, span_id)`. An eval
   result is unique on `(experiment_id, example_id)`, so re-running an interrupted
   experiment fills in only the missing examples. The pruner's delete is idempotent.

@@ -77,11 +77,18 @@ defmodule Cupel.RouterTest do
 
       {Router, :__session__, args} = session_opts[:session]
 
-      assert apply(Router, :__session__, [Phoenix.ConnTest.build_conn() | args]) == %{
+      session = apply(Router, :__session__, [Phoenix.ConnTest.build_conn() | args])
+      # G27: the decision carries when it was made, the max age and the clock.
+      {issued_at, session} = Map.pop!(session, "cupel_issued_at")
+      assert_in_delta issued_at, System.os_time(:second), 5
+
+      assert session == %{
                "cupel_access" => %{"allowed" => true, "reason" => nil, "scopes" => :all},
                "cupel_path" => "/admin/cupel",
                "cupel_config" => @builder,
-               "cupel_live_socket_path" => "/socket"
+               "cupel_live_socket_path" => "/socket",
+               "cupel_session_max_age" => 3600,
+               "cupel_now" => {Cupel.Web.Auth, :now, []}
              }
     end
   end

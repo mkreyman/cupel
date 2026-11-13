@@ -1,5 +1,11 @@
 defmodule Cupel.Scorers.Contains do
-  @moduledoc false
+  @moduledoc """
+  A built-in `Cupel.Scorer`: `true` when the task's output string contains the example's
+  expected string, compared case-insensitively unless `case_sensitive: true`. An output or
+  expected value that is not a string scores `false`, with the reason in the details.
+
+      scorers: [{Cupel.Scorers.Contains, case_sensitive: true}]
+  """
 
   # True when the output string contains the expected string, case-insensitively unless
   # opts[:case_sensitive] is true. A value that is not a string scores false with the
@@ -10,6 +16,7 @@ defmodule Cupel.Scorers.Contains do
   alias Cupel.Example
 
   @impl Cupel.Scorer
+  @spec score(Example.t(), term(), keyword()) :: {:ok, boolean(), map()}
   def score(%Example{expected: expected}, output, opts) do
     case {unwrap(output), Example.unwrap(expected)} do
       {out, exp} when is_binary(out) and is_binary(exp) ->

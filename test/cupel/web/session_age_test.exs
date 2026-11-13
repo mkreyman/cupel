@@ -1,0 +1,166 @@
+defmodule Cupel.Web.SessionAgeTest do
+  # G27 (US-1.10 AC-1.10.9): the resolver's decision lives in the signed LiveView session,
+  # so it carries the time it was made, and a session older than :session_max_age (default
+  # 3600 s) is sent back through a full page load, where the resolver runs again. Time is
+  # the test's own Agent clock (Cupel.Test.Clock), passed through the session.
+  use Cupel.ConnCase, async: true
+
+  alias Cupel.Router
+  alias Cupel.Web.Auth
+
+  @t0 ~U[2026-11-12 10:00:00Z]
+
+  setup %{conn: conn} do
+    clock = unique_name()
+    start_supervised!(%{id: clock, start: {Agent, :start_link, [fn -> @t0 end, [name: clock]]}})
+
+    conn =
+      conn
+      |> viewer_conn(%{"can_view" => true, "scopes" => :all})
+      |> Plug.Test.init_test_session(cupel_test_clock: clock)
+
+    %{conn: conn, clock: clock}
+  end
+
+  defp advance(clock, seconds), do: Agent.update(clock, fn _ -> DateTime.add(@t0, seconds) end)
+
+  # G27
+  test "the page load records when the resolver decided", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/cupel")
+
+    assert :sys.get_state(view.pid).socket.assigns.cupel_scopes == :all
+
+    session = Router.__session__(conn, access())
+    assert session["cupel_issued_at"] == DateTime.to_unix(@t0)
+    assert session["cupel_session_max_age"] == 3600
+    assert session["cupel_now"] == {Cupel.Test.Clock, :now, []}
+  end
+
+  # G27: a live navigation inside the max age reuses the session.
+  test "a session at the max age still mounts", %{conn: conn, clock: clock} do
+    {:ok, view, _html} = live(conn, "/cupel")
+    advance(clock, 3600)
+
+    assert {:ok, view, _html} = live_redirect(view, to: "/cupel/datasets")
+    assert has_element?(view, "#cupel-nav-datasets[aria-current=page]")
+  end
+
+  # G27: one second past the max age, a live navigation (or a reconnect, which mounts the
+  # same way) is sent through a full page load of the page it asked for.
+  test "an expired session is sent back through a full page load", %{conn: conn, clock: clock} do
+    {:ok, view, _html} = live(conn, "/cupel")
+    advance(clock, 3601)
+
+    assert {:error, {:redirect, %{to: "/cupel/datasets?page=2"}}} =
+             live_redirect(view, to: "/cupel/datasets?page=2")
+  end
+
+  # G27: a reconnect is a mount with the same session; past the max age it reloads too.
+  test "a reconnect with an expired session reloads the same path", %{conn: conn, clock: clock} do
+    conn = get(conn, "/cupel/datasets")
+    advance(clock, 7200)
+
+    assert {:error, {:redirect, %{to: "/cupel/datasets"}}} = live(conn)
+  end
+
+  # G27: a patch on a page left open past the max age reloads too.
+  test "a patch past the max age reloads", %{conn: conn, clock: clock} do
+    {:ok, view, _html} = live(conn, "/cupel")
+    advance(clock, 3601)
+
+    assert {:error, {:redirect, %{to: "/cupel?page=2"}}} = render_patch(view, "/cupel?page=2")
+  end
+
+  # G27: fresh?/1 against a fixed clock, including sessions that lack the new keys.
+  test "a session is fresh up to its max age, and never without an issue time" do
+    session = %{
+      "cupel_issued_at" => DateTime.to_unix(@t0) - 3601,
+      "cupel_session_max_age" => 3600,
+      "cupel_now" => {__MODULE__, :at_t0, []}
+    }
+
+    refute Auth.fresh?(session)
+    assert Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) - 3600})
+    # A node whose clock is behind the one that issued the session does not reload it.
+    assert Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) + 30})
+
+    # A session signed before the issue time existed is expired, not trusted forever.
+    refute session |> Map.delete("cupel_issued_at") |> Auth.fresh?()
+    refute session |> Map.delete("cupel_session_max_age") |> Auth.fresh?()
+    refute session |> Map.delete("cupel_now") |> Auth.fresh?()
+  end
+
+  # G27: the mount of an expired session runs with no scopes, so it loads nothing before
+  # the reload; the reconnect test above shows the reload itself.
+  test "an expired session mounts with no scopes" do
+    session = %{
+      "cupel_access" => %{"allowed" => true, "reason" => nil, "scopes" => :all},
+      "cupel_path" => "/cupel",
+      "cupel_config" => {Cupel.Test.DashboardConfig, :build, []},
+      "cupel_live_socket_path" => "/live",
+      "cupel_issued_at" => DateTime.to_unix(@t0) - 3601,
+      "cupel_session_max_age" => 3600,
+      "cupel_now" => {__MODULE__, :at_t0, []}
+    }
+
+    assert {:cont, socket} = Auth.on_mount(:default, %{}, session, live_socket())
+    assert socket.assigns.cupel_scopes == []
+    assert socket.assigns.cupel_session_expired
+
+    fresh = %{session | "cupel_issued_at" => DateTime.to_unix(@t0)}
+    assert {:cont, socket} = Auth.on_mount(:default, %{}, fresh, live_socket())
+    assert socket.assigns.cupel_scopes == :all
+    refute socket.assigns.cupel_session_expired
+  end
+
+  defp live_socket do
+    %Phoenix.LiveView.Socket{
+      router: Cupel.Test.Router,
+      view: Cupel.Web.TraceListLive,
+      endpoint: Cupel.Test.Endpoint,
+      private: %{live_temp: %{}, lifecycle: %Phoenix.LiveView.Lifecycle{}}
+    }
+  end
+
+  # G27: the option is validated when the router compiles.
+  test ":session_max_age and :now are validated at compile time" do
+    assert {_, _, _, %{session_max_age: 3600, now: {Auth, :now, []}}} =
+             Router.__options__([], :prod)
+
+    assert {_, _, _, %{session_max_age: 60}} = Router.__options__([session_max_age: 60], :prod)
+
+    for bad <- [0, -1, 1.5, "3600"] do
+      assert_raise ArgumentError, ~r/option :session_max_age must be a positive integer/, fn ->
+        Router.__options__([session_max_age: bad], :prod)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/option :now must be a \{module, function, args\}/, fn ->
+      Router.__options__([now: &DateTime.utc_now/0], :prod)
+    end
+  end
+
+  # G27: the default clock is the real one.
+  test "the default clock reads the time" do
+    before = DateTime.utc_now()
+    assert DateTime.compare(Auth.now(%{}), before) in [:gt, :eq]
+  end
+
+  @spec at_t0(map()) :: DateTime.t()
+  def at_t0(_session), do: @t0
+
+  defp access do
+    {_, _, _, access} =
+      Router.__options__(
+        [
+          resolver: Cupel.Test.Resolver,
+          config: {Cupel.Test.DashboardConfig, :build, []},
+          now: {Cupel.Test.Clock, :now, []}
+        ],
+        :test,
+        "/cupel"
+      )
+
+    access
+  end
+end
