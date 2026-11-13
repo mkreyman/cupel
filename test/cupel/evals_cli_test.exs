@@ -4,8 +4,10 @@ defmodule Cupel.EvalsCLITest do
   import ExUnit.CaptureIO
 
   alias Cupel.Datasets
+  alias Cupel.Evals
   alias Cupel.Evals.CLI
   alias Cupel.Experiment
+  alias Cupel.Test.SampleEval
   alias Cupel.Test.Shell
   alias Mix.Tasks.Cupel.Eval, as: EvalTask
 
@@ -89,6 +91,81 @@ defmodule Cupel.EvalsCLITest do
                  "exact_match=0.6",
                  "--min-score",
                  "fun_scorer=1"
+               ],
+               config: cfg,
+               shell: Shell
+             ) == 0
+
+      refute Enum.any?(lines(), &match?({:error, _}, &1))
+    end
+
+    # Hardening #12 review 11: an example another run of the same experiment holds is
+    # skipped, so the experiment is unfinished and its counts cover only part of the
+    # dataset; the flags cannot pass on that.
+    test "an unfinished experiment fails --fail-on-error and --min-score, not a plain run",
+         %{cfg: cfg, ds: ds} do
+      test = self()
+
+      holding = fn
+        %{"other" => _} ->
+          send(test, {:holding, self()})
+          receive(do: (:go -> {:ok, "x"}))
+
+        %{"q" => q} ->
+          {:ok, q}
+      end
+
+      first =
+        Task.async(fn ->
+          Evals.run(ds.id, holding, SampleEval.scorers(),
+            name: "u",
+            concurrency: 1,
+            config: cfg
+          )
+        end)
+
+      assert_receive {:holding, held}, 5_000
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "u", "--fail-on-error"],
+               config: cfg,
+               shell: Shell
+             ) == 2
+
+      unfinished =
+        "The experiment is unfinished: 1 of its 4 examples has no result yet (another run " <>
+          "of it holds them, or they were added during this run). Run the command again to " <>
+          "finish it."
+
+      assert {:error, unfinished} in lines()
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "u", "--min-score", "exact_match=0.5"],
+               config: cfg,
+               shell: Shell
+             ) == 2
+
+      assert {:error, unfinished} in lines()
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "u"], config: cfg, shell: Shell) == 0
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "u", "--no-fail-on-error"],
+               config: cfg,
+               shell: Shell
+             ) == 0
+
+      refute Enum.any?(lines(), &match?({:error, _}, &1))
+
+      send(held, :go)
+      assert {:ok, %{finished_at: %DateTime{}}} = Task.await(first)
+
+      # Finished now, with no errors and exact_match 0.667 (c scores 0, other is not scored).
+      assert CLI.run(
+               [
+                 "Cupel.Test.SampleEval",
+                 "--name",
+                 "u",
+                 "--fail-on-error",
+                 "--min-score",
+                 "exact_match=0.5"
                ],
                config: cfg,
                shell: Shell

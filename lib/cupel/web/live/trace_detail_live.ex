@@ -27,7 +27,7 @@ defmodule Cupel.Web.TraceDetailLive do
   @not_found "This trace has no spans, or they were pruned."
   @form_size 50
   @blank_name "Enter a name."
-  @bad_name "Cupel cannot store this name. Use at most 200 characters of text."
+  @bad_name "Cupel cannot store this name. Use at most 200 characters and 800 bytes of text."
   @span_gone "This span is no longer stored, so it cannot be added."
   @content_gone "This span is no longer stored, so its content is gone."
   @trace_changed "This span's trace changed since the page loaded. Reload the trace and try again."

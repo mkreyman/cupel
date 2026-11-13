@@ -63,5 +63,17 @@ defmodule Cupel.Web.DashboardRepoTest do
     assert_raise ArgumentError, ~r/:dashboard_repo must be a module/, fn ->
       Router.__options__([dashboard_repo: "Repo"], :prod)
     end
+
+    # Hardening #12 review 7: booleans and plain atoms are atoms too, and used to compile.
+    for bad <- [true, false, :repo] do
+      assert_raise ArgumentError, ~r/:dashboard_repo must be a module name/, fn ->
+        Router.__options__([dashboard_repo: bad], :prod)
+      end
+    end
+
+    assert {_, _, _, %{dashboard_repo: nil}} = Router.__options__([dashboard_repo: nil], :prod)
+
+    assert {_, _, _, %{dashboard_repo: Cupel.Test.Repo}} =
+             Router.__options__([dashboard_repo: Cupel.Test.Repo], :prod)
   end
 end

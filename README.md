@@ -22,7 +22,8 @@ end
 
 Cupel needs Elixir 1.17 or later on OTP 26 or later, and PostgreSQL 12 or later (the pruner
 uses a `MATERIALIZED` common table expression). CI tests the oldest and newest of each, and
-once with every dependency at the lowest version `mix.exs` allows.
+once with every runtime dependency, the optional OpenTelemetry ones included, at the lowest
+version `mix.exs` allows.
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
@@ -141,8 +142,9 @@ mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000
 ```
 
 In CI, `--fail-on-error` exits 2 when an example errored or timed out, and each
-`--min-score SCORER=X` exits 2 when that scorer's mean is below X; without them the task
-exits 0 even when examples fail.
+`--min-score SCORER=X` exits 2 when that scorer's mean is below X. With either flag, an
+experiment left unfinished (another run of it holds some examples) also exits 2, since its
+counts cover only part of the dataset. Without them the task exits 0 even when examples fail.
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass

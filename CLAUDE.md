@@ -38,7 +38,8 @@ the README's `## Design principles`, names table and hub-file table are binding.
 - Each story appends to `CHANGELOG.md` under `## Unreleased`.
 - Develop on Elixir 1.20 / OTP 28 (`.tool-versions`). `mix.exs` requires `~> 1.17`; CI tests
   1.20/28 on Postgres 16 (every gate) and 1.17/26 on Postgres 12, plus a lowest-deps job
-  (`CUPEL_LOWEST_DEPS=1` pins each dependency at its floor).
+  (`CUPEL_LOWEST_DEPS=1` pins each runtime dependency, the optional OpenTelemetry ones
+  included, at its floor; dev- and test-only deps resolve to their newest allowed version).
 - Test database: `DATABASE_URL` (default `postgres://postgres:postgres@localhost/cupel_test`).
   `test/test_helper.exs` creates and migrates it from `test/support/migrations`.
 - Fast ladder while working: `mix format`, `mix compile --warnings-as-errors`, targeted

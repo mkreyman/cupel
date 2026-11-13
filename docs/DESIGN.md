@@ -101,9 +101,10 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 
 The requirements in `mix.exs` state the lowest version each runtime dependency is tested
 at, not the latest: `ecto_sql ~> 3.12` (the first whose Ecto leaves the query prefix off a
-CTE name, which the pruner needs), `postgrex ~> 0.19`, `plug ~> 1.15`, `jason ~> 1.4`,
-`decimal ~> 2.0 or ~> 3.0` and `telemetry ~> 1.0`, on Elixir 1.17 and OTP 26 or later.
-CI's lowest-deps job resolves each at exactly its floor. Several of those floor versions
+CTE name, which the pruner needs), `postgrex ~> 0.19`, `phoenix_live_view ~> 1.2.0`,
+`plug ~> 1.15`, `jason ~> 1.4`, `decimal ~> 2.0 or ~> 3.0` and `telemetry ~> 1.0`, and the
+optional `opentelemetry_api ~> 1.5` and `opentelemetry ~> 1.7`, on Elixir 1.17 and OTP 26
+or later. CI's lowest-deps job resolves each at exactly its floor. Several of those floor versions
 have published advisories fixed in later releases (`mix hex.audit` names them); none is in
 code Cupel calls on untrusted input, and a host's own lock decides what it runs.
 

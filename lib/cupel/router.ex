@@ -59,7 +59,8 @@ defmodule Cupel.Router do
   render shows the page without data.
 
   Options are validated when the router compiles; a bad one fails the compile with an
-  error naming it.
+  error naming it. `:resolver` and `:dashboard_repo` must be module names (an alias such
+  as `MyApp.Repo`); `true`, `false` or a plain atom such as `:repo` is refused.
   """
 
   alias Cupel.Web.Auth
@@ -306,12 +307,12 @@ defmodule Cupel.Router do
     end)
 
     session_name = fetch!(opts, :as, :cupel_dashboard, &is_atom/1, "an atom")
-    resolver = fetch!(opts, :resolver, nil, &is_atom/1, "a module")
+    resolver = fetch!(opts, :resolver, nil, &module_name?/1, "a module name")
     allow_dev = fetch!(opts, :allow_dev, false, &is_boolean/1, "a boolean")
     config = fetch!(opts, :config, @default_config, &mfa?/1, "a {module, function, args} tuple")
     socket = fetch!(opts, :live_socket_path, "/live", &is_binary/1, "a string")
     now = fetch!(opts, :now, @default_now, &mfa?/1, "a {module, function, args} tuple")
-    dashboard_repo = fetch!(opts, :dashboard_repo, nil, &is_atom/1, "a module")
+    dashboard_repo = fetch!(opts, :dashboard_repo, nil, &module_name?/1, "a module name")
 
     max_age =
       fetch!(
@@ -362,6 +363,13 @@ defmodule Cupel.Router do
 
   defp mfa?({m, f, a}) when is_atom(m) and is_atom(f) and is_list(a), do: true
   defp mfa?(_), do: false
+
+  # Hardening #12 review 7: an alias such as MyApp.Repo, not true, false or a plain atom,
+  # which is_atom/1 also accepts and which would only fail on the first mount.
+  defp module_name?(value) when is_atom(value),
+    do: String.starts_with?(Atom.to_string(value), "Elixir.")
+
+  defp module_name?(_), do: false
 
   @doc false
   # The live_session session builder, called by LiveView once per HTTP page load. It asks

@@ -4,8 +4,9 @@ defmodule Cupel.Evals.CLI do
   # The body of `mix cupel.eval`: parses argv, resolves the Cupel instance, checks the eval
   # module, its scorers and its dataset before any experiment is created, runs it and
   # prints the summary. Returns the exit code: 0, 1 for a refusal or a database failure,
-  # 2 when the run finished but --fail-on-error or a --min-score was not met (hardening #11
-  # item 32: without them a broken eval still exits 0). The shell is injected (Mix.shell()
+  # 2 when the run finished but --fail-on-error or a --min-score was not met, an unfinished
+  # experiment meeting neither (hardening #11 item 32, #12 review 11: without them a broken
+  # eval still exits 0). The shell is injected (Mix.shell()
   # from the task, a test module in tests).
 
   alias Cupel.Config
@@ -249,9 +250,19 @@ defmodule Cupel.Evals.CLI do
   end
 
   # The summary counts the whole experiment, so a resumed run that skips an errored
-  # example still fails --fail-on-error.
+  # example still fails --fail-on-error. Hardening #12 review 11: an experiment the summary
+  # reads as unfinished (another run of it holds examples, or examples were added during
+  # this run) has counts and means over part of the dataset, so neither flag can pass on it.
   defp verdict(summary, switches, shell) do
     failed = summary.errors + summary.timeouts
+
+    gated? =
+      Keyword.get(switches, :fail_on_error, false) or Keyword.has_key?(switches, :min_score)
+
+    unfinished =
+      if gated? and is_nil(summary.finished_at),
+        do: [unfinished(summary)],
+        else: []
 
     errors =
       if Keyword.get(switches, :fail_on_error, false) and failed > 0,
@@ -263,7 +274,7 @@ defmodule Cupel.Evals.CLI do
           line = below_min(Map.get(summary.means, name), name, threshold, typed),
           do: line
 
-    case errors ++ below do
+    case unfinished ++ errors ++ below do
       [] ->
         0
 
@@ -271,6 +282,14 @@ defmodule Cupel.Evals.CLI do
         Enum.each(lines, &shell.error/1)
         2
     end
+  end
+
+  defp unfinished(%{examples: examples, done: done}) do
+    missing = max(examples - done, 0)
+
+    "The experiment is unfinished: #{missing} of its #{examples} examples " <>
+      "#{if missing == 1, do: "has", else: "have"} no result yet (another run of it holds " <>
+      "them, or they were added during this run). Run the command again to finish it."
   end
 
   defp below_min(nil, name, _threshold, typed),
