@@ -112,6 +112,7 @@ defmodule Cupel.Eval do
       end
     end)
 
+    unique_names!(entries, caller)
     entries
   end
 
@@ -122,6 +123,46 @@ defmodule Cupel.Eval do
       caller,
       "use Cupel.Eval option :scorers must be a list, got: " <> Macro.to_string(other)
     )
+  end
+
+  # The scores map is keyed by scorer name, so two scorers of one name would overwrite each
+  # other. Names known at compile time are checked here; a remote-call entry's name is
+  # known only when scorers/0 runs, and Cupel.Evals.run/4 refuses a duplicate then.
+  defp unique_names!(entries, caller) do
+    names = entries |> Enum.map(&static_name(&1, caller)) |> Enum.reject(&is_nil/1)
+
+    case names -- Enum.uniq(names) do
+      [] ->
+        :ok
+
+      [name | _] ->
+        refuse!(
+          caller,
+          "use Cupel.Eval option :scorers has two scorers with the same name #{inspect(name)}; " <>
+            "give one a distinct name: option"
+        )
+    end
+  end
+
+  defp static_name({module, opts}, caller) when is_list(opts) do
+    case Keyword.get(opts, :name) do
+      name when is_binary(name) -> name
+      _ -> if Macro.quoted_literal?(opts), do: module_name(module, opts, caller), else: nil
+    end
+  end
+
+  defp static_name({{:., _, _}, _, _}, _caller), do: nil
+  defp static_name(module, caller), do: module_name(module, [], caller)
+
+  # Compiles the scorer module first, so a name/1 it defines is used, as at run time. A
+  # module that cannot be compiled here has no name yet (nil); run/4 checks it.
+  defp module_name(module_ast, opts, caller) do
+    module = Macro.expand(module_ast, caller)
+
+    case Code.ensure_compiled(module) do
+      {:module, ^module} -> Cupel.Scorer.name({module, opts})
+      _ -> nil
+    end
   end
 
   defp scorer_entry?({:__aliases__, _, _}), do: true

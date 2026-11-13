@@ -304,6 +304,24 @@ defmodule Cupel.EvalsTest do
       assert {:error, {:invalid_option, :scorers}} =
                Evals.run(ds.id, task, [NotAScorer], name: "m", config: cfg)
 
+      # Two scorers with one name would overwrite each other's score.
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(ds.id, task, [ExactMatch, ExactMatch], name: "m", config: cfg)
+
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(
+                 ds.id,
+                 task,
+                 [{ExactMatch, name: "x"}, {Cupel.Scorers.Contains, name: "x"}],
+                 name: "m",
+                 config: cfg
+               )
+
+      fun_scorer = FunScorer.new(fun: fn _e, _o -> {:ok, 1.0, %{}} end)
+
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(ds.id, task, [fun_scorer, fun_scorer], name: "m", config: cfg)
+
       assert {:error, {:invalid_option, :task}} =
                Evals.run(ds.id, :nope, [], name: "m", config: cfg)
 

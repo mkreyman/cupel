@@ -123,12 +123,23 @@ defmodule Cupel.Evals do
   defp scorers(scorers) when is_list(scorers) do
     normalized = Enum.map(scorers, &Scorer.normalize/1)
 
-    if Enum.all?(normalized, &match?({:ok, _}, &1)),
-      do: {:ok, Enum.map(normalized, fn {:ok, s} -> s end)},
-      else: {:error, {:invalid_option, :scorers}}
+    with true <- Enum.all?(normalized, &match?({:ok, _}, &1)),
+         entries = Enum.map(normalized, fn {:ok, s} -> s end),
+         # The scores map is keyed by name, so a second scorer of one name would overwrite
+         # the first one's score.
+         true <- unique_names?(entries) do
+      {:ok, entries}
+    else
+      false -> {:error, {:invalid_option, :scorers}}
+    end
   end
 
   defp scorers(_), do: {:error, {:invalid_option, :scorers}}
+
+  defp unique_names?(entries) do
+    names = Enum.map(entries, &Scorer.name/1)
+    length(Enum.uniq(names)) == length(names)
+  end
 
   defp name(name) when is_binary(name) and name != "" do
     if Span.text?(name), do: {:ok, name}, else: {:error, {:invalid_option, :name}}

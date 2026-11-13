@@ -82,5 +82,30 @@ defmodule Cupel.EvalTest do
       error = refuse(~s(use Cupel.Eval, dataset: 1, scorers: []))
       assert Exception.message(error) =~ ":dataset"
     end
+
+    test "refuses two scorers with the same name, the scores map being keyed by name" do
+      for scorers <- [
+            "[Cupel.Scorers.ExactMatch, Cupel.Scorers.ExactMatch]",
+            "[Cupel.Scorers.ExactMatch, {Cupel.Scorers.ExactMatch, case_sensitive: true}]",
+            ~s([{Cupel.Scorers.ExactMatch, name: "a"}, {Cupel.Scorers.Contains, name: "a"}]),
+            ~s([Cupel.Scorers.Contains, {Cupel.Scorers.ExactMatch, name: "contains"}])
+          ] do
+        error = refuse(~s(use Cupel.Eval, dataset: "d", scorers: #{scorers}))
+        assert Exception.message(error) =~ ":scorers"
+        assert Exception.message(error) =~ "same name"
+      end
+    end
+
+    test "accepts the same scorer twice under distinct names" do
+      m =
+        compile("""
+        use Cupel.Eval,
+          dataset: "d",
+          scorers: [Cupel.Scorers.ExactMatch, {Cupel.Scorers.ExactMatch, name: "exact_again"}]
+        def task(input), do: {:ok, input}
+        """)
+
+      assert length(m.scorers()) == 2
+    end
   end
 end
