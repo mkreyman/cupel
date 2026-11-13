@@ -8,14 +8,20 @@ defmodule Cupel.Config do
   @schema [
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
-    prefix: [type: :string, default: "public"]
+    prefix: [type: :string, default: "public"],
+    redactors: [type: :redactors, default: []]
   ]
 
   @keys Keyword.keys(@schema)
 
   defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end)
 
-  @type t :: %__MODULE__{name: atom(), repo: module(), prefix: String.t()}
+  @type t :: %__MODULE__{
+          name: atom(),
+          repo: module(),
+          prefix: String.t(),
+          redactors: [{module(), keyword()}]
+        }
 
   @type type ::
           :module
@@ -27,6 +33,7 @@ defmodule Cupel.Config do
           | {:list, type()}
           | {:in, [term()]}
           | {:fun, non_neg_integer()}
+          | :redactors
 
   @doc "The keys every configuration accepts."
   @spec keys() :: [atom()]
@@ -54,6 +61,8 @@ defmodule Cupel.Config do
     end)
 
     Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
+
+    opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
 
     struct!(__MODULE__, opts)
   end
@@ -130,6 +139,35 @@ defmodule Cupel.Config do
   defp valid?(value, {:in, values}), do: value in values
   defp valid?(value, {:fun, arity}), do: is_function(value, arity)
 
+  defp valid?(value, :redactors) do
+    is_list(value) and
+      Enum.all?(value, fn
+        {module, opts} -> valid?(module, :module) and is_list(opts) and Keyword.keyword?(opts)
+        module -> valid?(module, :module)
+      end)
+  end
+
+  # Turns each validated value into the shape the struct holds. A redactor entry becomes
+  # {module, opts} (a bare module gets []), and its module must be loaded and export redact/2,
+  # so a typo fails the boot instead of every span at write time.
+  defp normalize(:redactors, redactors) do
+    Enum.map(redactors, fn entry ->
+      {module, opts} =
+        case entry do
+          {module, opts} -> {module, opts}
+          module -> {module, []}
+        end
+
+      unless Code.ensure_loaded?(module) and function_exported?(module, :redact, 2) do
+        raise ArgumentError, "Cupel redactor #{inspect(module)} does not define redact/2"
+      end
+
+      {module, opts}
+    end)
+  end
+
+  defp normalize(_key, value), do: value
+
   defp describe(:module), do: "a module"
   defp describe(:atom), do: "an atom"
   defp describe(:string), do: "a string"
@@ -139,6 +177,7 @@ defmodule Cupel.Config do
   defp describe({:list, t}), do: "a list of #{plural(t)}"
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
+  defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
 
   defp plural(:module), do: "modules"
   defp plural(:atom), do: "atoms"
