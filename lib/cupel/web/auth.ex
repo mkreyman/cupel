@@ -13,7 +13,8 @@ defmodule Cupel.Web.Auth do
   # with no scopes, so the view loads nothing, and a handle_params hook redirects it to
   # the URL it asked for with a full page load, where the resolver decides again. The same
   # hook checks the age on every later patch, and a handle_event hook halts every event of
-  # an expired session before the view's handler runs, so a page left open writes nothing.
+  # an expired session before the view's handler runs, so a page left open writes nothing;
+  # a handle_info hook does the same for messages, so a live refresh stops reading too.
 
   import Phoenix.Component, only: [assign: 2]
 
@@ -237,6 +238,11 @@ defmodule Cupel.Web.Auth do
                :cupel_session_age_events,
                :handle_event,
                &refuse_expired_event(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_session_age_info,
+               :handle_info,
+               &refuse_expired_info(&1, &2, session)
              )}
 
           {:error, :not_started} ->
@@ -269,7 +275,14 @@ defmodule Cupel.Web.Auth do
   # dataset, delete example, or any other) is halted before the view's handler runs, so
   # nothing is written, and the page reloads in full as above. handle_params always runs
   # before the first event, so @cupel_url is set; the mount path is the fallback.
-  defp refuse_expired_event(_event, _params, socket, session) do
+  defp refuse_expired_event(_event, _params, socket, session), do: refuse_expired(socket, session)
+
+  # The handle_info hook: a message to the view (the experiment page's :refresh tick, which
+  # re-reads results with no event) is a read path too, so an expired session reloads
+  # instead of loading new rows.
+  defp refuse_expired_info(_message, socket, session), do: refuse_expired(socket, session)
+
+  defp refuse_expired(socket, session) do
     if socket.assigns.cupel_session_expired or not fresh?(session) do
       to = Map.get(socket.assigns, :cupel_url) || socket.assigns.cupel_path
       {:halt, Phoenix.LiveView.redirect(socket, to: to)}

@@ -219,3 +219,6 @@ All notable changes to this project are documented in this file. The format foll
 - An expired dashboard session refuses events: Add to dataset, delete example and every
   other event from a page left open past `:session_max_age` is halted before its handler
   runs, so nothing is written, and the page reloads in full (gap analysis, G27).
+- An expired dashboard session stops live refresh: a message to the view, such as the
+  experiment page's 2 s `:refresh` tick, reloads the page in full instead of reading new
+  results (gap analysis, G27).

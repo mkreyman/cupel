@@ -136,6 +136,59 @@ defmodule Cupel.Web.SessionAgeTest do
     end
   end
 
+  # G27: the experiment page re-reads results on a :refresh tick, a read path with no
+  # event; an expired session reloads instead of loading new rows.
+  describe "live refresh of an expired session" do
+    defp running_experiment do
+      {:ok, ds} = Datasets.create_dataset(dataset(scope: "t1", name: "a"), config: config())
+
+      [e1, e2] =
+        for i <- 1..2 do
+          {:ok, ex} = Datasets.add_example(ds, example(input: %{"q" => "#{i}"}), config: config())
+          ex
+        end
+
+      row = experiment(dataset_id: ds.id, scope: ds.scope, started_at: DateTime.utc_now())
+      {1, [%{id: id}]} = Repo.insert_all(Cupel.Experiment, [row], returning: [:id])
+      result!(id, e1)
+      {id, e2}
+    end
+
+    defp result!(experiment_id, example) do
+      row = result(experiment_id: experiment_id, example_id: example.id)
+      {1, [%{id: id}]} = Repo.insert_all(Cupel.Result, [row], returning: [:id])
+      id
+    end
+
+    test "a :refresh tick past the max age reloads the page", %{conn: conn, clock: clock} do
+      {id, e2} = running_experiment()
+      path = "/cupel/experiments/#{id}"
+
+      {:ok, view, _} = live(conn, path)
+      assert has_element?(view, "#experiment-status", "Running: 1 of 2 examples")
+
+      result!(id, e2)
+      advance(clock, 3601)
+      send(view.pid, :refresh)
+
+      # The view redirects to its own URL with a full page load; a fresh view would stay
+      # and render "Running: 2 of 2 examples" (the next test).
+      assert_redirect(view, path)
+    end
+
+    test "inside the max age the tick loads the new row", %{conn: conn, clock: clock} do
+      {id, e2} = running_experiment()
+      {:ok, view, _} = live(conn, "/cupel/experiments/#{id}")
+
+      second = result!(id, e2)
+      advance(clock, 3600)
+      send(view.pid, :refresh)
+
+      assert has_element?(view, "#result-#{second}")
+      assert has_element?(view, "#experiment-status", "Running: 2 of 2 examples")
+    end
+  end
+
   # G27: fresh?/1 against a fixed clock, including sessions that lack the new keys.
   test "a session is fresh up to its max age, and never without an issue time" do
     session = %{
