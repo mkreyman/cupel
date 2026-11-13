@@ -4,7 +4,8 @@ defmodule Cupel.ScorersTest do
   alias Cupel.Evals
   alias Cupel.Example
   alias Cupel.Scorer
-  alias Cupel.Scorers.{Contains, ExactMatch, JsonMatch}
+  alias Cupel.Scorers.{Contains, ExactMatch, JsonMatch, Judge}
+  alias Cupel.Span
 
   defmodule Half do
     @moduledoc false
@@ -97,6 +98,40 @@ defmodule Cupel.ScorersTest do
       assert scores["throw"] == %{"error" => ":thrown"}
     end
 
+    # r#5: score / 1 on an integer past the float range raised from score_example/3.
+    test "a score past the float range is that scorer's error and never raises" do
+      {:ok, scores} =
+        Evals.score_example(example(%{}), "out", [
+          {Odd, name: "huge", reply: {:ok, 10 ** 400, %{}}},
+          {Odd, name: "neg", reply: {:ok, -(10 ** 400), %{}}},
+          Half
+        ])
+
+      assert scores["huge"] == %{"error" => "scorer returned a score outside the float range"}
+      assert scores["neg"] == %{"error" => "scorer returned a score outside the float range"}
+      assert scores["half"]["score"] == 0.5
+    end
+
+    # r#4: every error string stored in the jsonb scores is valid UTF-8 without NUL.
+    test "error text from a raise, a reply or an exit is made safe for jsonb" do
+      {:ok, scores} =
+        Evals.score_example(example(%{}), "out", [
+          {Odd, name: "nul", reply: fn -> raise ArgumentError, "a\0b" end},
+          {Odd, name: "bad", reply: fn -> raise ArgumentError, <<"c", 0xFF>> end},
+          {Odd, name: "err", reply: {:error, "x\0y"}},
+          {Odd, name: "details", reply: {:ok, 1.0, %{"r" => <<0xFF>>}}}
+        ])
+
+      assert scores["nul"] == %{"error" => "a�b"}
+      assert scores["bad"] == %{"error" => "c�"}
+      assert scores["details"] == %{"error" => "scorer details are not JSON-encodable"}
+
+      for {_name, %{"error" => message}} <- scores do
+        assert Span.text?(message)
+        assert {:ok, _} = Jason.encode(message)
+      end
+    end
+
     test "refuses two scorers of one name instead of letting the last one win" do
       for scorers <- [
             [Half, Half],
@@ -172,6 +207,19 @@ defmodule Cupel.ScorersTest do
 
       assert {:error, _} = JsonMatch.score(example(%{"value" => "x"}), %{}, [])
       assert {:ok, 1.0, %{"mismatched" => []}} = JsonMatch.score(ex, %{}, keys: [])
+    end
+
+    # r#4: a judge reason holding an escaped NUL ("\u0000") decodes to a NUL byte, which
+    # jsonb refuses; it is stored with the byte replaced, keeping the judge's score.
+    test "Judge stores a reason with a NUL byte made safe, keeping the score" do
+      judge =
+        Judge.new(
+          judge_fn: fn _prompt -> {:ok, ~s({"score": 0.5, "reason": "a\\u0000b"})} end,
+          rubric: "{{output}}"
+        )
+
+      assert {:ok, %{"judge" => %{"score" => 0.5, "details" => %{"reason" => "a�b"}}}} =
+               Evals.score_example(example(%{}), "out", [judge])
     end
   end
 end

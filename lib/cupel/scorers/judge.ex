@@ -155,6 +155,8 @@ defmodule Cupel.Scorers.Judge do
     end
   end
 
-  defp reason(reason) when is_binary(reason), do: reason
+  # Jason.decode/1 gives valid UTF-8, but an escaped "\u0000" decodes to a NUL byte, which
+  # jsonb refuses; it becomes U+FFFD so the score is still stored.
+  defp reason(reason) when is_binary(reason), do: String.replace(reason, <<0>>, "�")
   defp reason(_), do: ""
 end
