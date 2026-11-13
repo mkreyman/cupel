@@ -215,8 +215,8 @@ and a review finding against one is fixed in the story that broke it.
    and scorers are pure functions over plain maps, unit-tested without a process or a database.
    Processes exist only for runtime concerns: the writer (batching), the pruner (schedule) and an
    eval run (concurrency). No process is started for code organisation.
-5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Router`,
-   `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
+5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Context`,
+   `Cupel.Router`, `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
    `Cupel.Datasets`, `Cupel.Evals` and `Cupel.OpenTelemetry.Exporter` is
    `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
