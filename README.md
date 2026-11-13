@@ -59,7 +59,10 @@ children = [
 
 Configure redactors on the child spec; they run on every span in the process that
 records it, before the span reaches Cupel's writer, so unredacted content never sits in a
-Cupel process or reaches the database:
+Cupel process or reaches the database. Recording a span never waits on the database, but
+it does wait on the redactors, which have no time limit: a slow pattern or a custom
+redactor that loops delays the request that records the span. `Mask` drops a span rather
+than run into PCRE's backtracking limit; a custom redactor must bound its own work.
 
 ```elixir
 {Cupel,

@@ -326,3 +326,6 @@ All notable changes to this project are documented in this file. The format foll
 - The unpriced-model warning quotes the model (`No price for model "X": cost is blank.`),
   so a model string carrying a newline or an escape code cannot forge a log line, and a
   writer warns about and remembers at most 1,000 unpriced models (hardening, #11 item 7).
+- README, `docs/DESIGN.md` and `Cupel.Redactor` say that redactors run in the recording
+  process with no time limit, beside the promise that a request never waits on the
+  database (hardening, #11 item 46).
