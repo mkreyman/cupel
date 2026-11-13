@@ -22,6 +22,31 @@ defmodule Cupel.DatasetsTest do
     def insert_all(_schema, _rows, _opts), do: {0, []}
   end
 
+  # Delegates to Cupel.Test.Repo, but deletes each row's dataset just before insert_all,
+  # as a delete_dataset racing a copy between its dataset read and its insert (r#3).
+  defmodule DatasetDeletedRepo do
+    @moduledoc false
+    import Ecto.Query, only: [from: 2]
+    alias Cupel.Test.Repo
+
+    @spec one(term(), keyword()) :: term()
+    def one(query, opts), do: Repo.one(query, opts)
+    @spec all(term(), keyword()) :: term()
+    def all(query, opts), do: Repo.all(query, opts)
+
+    @spec insert_all(term(), list(), keyword()) :: term()
+    def insert_all(schema, rows, opts) do
+      ids = Enum.map(rows, & &1.dataset_id)
+
+      Repo.delete_all(
+        from(d in Cupel.Dataset, where: d.id in ^ids),
+        Keyword.take(opts, [:prefix])
+      )
+
+      Repo.insert_all(schema, rows, opts)
+    end
+  end
+
   setup do
     %{cfg: config([])}
   end
@@ -280,6 +305,44 @@ defmodule Cupel.DatasetsTest do
       assert {:ok, 0} = Datasets.count_examples(dataset.id, config: cfg)
     end
 
+    # r#1: a struct casts as a :map but is stored as a jsonb scalar no :map field loads.
+    test "refuses a struct as input, expected or metadata, so the dataset stays readable",
+         %{cfg: cfg} do
+      dataset = create!([], cfg)
+
+      structs = [
+        ~D[2026-11-12],
+        ~U[2026-11-12 10:00:00Z],
+        ~N[2026-11-12 10:00:00],
+        ~T[10:00:00],
+        Decimal.new("1.5")
+      ]
+
+      for value <- structs, field <- [:input, :expected, :metadata] do
+        assert {:error, %Ecto.Changeset{} = cs} =
+                 Datasets.add_example(dataset, %{field => value}, config: cfg)
+
+        assert Keyword.has_key?(cs.errors, field)
+      end
+
+      assert {:ok, 0} = Datasets.count_examples(dataset.id, config: cfg)
+      assert {:ok, []} = Datasets.list_examples(dataset.id, config: cfg)
+    end
+
+    # r#2: an explicit nil passed cast and validate_change, then hit the NOT NULL column.
+    test "refuses an explicit nil with a changeset, not :unavailable", %{cfg: cfg} do
+      dataset = create!([], cfg)
+
+      for field <- [:input, :expected, :metadata] do
+        assert {:error, %Ecto.Changeset{} = cs} =
+                 Datasets.add_example(dataset, %{field => nil}, config: cfg)
+
+        assert Keyword.has_key?(cs.errors, field)
+      end
+
+      assert {:ok, 0} = Datasets.count_examples(dataset.id, config: cfg)
+    end
+
     test "a dataset that does not exist is :not_found", %{cfg: cfg} do
       assert {:error, :not_found} =
                Datasets.add_example(%Dataset{id: 999_999_999, scope: nil}, example(), config: cfg)
@@ -408,6 +471,20 @@ defmodule Cupel.DatasetsTest do
                Datasets.copy_span_to_dataset(dataset.id, span.trace_id, span.span_id,
                  config: racy
                )
+    end
+
+    # r#3: the foreign key refuses the insert; that is :not_found, not :unavailable.
+    test "a dataset deleted between its read and the insert is :not_found", %{cfg: cfg} do
+      dataset = create!([], cfg)
+      [span] = store!([span()], cfg)
+      racy = config(repo: DatasetDeletedRepo)
+
+      assert {:error, :not_found} =
+               Datasets.copy_span_to_dataset(dataset.id, span.trace_id, span.span_id,
+                 config: racy
+               )
+
+      assert {:error, :not_found} = Datasets.get_dataset(dataset.id, config: cfg)
     end
 
     # TC-1.13.8

@@ -212,7 +212,8 @@ defmodule Cupel.Datasets do
   Adds an example to `dataset` (a `%Cupel.Dataset{}`) from `attrs`: `:input`, `:expected`
   and `:metadata`, each a JSON object (default `%{}`). The example has no source span.
 
-  Returns `{:error, changeset}` for a value that is not a map or that Postgres cannot store,
+  Returns `{:error, changeset}` for a value that is `nil`, a struct, not a map, or that
+  Postgres cannot store,
   and `{:error, :not_found}` when the dataset no longer exists or its scope is outside
   `opts[:scopes]` (checked against the stored dataset, not the struct; nothing is written).
   """
@@ -453,6 +454,9 @@ defmodule Cupel.Datasets do
   defp same_scope(scope, scope), do: :ok
   defp same_scope(_span_scope, _dataset_scope), do: {:error, :scope_mismatch}
 
+  # The name Postgres gives cupel_examples.dataset_id's foreign key (Cupel.Migration.V2).
+  @dataset_fkey "cupel_examples_dataset_id_fkey"
+
   # ON CONFLICT (dataset_id, source_trace_id, source_span_id) DO NOTHING, then a read of
   # the row that won, so a retry or a racing copy returns the one example.
   defp insert_copy(dataset, span, opts, config) do
@@ -485,6 +489,17 @@ defmodule Cupel.Datasets do
       {1, [example]} -> {:ok, example, :created}
       {0, _} -> existing(row, opts, config)
     end
+  rescue
+    # The dataset was deleted after read_dataset/3 found it; add_example/3 answers the same
+    # race through foreign_key_constraint.
+    e in Postgrex.Error ->
+      case e do
+        %{postgres: %{code: :foreign_key_violation, constraint: @dataset_fkey}} ->
+          {:error, :not_found}
+
+        _ ->
+          reraise e, __STACKTRACE__
+      end
   end
 
   defp existing(row, opts, config) do

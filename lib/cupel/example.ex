@@ -38,7 +38,8 @@ defmodule Cupel.Example do
   @doc """
   The changeset `Cupel.Datasets.add_example/3` inserts for `dataset_id`: `:input`,
   `:expected` and `:metadata` are JSON objects (default `%{}`) that Postgres can store
-  (`Cupel.Span.json?/1`).
+  (`Cupel.Span.json?/1`). `nil` and a struct (a `Date` or `Decimal` casts as a map but
+  is stored as a JSON scalar that no `:map` field loads) are invalid.
   """
   @spec changeset(t(), pos_integer(), map()) :: Ecto.Changeset.t()
   def changeset(example, dataset_id, attrs) do
@@ -49,11 +50,22 @@ defmodule Cupel.Example do
     |> foreign_key_constraint(:dataset_id)
   end
 
+  # fetch_change, not validate_change: validate_change skips a nil change, which the NOT
+  # NULL column would then refuse as a database error.
   defp validate_json(changeset, fields) do
-    Enum.reduce(fields, changeset, fn field, acc -> validate_change(acc, field, &json/2) end)
+    Enum.reduce(fields, changeset, fn field, acc ->
+      case fetch_change(acc, field) do
+        {:ok, value} -> validate_object(acc, field, value)
+        :error -> acc
+      end
+    end)
   end
 
-  defp json(field, value), do: if(Span.json?(value), do: [], else: [{field, "is invalid"}])
+  defp validate_object(changeset, field, value) do
+    if is_map(value) and not is_struct(value) and Span.json?(value),
+      do: changeset,
+      else: add_error(changeset, field, "is invalid")
+  end
 
   @doc """
   The value an example field holds: `v` for `%{"value" => v}` (how a value that is not a
