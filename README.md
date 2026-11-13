@@ -20,6 +20,22 @@ def deps do
 end
 ```
 
+Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
+Call `up` and `down` from `up/0` and `down/0`, not from `change/0`; a later Cupel release adds
+a migration that calls `up(version: 2)`:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddCupel do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 1)
+  def down, do: Cupel.Migration.down(version: 1)
+end
+```
+
+Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
+give Cupel the same `prefix:` option.
+
 Then add Cupel to your application's supervision tree, after your repo:
 
 ```elixir

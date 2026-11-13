@@ -9,3 +9,7 @@ All notable changes to this project are documented in this file. The format foll
 
 - `{Cupel, repo: MyApp.Repo}` child spec and `Cupel.Config`, which validates every option at
   start and names the bad one (US-1.1).
+- `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
+  its own migration, creating `cupel_spans` and its indexes; the installed version is the
+  table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
+  the one check that turns a span map into a row (US-1.2).
