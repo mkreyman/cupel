@@ -603,6 +603,43 @@ defmodule Cupel.Store do
   defp one(nil), do: {:error, :not_found}
   defp one(span), do: {:ok, span}
 
+  ## Capped trace count (hardening #11 item 20)
+
+  @count_cap 10_000
+
+  @doc """
+  Counts the traces `list_traces/1` matches, as `count_traces/1` does, but stops past
+  `:cap` (default 10,000): the answer is at most `cap + 1`, and `cap + 1` means "more than
+  `cap`". The count reads at most `cap + 1` roots (a `LIMIT` subquery), so a busy day never
+  makes it scan every root. Options: those of `count_traces/1`, and `:cap`.
+  """
+  @spec count_traces_capped(keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_traces_capped(opts \\ []) do
+    with :ok <- text_filters(opts),
+         {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      roots =
+        opts
+        |> traces_query(scopes)
+        |> select([span: s], s.id)
+        |> limit(^(count_cap(opts) + 1))
+
+      query = from(r in subquery(roots), select: count())
+      repo_opts = repo_opts(Keyword.delete(opts, :cap), config, @read_timeout)
+      wrap(fn -> {:ok, config.repo.one(query, repo_opts)} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp count_cap(opts) do
+    case Keyword.get(opts, :cap) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @count_cap
+    end
+  end
+
   @content_columns [:input, :output, :error, :attributes]
 
   defp span_columns(query, false) do

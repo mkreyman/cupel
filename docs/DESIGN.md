@@ -39,7 +39,9 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
 3. **Writer.** One buffered writer process per node batches spans into the database.
    The calling process only sends a message; it never waits on the database.
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
-   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
+   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated; the
+   trace list reads its page first and counts at most 10,001 roots, over partial
+   indexes on root spans that version 3 builds `CONCURRENTLY`.
 5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
    ships no prices, because a bundled list goes stale.
 6. **Retention.** A pruner process deletes spans older than the configured age in

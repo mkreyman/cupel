@@ -22,7 +22,9 @@ end
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
-version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration:
+version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
+version 3 adds the trace list's indexes, built `CONCURRENTLY` so a large table keeps taking
+inserts, which needs a migration without a DDL transaction or migration lock:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -38,10 +40,20 @@ defmodule MyApp.Repo.Migrations.AddCupelEvals do
   def up, do: Cupel.Migration.up(version: 2)
   def down, do: Cupel.Migration.down(version: 2)
 end
+
+defmodule MyApp.Repo.Migrations.AddCupelTraceIndexes do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up, do: Cupel.Migration.up(version: 3)
+  def down, do: Cupel.Migration.down(version: 3)
+end
 ```
 
 `up(version: 2)` also applies version 1 when it is missing, and `down(version: 2)` removes
-only the eval tables.
+only the eval tables. Without the two attributes, version 3 still builds on an empty
+`cupel_spans` and raises naming them when the table holds rows.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
 give Cupel the same `prefix:` option.

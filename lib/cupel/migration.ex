@@ -14,6 +14,22 @@ defmodule Cupel.Migration do
   `cupel_examples`, `cupel_experiments`, `cupel_results`). Every version is idempotent, so
   applying an applied version is harmless. `:prefix` (default `"public"`) puts the tables
   in another schema.
+
+  Version 3 adds two partial indexes on root spans, which the trace list reads, and builds
+  them `CONCURRENTLY` so a large `cupel_spans` keeps taking inserts meanwhile. That cannot
+  run in a transaction, so the migration that applies version 3 must disable both the DDL
+  transaction and the migration lock:
+
+      defmodule MyApp.Repo.Migrations.UpgradeCupelV3 do
+        use Ecto.Migration
+        @disable_ddl_transaction true
+        @disable_migration_lock true
+        def up, do: Cupel.Migration.up(version: 3)
+        def down, do: Cupel.Migration.down(version: 3)
+      end
+
+  Without them, version 3 still builds on an empty `cupel_spans` (a first install) and
+  raises `ArgumentError` naming the two attributes when the table holds rows.
   """
 
   # The host generates one migration per Cupel version and calls these functions from its
@@ -34,8 +50,8 @@ defmodule Cupel.Migration do
 
   use Ecto.Migration
 
-  @current_version 2
-  @versions %{1 => Cupel.Migration.V1, 2 => Cupel.Migration.V2}
+  @current_version 3
+  @versions %{1 => Cupel.Migration.V1, 2 => Cupel.Migration.V2, 3 => Cupel.Migration.V3}
 
   @doc "The newest migration version this release of Cupel ships."
   @spec current_version() :: pos_integer()

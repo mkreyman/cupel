@@ -56,6 +56,16 @@ defmodule Demo.MigrationV2 do
   def down, do: Cupel.Migration.down(version: 2)
 end
 
+# The third: the trace list's root indexes, built CONCURRENTLY (hardening #11 item 39).
+defmodule Demo.MigrationV3 do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up, do: Cupel.Migration.up(version: 3)
+  def down, do: Cupel.Migration.down(version: 3)
+end
+
 # The demo eval (US-1.14): dataset "support-tickets" in scope "acme", five examples, the
 # last designed to fail (its task returns an error). Run it with
 # CUPEL_DEMO_EVAL=Cupel.Dev.DemoEval mix dev, which runs the eval as mix cupel.eval does
@@ -581,6 +591,7 @@ Task.async(fn ->
   # Install Cupel's tables (idempotent), then seed.
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
+  Ecto.Migrator.up(Demo.Repo, 20_261_112_000_002, Demo.MigrationV3, log: false)
   seed = System.get_env("CUPEL_DEMO_SEED", "week")
   Demo.Seed.run(seed)
   # CUPEL_DEMO_SEED=none seeds nothing, the eval dataset included, so a fresh database

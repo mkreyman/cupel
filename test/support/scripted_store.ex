@@ -16,13 +16,33 @@ defmodule Cupel.Test.ScriptedStore do
 
   @spec list_traces(keyword()) :: term()
   def list_traces(opts) do
-    if opts[:limit] == 1 and is_nil(opts[:model]),
-      do: {:error, :timeout},
-      else: script(opts, {:ok, []}, fn -> Store.list_traces(opts) end)
+    if opts[:limit] == 1 and is_nil(opts[:model]) do
+      {:error, :timeout}
+    else
+      opts = record(:list_traces, opts)
+      script(opts, {:ok, []}, fn -> Store.list_traces(opts) end)
+    end
   end
 
   @spec count_traces(keyword()) :: term()
-  def count_traces(opts), do: script(opts, {:ok, 0}, fn -> Store.count_traces(opts) end)
+  def count_traces(opts) do
+    opts = record(:count_traces, opts)
+    script(opts, {:ok, 0}, fn -> Store.count_traces(opts) end)
+  end
+
+  # "__many__" answers the cap: more than 10,000 matching traces.
+  @spec count_traces_capped(keyword()) :: term()
+  # "__count_down__" fails only the count.
+  def count_traces_capped(opts) do
+    model = opts[:model]
+    opts = record(:count_traces_capped, opts)
+
+    case model do
+      "__many__" -> {:ok, 10_001}
+      "__count_down__" -> {:error, :unavailable}
+      _ -> script(opts, {:ok, 0}, fn -> Store.count_traces_capped(opts) end)
+    end
+  end
 
   @spec trace_totals([String.t()], keyword()) :: term()
   def trace_totals(ids, opts),
@@ -72,12 +92,24 @@ defmodule Cupel.Test.ScriptedStore do
   @spec usage(keyword()) :: term()
   def usage(opts), do: Store.usage(opts)
 
+  # "__order__", "__many__" and "__count_down__" report each call to the test process
+  # ({:store_call, name}) and read as if no :model filter were set.
   defp script(opts, empty, delegate) do
     case opts[:model] do
       "__timeout__" -> {:error, :timeout}
       "__down__" -> {:error, :unavailable}
       "__empty__" -> empty
       _ -> delegate.()
+    end
+  end
+
+  @spec record(atom(), keyword()) :: keyword()
+  def record(name, opts) do
+    if opts[:model] in ["__order__", "__many__", "__count_down__"] do
+      for pid <- Process.get(:"$callers", []), do: send(pid, {:store_call, name})
+      Keyword.delete(opts, :model)
+    else
+      opts
     end
   end
 end

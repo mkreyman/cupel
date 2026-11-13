@@ -317,3 +317,13 @@ All notable changes to this project are documented in this file. The format foll
   loopback, on the dashboard and the MCP endpoint alike, so a dev server bound to `0.0.0.0`
   or a staging box built in `:dev` no longer shows every scope and `query_sql` to anyone who
   reaches it; a proxied dev setup needs a resolver (hardening, #11 item 19)
+- `Cupel.Migration` version 3 adds partial indexes on root spans (`started_at, id` and
+  `scope, started_at, id`, `WHERE parent_span_id IS NULL`), and the trace list loads its
+  page first, then counts with `Cupel.Store.count_traces_capped/1`, which stops past 10,000
+  traces ("of more than 10,000"); a failed count leaves the rows on screen with the error
+  flash (hardening, #11 item 20)
+- Version 3 builds its indexes `CONCURRENTLY`, so a large `cupel_spans` keeps taking the
+  writer's inserts; the migration that applies it sets `@disable_ddl_transaction true` and
+  `@disable_migration_lock true`. Without them it builds on an empty table and raises
+  naming the attributes when the table holds rows; an index a failed concurrent build left
+  invalid is rebuilt (hardening, #11 item 39)
