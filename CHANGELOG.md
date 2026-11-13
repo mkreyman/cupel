@@ -321,3 +321,6 @@ All notable changes to this project are documented in this file. The format foll
   back as that text with "…" and the result counts it in `rows_cut`. Values are now
   PostgreSQL's JSON forms: an interval, uuid or bytea as Postgres text instead of Elixir
   `inspect` output (hardening, #11 item 28).
+- `query_sql` refuses, naming the setting, while `mcp_include_content` is false: its rows are
+  span content, which the other tools leave out without it. Every MCP tool error's text is
+  cut to `mcp_max_result_bytes`, as results already were (hardening, #11 item 29).

@@ -191,7 +191,7 @@ defmodule Cupel.MCP.Plug do
       InternalError.safely(context.config.name, :tools_call, internal, fn ->
         case Tools.call(access, name, args, context) do
           {:ok, payload, list_key} -> {Result.encode(payload, list_key, max), false, :ok}
-          {:tool_error, message} -> {message, true, :tool_error}
+          {:tool_error, message} -> {cap(message, max), true, :tool_error}
           :unknown -> {"Unknown tool #{name}.", true, :tool_error}
         end
       end)
@@ -205,6 +205,22 @@ defmodule Cupel.MCP.Plug do
 
   defp answer(conn, id, method, _params, _access, _context, _started),
     do: reply(conn, 200, error(id, -32_601, "Method not found: #{method}"))
+
+  # Hardening #11 item 29: a tool error can carry a Postgres message that quotes a value
+  # whole, so it is cut to the same cap as a result, on a UTF-8 boundary, ending in "…".
+  @ellipsis "…"
+
+  defp cap(text, max) when byte_size(text) <= max, do: text
+
+  defp cap(text, max) do
+    keep = max(max - byte_size(@ellipsis), 0)
+    <<head::binary-size(^keep), _rest::binary>> = text
+
+    case :unicode.characters_to_binary(head) do
+      valid when is_binary(valid) -> valid <> @ellipsis
+      {_incomplete_or_error, valid, _rest} -> valid <> @ellipsis
+    end
+  end
 
   ## Access
 

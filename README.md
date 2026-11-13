@@ -141,8 +141,9 @@ dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, wh
 default returns only the examples whose scores changed between two experiments.
 `load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
 question. Span input and output, and example inputs, expected values and outputs, stay out
-of tool results unless you start Cupel with `mcp_include_content: true`, and each result
-is capped at `mcp_max_result_bytes` (default 32,768).
+of tool results unless you start Cupel with `mcp_include_content: true` (the dev-only
+`query_sql` refuses to run without it), and each result or error text is capped at
+`mcp_max_result_bytes` (default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with:
 

@@ -62,8 +62,10 @@ defmodule Cupel.MCPDevTest do
     Enum.map(tools, & &1["name"])
   end
 
-  # The dev mount reads its config from the session too, and needs no viewer.
-  defp dev(conn, config \\ %{}), do: viewer_conn(conn, %{}, config)
+  # The dev mount reads its config from the session too, and needs no viewer. query_sql
+  # needs mcp_include_content on (hardening #11 item 29), so it is on unless a test says.
+  defp dev(conn, config \\ %{}),
+    do: viewer_conn(conn, %{}, Map.merge(%{mcp_include_content: true}, config))
 
   defp sql(conn, sql, args \\ %{}, config \\ %{}),
     do: call_tool(dev(conn, config), "/dev-mcp", "query_sql", Map.put(args, "sql", sql))
@@ -248,6 +250,43 @@ defmodule Cupel.MCPDevTest do
                })
 
       assert age =~ ~r/^-?(\d+ days? )?\d{2}:\d{2}:\d{2}/
+    end
+
+    # Hardening #11 item 29: rows of cupel_spans are span content, which the other tools
+    # leave out unless mcp_include_content is on.
+    test "query_sql refuses, naming the setting, while mcp_include_content is off",
+         %{conn: conn} do
+      off = %{mcp_include_content: false, repo: Cupel.Test.FailingRepo}
+
+      assert {true, message} = sql(conn, "select input from cupel_spans", %{}, off)
+      assert message =~ "mcp_include_content"
+
+      # describe_tables shows no content and stays available.
+      assert {false, %{"tables" => [_ | _]}} =
+               call_tool(
+                 dev(conn, %{mcp_include_content: false}),
+                 "/dev-mcp",
+                 "describe_tables",
+                 %{}
+               )
+    end
+
+    # A Postgres error can quote a value whole; a tool error is cut to the cap too.
+    test "a tool error's text is cut to mcp_max_result_bytes", %{conn: conn} do
+      assert {true, message} =
+               sql(
+                 conn,
+                 "select ('x' || repeat(left(span_id, 1), 5000))::int from cupel_spans",
+                 %{},
+                 %{
+                   mcp_include_content: true,
+                   mcp_max_result_bytes: 300
+                 }
+               )
+
+      assert message =~ "invalid input syntax"
+      assert byte_size(message) <= 300
+      assert String.ends_with?(message, "…")
     end
 
     test "an unreachable database is the dashboard's text with HTTP 200", %{conn: conn} do

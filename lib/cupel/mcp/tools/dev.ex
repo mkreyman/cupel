@@ -14,6 +14,9 @@ defmodule Cupel.MCP.Tools.Dev do
 
   @one_statement "Send one SQL statement at a time."
   @empty "Send one SQL statement; this one is empty."
+  @content_off "query_sql is off because Cupel runs with mcp_include_content: false and " <>
+                 "its rows hold span content. Start Cupel with mcp_include_content: true " <>
+                 "to use it; describe_tables and the other tools work without it."
 
   @doc "describe_tables and query_sql."
   @spec tools() :: [Tools.tool()]
@@ -107,11 +110,17 @@ defmodule Cupel.MCP.Tools.Dev do
   @doc false
   @spec query_sql(map(), Tools.context()) :: {:ok, map()} | {:tool_error, String.t()}
   def query_sql(%{"sql" => sql, "limit" => limit}, %{config: config}) do
-    with {:ok, body} <- one_statement(sql),
+    with :ok <- content_allowed(config),
+         {:ok, body} <- one_statement(sql),
          {:ok, masked} <- allowed_text(body) do
       run(body, masked, limit, config)
     end
   end
+
+  # Hardening #11 item 29: a row of cupel_spans is span content (input, output, error,
+  # attributes), which every other tool leaves out unless the host turns content on.
+  defp content_allowed(%{mcp_include_content: true}), do: :ok
+  defp content_allowed(_config), do: {:tool_error, @content_off}
 
   defp one_statement(sql) do
     case statement(sql) do

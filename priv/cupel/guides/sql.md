@@ -5,6 +5,9 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 
 ## How query_sql runs
 
+- `query_sql` works only when the app starts Cupel with `mcp_include_content: true`: its
+  rows are span content (input, output, error, attributes). Otherwise it answers with an
+  error naming that setting; `describe_tables` works either way.
 - One statement per call. A second statement is refused before anything runs.
 - The statement runs as a subquery
   (`SELECT left(to_json(cupel_q)::text, 8192) FROM (<your sql>) AS cupel_q LIMIT n`) in a
