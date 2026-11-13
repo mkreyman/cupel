@@ -1,0 +1,426 @@
+defmodule Cupel.EvalsTest do
+  use Cupel.DataCase, async: true
+
+  import Ecto.Query
+
+  alias Cupel.Datasets
+  alias Cupel.Evals
+  alias Cupel.Experiment
+  alias Cupel.Result
+  alias Cupel.Scorers.ExactMatch
+  alias Cupel.Test.FunScorer
+
+  setup do
+    %{cfg: config([])}
+  end
+
+  defp dataset!(cfg, attrs \\ []) do
+    {:ok, ds} = Datasets.create_dataset(dataset(attrs), config: cfg)
+    ds
+  end
+
+  defp add!(ds, cfg, input, expected \\ %{"value" => "x"}) do
+    {:ok, ex} = Datasets.add_example(ds, example(input: input, expected: expected), config: cfg)
+    ex
+  end
+
+  defp results(experiment_id) do
+    Repo.all(from(r in Result, where: r.experiment_id == ^experiment_id, order_by: r.example_id))
+  end
+
+  defp experiments(dataset_id, name) do
+    Repo.all(from(x in Experiment, where: x.dataset_id == ^dataset_id and x.name == ^name))
+  end
+
+  # TC-1.14.1
+  test "a run over three examples stores three ok results and finishes", %{cfg: cfg} do
+    ds = dataset!(cfg, scope: "t1")
+    exs = for q <- ~w(a b c), do: add!(ds, cfg, %{"q" => q}, %{"value" => q})
+
+    assert {:ok, %Experiment{} = x} =
+             Evals.run(ds.id, fn input -> {:ok, input["q"]} end, [ExactMatch],
+               name: "v1",
+               task_version: "p1",
+               metadata: %{"model" => "m1"},
+               config: cfg
+             )
+
+    assert x.scope == "t1"
+    assert x.name == "v1"
+    assert x.task_version == "p1"
+    assert x.metadata == %{"model" => "m1"}
+    assert %DateTime{} = x.started_at
+    assert %DateTime{} = x.finished_at
+    assert x.stats == %{run: 3, skipped: 0, errors: 0, timeouts: 0}
+
+    rs = results(x.id)
+    assert Enum.map(rs, & &1.example_id) == Enum.map(exs, & &1.id)
+    assert Enum.all?(rs, &(&1.status == :ok))
+    assert Enum.map(rs, & &1.output) == [%{"value" => "a"}, %{"value" => "b"}, %{"value" => "c"}]
+
+    assert Enum.all?(
+             rs,
+             &(&1.scores == %{"exact_match" => %{"score" => 1.0, "details" => %{}}})
+           )
+
+    assert Enum.all?(rs, &(is_integer(&1.duration_us) and &1.duration_us >= 0))
+  end
+
+  test "a copied span's wrapped input arrives as the map; unwrap/1 gives the value", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"value" => "raw prompt"})
+    test = self()
+
+    assert {:ok, _} =
+             Evals.run(
+               ds.id,
+               fn input ->
+                 send(test, {:input, input, Cupel.Example.unwrap(input)})
+                 {:ok, "x"}
+               end,
+               [],
+               name: "w",
+               config: cfg
+             )
+
+    assert_received {:input, %{"value" => "raw prompt"}, "raw prompt"}
+  end
+
+  # TC-1.14.2
+  test "error, raise, exit and a non-JSON output are stored and do not stop the run",
+       %{cfg: cfg} do
+    ds = dataset!(cfg)
+    for mode <- ~w(ok error raise exit pid other), do: add!(ds, cfg, %{"mode" => mode})
+
+    task = fn
+      %{"mode" => "ok"} -> {:ok, "fine"}
+      %{"mode" => "error"} -> {:error, :rate_limited}
+      %{"mode" => "raise"} -> raise ArgumentError, "the model said no"
+      %{"mode" => "exit"} -> exit(:boom)
+      %{"mode" => "pid"} -> {:ok, self()}
+      %{"mode" => "other"} -> :unexpected
+    end
+
+    assert {:ok, x} = Evals.run(ds.id, task, [ExactMatch], name: "mixed", config: cfg)
+    assert x.stats == %{run: 6, skipped: 0, errors: 5, timeouts: 0}
+
+    [ok, error, raised, exited, pid, other] = results(x.id)
+    assert {ok.status, ok.error} == {:ok, nil}
+    assert {error.status, error.error} == {:error, ":rate_limited"}
+    assert {raised.status, raised.error} == {:error, "the model said no"}
+    assert {exited.status, exited.error} == {:error, ":boom"}
+    assert pid.status == :error
+    assert pid.error =~ "#PID<"
+    assert other.status == :error
+    assert other.error =~ ":unexpected"
+
+    for r <- [error, raised, exited, pid, other] do
+      assert r.output == nil
+      assert r.scores == %{}
+    end
+
+    assert x.finished_at
+  end
+
+  # TC-1.14.3
+  test "a blocked task times out and concurrency is capped", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    for mode <- ~w(hold hold quick never quick quick), do: add!(ds, cfg, %{"mode" => mode})
+    test = self()
+
+    task = fn input ->
+      send(test, {:started, self(), input["mode"]})
+
+      case input["mode"] do
+        "hold" -> receive(do: (:go -> {:ok, "held"}))
+        "never" -> receive(do: (:never_sent -> {:ok, "never"}))
+        "quick" -> {:ok, "quick"}
+      end
+    end
+
+    run =
+      Task.async(fn ->
+        Evals.run(ds.id, task, [], name: "slow", timeout: 300, concurrency: 2, config: cfg)
+      end)
+
+    assert_receive {:started, p1, "hold"}
+    assert_receive {:started, p2, "hold"}
+    refute_receive {:started, _, _}, 50
+    send(p1, :go)
+    send(p2, :go)
+
+    assert {:ok, x} = Task.await(run)
+    assert x.stats == %{run: 6, skipped: 0, errors: 0, timeouts: 1}
+
+    rs = results(x.id)
+    assert [never] = Enum.filter(rs, &(&1.status == :timeout))
+    assert never.output == nil
+    assert never.error == "timed out after 300 ms"
+    assert Enum.count(rs, &(&1.status == :ok)) == 5
+  end
+
+  test "the timeout covers the scorers too", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+
+    slow =
+      FunScorer.new(fun: fn _e, _o -> receive(do: (:never_sent -> {:ok, 1.0, %{}})) end)
+
+    assert {:ok, x} = Evals.run(ds.id, &{:ok, &1}, [slow], name: "s", timeout: 100, config: cfg)
+    assert [%Result{status: :timeout, error: "timed out after 100 ms"}] = results(x.id)
+  end
+
+  test "concurrency and timeout default to the config", %{cfg: _} do
+    cfg = config(eval_timeout_ms: 100, eval_concurrency: 1)
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    task = fn _ -> receive(do: (:never_sent -> {:ok, 1})) end
+
+    assert {:ok, x} = Evals.run(ds.id, task, [], name: "d", config: cfg)
+    assert [%Result{error: "timed out after 100 ms"}] = results(x.id)
+  end
+
+  # TC-1.14.5
+  test "resume fills only missing examples; overlapping runs store one row each", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    exs = for q <- ~w(a b c d), do: add!(ds, cfg, %{"q" => q})
+
+    {1, [%{id: x2}]} =
+      Repo.insert_all(Experiment, [experiment(dataset_id: ds.id, name: "v2")], returning: [:id])
+
+    Repo.insert_all(
+      Result,
+      for(ex <- Enum.take(exs, 2), do: result(experiment_id: x2, example_id: ex.id))
+    )
+
+    counter = :counters.new(1, [])
+
+    counting = fn input ->
+      :counters.add(counter, 1, 1)
+      {:ok, input["q"]}
+    end
+
+    assert {:ok, x} = Evals.run(ds.id, counting, [], name: "v2", config: cfg)
+    assert x.id == x2
+    assert :counters.get(counter, 1) == 2
+    assert x.stats == %{run: 2, skipped: 2, errors: 0, timeouts: 0}
+    assert length(results(x2)) == 4
+
+    # A third run finds nothing to do and still sets finished_at.
+    assert {:ok, again} = Evals.run(ds.id, counting, [], name: "v2", config: cfg)
+    assert again.stats == %{run: 0, skipped: 4, errors: 0, timeouts: 0}
+    assert again.started_at == x.started_at
+    assert :counters.get(counter, 1) == 2
+
+    v3 = :counters.new(1, [])
+
+    task = fn input ->
+      :counters.add(v3, 1, 1)
+      {:ok, input["q"]}
+    end
+
+    runs =
+      [
+        Task.async(fn -> Evals.run(ds.id, task, [], name: "v3", config: cfg) end),
+        Task.async(fn -> Evals.run(ds.id, task, [], name: "v3", config: cfg) end)
+      ]
+      |> Task.await_many()
+
+    assert [{:ok, a}, {:ok, b}] = runs
+    assert a.id == b.id
+    assert [_] = experiments(ds.id, "v3")
+    assert length(results(a.id)) == 4
+    assert :counters.get(v3, 1) in 4..8
+  end
+
+  test "examples are read in keyset pages", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    for q <- ~w(a b c d e), do: add!(ds, cfg, %{"q" => q})
+
+    assert {:ok, x} = Evals.run(ds.id, &{:ok, &1["q"]}, [], name: "p", page_size: 2, config: cfg)
+    assert x.stats.run == 5
+    assert length(results(x.id)) == 5
+  end
+
+  # TC-1.14.7
+  test "each stored result emits [:cupel, :eval, :example] after its row is written",
+       %{cfg: cfg} do
+    ds = dataset!(cfg)
+    exs = for q <- ~w(a b), do: add!(ds, cfg, %{"q" => q})
+    test = self()
+    handler = "eval-#{System.unique_integer([:positive])}"
+    name = cfg.name
+
+    :telemetry.attach(
+      handler,
+      [:cupel, :eval, :example],
+      fn _event, measurements, meta, _ ->
+        if meta.name == name and meta.example_id in Enum.map(exs, & &1.id) do
+          row =
+            Repo.get_by(Result, experiment_id: meta.experiment_id, example_id: meta.example_id)
+
+          send(test, {:event, measurements, meta, row})
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, x} = Evals.run(ds.id, &{:ok, &1["q"]}, [], name: "tel", config: cfg)
+
+    for ex <- exs do
+      assert_received {:event, %{duration_us: d}, meta, %Result{} = row}
+      assert is_integer(d)
+      assert meta.experiment_id == x.id
+      assert meta.status == :ok
+      assert row.example_id == meta.example_id
+      assert ex.id in Enum.map(exs, & &1.id)
+    end
+
+    refute_received {:event, _, _, _}
+  end
+
+  describe "run/4 refusals" do
+    test "a missing name, a missing dataset or bad scorers write nothing", %{cfg: cfg} do
+      ds = dataset!(cfg)
+      add!(ds, cfg, %{"q" => "a"})
+      task = &{:ok, &1}
+
+      assert {:error, {:invalid_option, :name}} = Evals.run(ds.id, task, [], config: cfg)
+
+      assert {:error, {:invalid_option, :name}} =
+               Evals.run(ds.id, task, [], name: "", config: cfg)
+
+      assert {:error, {:invalid_option, :name}} =
+               Evals.run(ds.id, task, [], name: <<0>>, config: cfg)
+
+      assert {:error, {:invalid_option, :metadata}} =
+               Evals.run(ds.id, task, [], name: "m", metadata: %{"p" => self()}, config: cfg)
+
+      assert {:error, {:invalid_option, :task_version}} =
+               Evals.run(ds.id, task, [], name: "m", task_version: 2, config: cfg)
+
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(ds.id, task, [NotAScorer], name: "m", config: cfg)
+
+      # Two scorers with one name would overwrite each other's score.
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(ds.id, task, [ExactMatch, ExactMatch], name: "m", config: cfg)
+
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(
+                 ds.id,
+                 task,
+                 [{ExactMatch, name: "x"}, {Cupel.Scorers.Contains, name: "x"}],
+                 name: "m",
+                 config: cfg
+               )
+
+      fun_scorer = FunScorer.new(fun: fn _e, _o -> {:ok, 1.0, %{}} end)
+
+      assert {:error, {:invalid_option, :scorers}} =
+               Evals.run(ds.id, task, [fun_scorer, fun_scorer], name: "m", config: cfg)
+
+      assert {:error, {:invalid_option, :task}} =
+               Evals.run(ds.id, :nope, [], name: "m", config: cfg)
+
+      assert {:error, :not_found} = Evals.run(999_999_999, task, [], name: "m", config: cfg)
+
+      assert {:error, :not_found} =
+               Evals.run(ds.id, task, [], name: "m", scopes: ["t1"], config: cfg)
+
+      assert Repo.aggregate(Experiment, :count) == 0
+    end
+
+    test "a lost database is :unavailable, a slow one :timeout, no instance :not_started" do
+      task = &{:ok, &1}
+
+      assert {:error, :unavailable} =
+               Evals.run(1, task, [], name: "m", config: config(repo: Cupel.Test.FailingRepo))
+
+      assert {:error, :timeout} =
+               Evals.run(1, task, [], name: "m", config: config(repo: Cupel.Test.TimeoutRepo))
+
+      assert {:error, :not_started} = Evals.run(1, task, [], name: "m")
+    end
+
+    test "a database failure while storing results ends the run with finished_at nil",
+         %{cfg: cfg} do
+      ds = dataset!(cfg)
+      add!(ds, cfg, %{"q" => "a"})
+      broken = config(repo: Cupel.EvalsTest.InsertFailsRepo)
+
+      assert {:error, :unavailable} = Evals.run(ds.id, &{:ok, &1}, [], name: "f", config: broken)
+      assert [%Experiment{finished_at: nil}] = experiments(ds.id, "f")
+      assert Repo.aggregate(Result, :count) == 0
+    end
+  end
+
+  # Delegates everything to Cupel.Test.Repo but refuses to store a result.
+  defmodule InsertFailsRepo do
+    @moduledoc false
+    alias Cupel.Result
+    alias Cupel.Test.{Repo, RepoErrors}
+    @spec one(term(), keyword()) :: term()
+    def one(q, o), do: Repo.one(q, o)
+    @spec all(term(), keyword()) :: term()
+    def all(q, o), do: Repo.all(q, o)
+    @spec update_all(term(), keyword(), keyword()) :: term()
+    def update_all(q, u, o), do: Repo.update_all(q, u, o)
+
+    @spec insert_all(term(), list(), keyword()) :: term()
+    def insert_all(Result, _rows, _o), do: raise(RepoErrors.unavailable())
+    def insert_all(s, rows, o), do: Repo.insert_all(s, rows, o)
+  end
+
+  describe "summary/2" do
+    test "counts examples, done, errors, timeouts and the mean per scorer", %{cfg: cfg} do
+      ds = dataset!(cfg, scope: "t1")
+      for q <- ~w(a b c d), do: add!(ds, cfg, %{"q" => q}, %{"value" => "a"})
+
+      task = fn
+        %{"q" => "d"} -> {:error, :nope}
+        %{"q" => q} -> {:ok, q}
+      end
+
+      {:ok, x} =
+        Evals.run(ds.id, task, [ExactMatch, {ExactMatch, name: "again"}], name: "s", config: cfg)
+
+      assert {:ok, summary} = Evals.summary(x.id, config: cfg)
+      assert summary.examples == 4
+      assert summary.done == 4
+      assert summary.errors == 1
+      assert summary.timeouts == 0
+      assert {mean, 3} = summary.means["exact_match"]
+      assert_in_delta mean, 1 / 3, 1.0e-9
+      assert {_, 3} = summary.means["again"]
+
+      assert {:ok, _} = Evals.summary(x.id, config: cfg, scopes: ["t1"])
+      assert {:error, :not_found} = Evals.summary(x.id, config: cfg, scopes: ["t2"])
+      assert {:error, :not_found} = Evals.summary(x.id, config: cfg, scopes: [])
+      assert {:error, :not_found} = Evals.summary(999_999_999, config: cfg)
+      assert {:error, :not_found} = Evals.summary("1", config: cfg)
+    end
+
+    test "an experiment with no results has empty means", %{cfg: cfg} do
+      ds = dataset!(cfg)
+      add!(ds, cfg, %{"q" => "a"})
+
+      {1, [%{id: id}]} =
+        Repo.insert_all(Experiment, [experiment(dataset_id: ds.id)], returning: [:id])
+
+      assert {:ok, %{examples: 1, done: 0, errors: 0, timeouts: 0, means: means}} =
+               Evals.summary(id, config: cfg)
+
+      assert means == %{}
+    end
+
+    test "a database failure is tagged" do
+      assert {:error, :unavailable} =
+               Evals.summary(1, config: config(repo: Cupel.Test.FailingRepo))
+
+      assert {:error, :timeout} = Evals.summary(1, config: config(repo: Cupel.Test.TimeoutRepo))
+    end
+  end
+end

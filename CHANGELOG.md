@@ -101,6 +101,23 @@ All notable changes to this project are documented in this file. The format foll
   once (a repeat or a racing copy returns the existing example) and only into a dataset of
   the span's scope. Every function honours the viewer's `:scopes` and returns
   `{:error, :timeout}` or `{:error, :unavailable}` instead of raising (US-1.13).
+- Evals: `Cupel.Evals.run/4` runs a task over a dataset's examples (at most
+  `eval_concurrency`, 4, at once; each killed after `eval_timeout_ms`, 60 s, covering task
+  and scorers) and stores one result per example as it finishes, so an error, raise, exit
+  or timeout never stops the run and running again with the same name resumes it; two
+  overlapping runs store each example once. `Cupel.Evals.summary/2` (counts and the mean
+  per scorer), `Cupel.Evals.score_example/3`, the `[:cupel, :eval, :example]` event, the
+  `Cupel.Scorer` behaviour and the built-in `Cupel.Scorers.ExactMatch`, `Contains` and
+  `JsonMatch`. Hosts declare evals with `use Cupel.Eval, dataset: ..., scorers: [...],
+  task_version: ...` (options checked at compile time) and run them with
+  `mix cupel.eval MyApp.SomeEval [--name N] [--concurrency C] [--timeout MS]` (US-1.14).
+  Two scorers with the same name are refused, by `run/4` and at compile time, since the
+  second would overwrite the first one's score.
+- `Cupel.Scorers.Judge`: an LLM-judge scorer over a host-supplied `judge_fn`, with a rubric
+  whose `{{input}}`, `{{expected}}` and `{{output}}` are filled in one pass; parses
+  `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge
+  that does not answer within 30 s, and turns a judge error, raise, throw or exit into a
+  score error without failing the result. No dependency is added (US-1.15).
 - Datasets screens: `<mount>/datasets` lists the datasets the viewer's scopes allow, 50 a
   page, and `<mount>/datasets/:id` shows a dataset's examples, deletes one added by
   mistake, and "Run experiment" shows the `use Cupel.Eval` line and the `mix cupel.eval`

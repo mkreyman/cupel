@@ -39,7 +39,11 @@ defmodule Cupel.Config do
     # US-1.19: the MCP endpoint. Span content stays out of tool results unless enabled,
     # and every result is capped in bytes.
     mcp_include_content: [type: :boolean, default: false],
-    mcp_max_result_bytes: [type: :pos_integer, default: 32_768]
+    mcp_max_result_bytes: [type: :pos_integer, default: 32_768],
+    # US-1.14: an eval run's examples in flight at once, and each one's timeout (task and
+    # scorers together).
+    eval_concurrency: [type: :pos_integer, default: 4],
+    eval_timeout_ms: [type: :pos_integer, default: 60_000]
   ]
 
   @keys Keyword.keys(@schema)
@@ -73,7 +77,9 @@ defmodule Cupel.Config do
           restart_send_after: (pid(), term(), non_neg_integer() -> term()),
           restart_rand: (pos_integer() -> pos_integer()),
           mcp_include_content: boolean(),
-          mcp_max_result_bytes: pos_integer()
+          mcp_max_result_bytes: pos_integer(),
+          eval_concurrency: pos_integer(),
+          eval_timeout_ms: pos_integer()
         }
 
   @type type ::
