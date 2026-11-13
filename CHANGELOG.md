@@ -330,3 +330,7 @@ All notable changes to this project are documented in this file. The format foll
 - A dashboard session whose access decision was made more than 300 s in this node's future
   is no longer fresh, so a node with a fast clock cannot mint a session that outlives the
   max age by its skew (hardening, #11 item 24)
+- A dataset name is at most 200 characters, its description at most 2,000 and its scope at
+  most 1,024 bytes, refused in the changeset before any query; a name that overflowed the
+  unique index used to read as "unavailable". The dashboard's name field and the MCP
+  `dataset_name` argument state the limit (hardening, #11 item 23)

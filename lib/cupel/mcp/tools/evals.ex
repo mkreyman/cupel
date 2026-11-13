@@ -21,7 +21,7 @@ defmodule Cupel.MCP.Tools.Evals do
   @one_of "Give dataset_id or dataset_name."
   @not_both "Give dataset_id or dataset_name, not both."
   @blank_name "Invalid argument dataset_name: must not be blank."
-  @bad_name "Invalid argument dataset_name: Cupel cannot store this name."
+  @bad_name "Invalid argument dataset_name: Cupel cannot store this name (at most 200 characters of text)."
   # compare/3 is read @compare_page rows a page, keyset on example id, while looking for
   # changed rows: the last row of a page only tells whether the dataset goes on, so a page
   # consumes @compare_page - 1 examples. One call reads at most @compare_pages pages, so it
@@ -52,7 +52,7 @@ defmodule Cupel.MCP.Tools.Evals do
               "trace_id" => %{type: "string"},
               "span_id" => %{type: "string"},
               "dataset_id" => %{type: "integer", minimum: 1},
-              "dataset_name" => %{type: "string"}
+              "dataset_name" => %{type: "string", maxLength: 200}
             },
             ["trace_id", "span_id"]
           ),
