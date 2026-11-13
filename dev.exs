@@ -6,8 +6,9 @@
 #   /cupel-locked  no resolver, so every viewer gets the 403 page
 #
 # On boot it installs Cupel's tables and seeds traces (US-1.11): 120 traces over the last
-# 7 days in scopes "acme" and "globex", unless some trace already started in that window.
-# CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
+# 7 days in scopes "acme" and "globex", unless some trace already started in that window,
+# and one agent trace with the fixed id 0af7651916cd43dd8448eb211c80319c that the trace
+# detail spec opens (US-1.12). CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
 # one trace 40 days old (the "No traces in the last 30 days" state). No redactor is
 # configured, so the trace list shows its banner. PORT overrides 4040 and DATABASE_URL the
 # demo database.
@@ -71,6 +72,10 @@ defmodule Demo.Seed do
   def run(_mode, now) do
     week_ago = DateTime.add(now, -7, :day)
 
+    # The trace detail spec's trace (US-1.12). Its ids are fixed and the insert is
+    # idempotent, so a reboot keeps the first copy.
+    insert(agent_trace(DateTime.add(now, -120, :second)))
+
     case Cupel.Store.count_traces(from: week_ago) do
       {:ok, 0} ->
         # Spread over the week, newest first; the first eight inside the last hour.
@@ -85,6 +90,108 @@ defmodule Demo.Seed do
       _ ->
         :ok
     end
+  end
+
+  @agent_trace_id "0af7651916cd43dd8448eb211c80319c"
+
+  # An agent root; two llm calls with system, user and assistant messages; a tool call
+  # with its arguments and result; and a tool call that failed.
+  defp agent_trace(t0) do
+    at = fn ms -> DateTime.add(t0, ms, :millisecond) end
+
+    base = %{
+      trace_id: @agent_trace_id,
+      parent_span_id: "a000000000000001",
+      scope: "acme",
+      model: nil,
+      provider: nil,
+      input: nil,
+      output: nil,
+      input_tokens: nil,
+      output_tokens: nil,
+      cost: nil,
+      status: :ok,
+      error: nil,
+      attributes: %{}
+    }
+
+    system = %{
+      "role" => "system",
+      "content" => "You are a support agent. Open a ticket when the customer reports a fault."
+    }
+
+    question = %{
+      "role" => "user",
+      "content" => "My office printer shows error E-104 and will not print. Order #8841."
+    }
+
+    [
+      Map.merge(base, %{
+        parent_span_id: nil,
+        span_id: "a000000000000001",
+        kind: :agent,
+        name: "support-agent",
+        input: question,
+        output: %{"role" => "assistant", "content" => "Ticket T-5521 is open."},
+        started_at: t0,
+        duration_us: 4_812_000
+      }),
+      Map.merge(base, %{
+        span_id: "a000000000000002",
+        kind: :llm,
+        name: "chat claude-sonnet-4-5",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        input: [system, question],
+        output: %{
+          "role" => "assistant",
+          "content" => "I will open a ticket for the printer fault E-104 on order #8841."
+        },
+        input_tokens: 1_210,
+        output_tokens: 312,
+        cost: Decimal.new("0.008310"),
+        started_at: at.(4),
+        duration_us: 1_934_000
+      }),
+      Map.merge(base, %{
+        span_id: "a000000000000003",
+        kind: :tool,
+        name: "lookup_order",
+        input: %{"order_id" => "8841"},
+        output: %{"order_id" => "8841", "product" => "LaserJet 400", "warranty" => true},
+        started_at: at.(1_950),
+        duration_us: 48_000
+      }),
+      Map.merge(base, %{
+        span_id: "a000000000000004",
+        kind: :tool,
+        name: "create_ticket",
+        status: :error,
+        error: "timeout calling create_ticket after 5000 ms",
+        input: %{"title" => "Printer error E-104", "order_id" => "8841", "priority" => "high"},
+        started_at: at.(2_010),
+        duration_us: 5_000_000
+      }),
+      Map.merge(base, %{
+        span_id: "a000000000000005",
+        kind: :llm,
+        name: "chat claude-sonnet-4-5",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        input: [
+          system,
+          question,
+          %{"role" => "assistant", "content" => "Opening the ticket now."},
+          %{"role" => "user", "content" => "The create_ticket tool timed out. Retry once."}
+        ],
+        output: %{"role" => "assistant", "content" => "Ticket T-5521 is open."},
+        input_tokens: 1_402,
+        output_tokens: 41,
+        cost: Decimal.new("0.004821"),
+        started_at: at.(2_020),
+        duration_us: 2_640_000
+      })
+    ]
   end
 
   defp insert(spans) do

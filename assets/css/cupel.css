@@ -423,6 +423,230 @@ body.cupel {
   }
 }
 
+/* Trace detail: the span tree beside the selected span's panel. */
+.cupel-back {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  text-decoration: none;
+}
+
+.cupel-back::before {
+  content: "\2190\00a0";
+}
+
+.cupel-note {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--cupel-muted);
+}
+
+.cupel-trace-detail {
+  display: grid;
+  grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.cupel-span-tree,
+.cupel-span-panel {
+  min-width: 0;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  padding: 8px;
+}
+
+.cupel-span-panel {
+  padding: 12px 16px;
+  position: sticky;
+  top: 12px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+}
+
+.cupel-tree,
+.cupel-tree-children {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cupel-tree-children {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--cupel-border);
+}
+
+.cupel-span-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.cupel-span-toggle,
+.cupel-span-toggle-spacer {
+  flex: 0 0 28px;
+}
+
+.cupel-span-toggle {
+  font: inherit;
+  border: 0;
+  background: none;
+  color: var(--cupel-muted);
+  cursor: pointer;
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-span-toggle span {
+  display: inline-block;
+  transition: transform 120ms ease-in;
+}
+
+.cupel-span-toggle[aria-expanded="false"] span {
+  transform: rotate(-90deg);
+}
+
+.cupel-span-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  min-height: 36px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  color: var(--cupel-text);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--cupel-radius);
+  cursor: pointer;
+}
+
+.cupel-span-select:hover {
+  background: var(--cupel-bg);
+}
+
+.cupel-span-select.cupel-span-selected {
+  background: var(--cupel-accent-soft);
+  border-color: var(--cupel-accent);
+}
+
+.cupel-span-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cupel-span-kind,
+.cupel-span-duration {
+  font-size: 12px;
+  color: var(--cupel-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cupel-span-panel h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+
+.cupel-span-panel h3 {
+  margin: 16px 0 6px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-muted);
+}
+
+.cupel-span-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.cupel-span-fields dt {
+  color: var(--cupel-muted);
+}
+
+.cupel-span-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.cupel-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--cupel-mono);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--cupel-bg);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-pre-error {
+  color: var(--cupel-error);
+  background: var(--cupel-error-soft);
+  border-color: var(--cupel-error);
+}
+
+.cupel-message {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-message-role {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-accent);
+}
+
+.cupel-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+.cupel-message .cupel-pre {
+  margin-top: 6px;
+}
+
+/* Phone width: the panel sits below the tree, and every node is a 44 px target. */
+@media (max-width: 640px) {
+  .cupel-trace-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cupel-span-panel {
+    position: static;
+    max-height: none;
+    overflow-y: visible;
+    scroll-margin-top: 8px;
+  }
+
+  .cupel-span-select,
+  .cupel-span-toggle {
+    min-height: 44px;
+  }
+
+  .cupel-tree-children {
+    margin-left: 10px;
+    padding-left: 6px;
+  }
+}
+
 /* The 403 page. */
 .cupel-forbidden-wrap {
   max-width: 560px;

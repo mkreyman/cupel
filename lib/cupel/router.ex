@@ -45,9 +45,9 @@ defmodule Cupel.Router do
   @known [:resolver, :allow_dev, :as, :on_mount, :config, :live_socket_path]
 
   @doc """
-  Defines the dashboard routes under `path`: the trace list at `path`, the
-  `path/forbidden` page and the asset routes, all in one `live_session`. See the module
-  documentation for the options.
+  Defines the dashboard routes under `path`: the trace list at `path`, one trace at
+  `path/traces/:trace_id`, the `path/forbidden` page and the asset routes, all in one
+  `live_session`. See the module documentation for the options.
   """
   defmacro cupel_dashboard(path, opts \\ []) do
     opts =
@@ -74,6 +74,7 @@ defmodule Cupel.Router do
           get "/js-:md5", Cupel.Web.Assets, :js, as: :"#{session_name}_js"
           get "/forbidden", Cupel.Web.Forbidden, access, as: :"#{session_name}_forbidden"
           live "/", Cupel.Web.TraceListLive, :index, route_opts
+          live "/traces/:trace_id", Cupel.Web.TraceDetailLive, :show, route_opts
         end
       end
     end
