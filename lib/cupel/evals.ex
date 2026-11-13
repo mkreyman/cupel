@@ -328,7 +328,16 @@ defmodule Cupel.Evals do
     end
   end
 
-  defp failed(message), do: %{status: :error, output: nil, error: message, scores: %{}}
+  defp failed(message), do: %{status: :error, output: nil, error: safe(message), scores: %{}}
+
+  # Postgres text and jsonb refuse a NUL byte and invalid UTF-8 (and Postgrex's Jason
+  # encoding raises on the latter), so every message built from a task's or a scorer's term
+  # passes through here before it is stored: each offending byte becomes U+FFFD.
+  defp safe(text) do
+    if Span.text?(text),
+      do: text,
+      else: text |> String.replace_invalid() |> String.replace(<<0>>, "�")
+  end
 
   # A raise's message, or the inspected reason of an exit or a throw.
   defp call(fun) do
@@ -359,7 +368,7 @@ defmodule Cupel.Evals do
       example_id: example.id,
       status: :error,
       output: nil,
-      error: inspect(reason),
+      error: safe(inspect(reason)),
       scores: %{},
       duration_us: nil
     }
@@ -429,23 +438,32 @@ defmodule Cupel.Evals do
   defp score_one(module, example, output, opts) do
     case call(fn -> module.score(example, output, opts) end) do
       {:ok, {:ok, score, details}} -> stored_score(score, details)
-      {:ok, {:error, reason}} -> %{"error" => inspect(reason)}
-      {:ok, other} -> %{"error" => "scorer returned " <> inspect(other)}
-      {:caught, message} -> %{"error" => message}
+      {:ok, {:error, reason}} -> score_error(inspect(reason))
+      {:ok, other} -> score_error("scorer returned " <> inspect(other))
+      {:caught, message} -> score_error(message)
     end
   end
 
   defp stored_score(score, details) when is_map(details) and not is_struct(details) do
     cond do
-      not Span.json?(details) -> %{"error" => "scorer details are not JSON-encodable"}
+      not Span.json?(details) -> score_error("scorer details are not JSON-encodable")
       is_boolean(score) -> %{"score" => if(score, do: 1.0, else: 0.0), "details" => details}
-      is_number(score) -> %{"score" => score / 1, "details" => details}
-      true -> %{"error" => "scorer returned a score that is not a number: " <> inspect(score)}
+      is_number(score) -> float_score(score, details)
+      true -> score_error("scorer returned a score that is not a number: " <> inspect(score))
     end
   end
 
   defp stored_score(_score, details),
-    do: %{"error" => "scorer details are not a map: " <> inspect(details)}
+    do: score_error("scorer details are not a map: " <> inspect(details))
+
+  # An integer past the float range (10 ** 400) cannot become a float.
+  defp float_score(score, details) do
+    %{"score" => score / 1, "details" => details}
+  rescue
+    ArithmeticError -> score_error("scorer returned a score outside the float range")
+  end
+
+  defp score_error(message), do: %{"error" => safe(message)}
 
   ## Summary
 

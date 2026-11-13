@@ -122,6 +122,74 @@ defmodule Cupel.EvalsTest do
     assert x.finished_at
   end
 
+  # r#4: a raise message with a NUL byte or invalid UTF-8, from the task or from a scorer,
+  # used to fail the insert (text column: :unavailable on every resume; jsonb: a
+  # Jason.EncodeError raised into the host). Each is stored as safe text and the run ends.
+  test "a task or scorer message holding a NUL byte or invalid UTF-8 is stored safely",
+       %{cfg: cfg} do
+    ds = dataset!(cfg)
+    for mode <- ~w(nul bad scorer_nul scorer_bad details), do: add!(ds, cfg, %{"mode" => mode})
+
+    task = fn
+      %{"mode" => "nul"} -> raise ArgumentError, "a\0b"
+      %{"mode" => "bad"} -> raise ArgumentError, <<"c", 0xFF, "d">>
+      %{"mode" => mode} -> {:ok, mode}
+    end
+
+    scorer =
+      FunScorer.new(
+        fun: fn
+          _e, "scorer_nul" -> raise ArgumentError, "e\0f"
+          _e, "scorer_bad" -> raise ArgumentError, <<"g", 0xFE, "h">>
+          _e, "details" -> {:ok, 1.0, %{"why" => <<0xFF>>}}
+        end,
+        name: "fun"
+      )
+
+    assert {:ok, x} = Evals.run(ds.id, task, [scorer], name: "unsafe", config: cfg)
+    assert x.finished_at
+    assert x.stats == %{run: 5, skipped: 0, errors: 2, timeouts: 0}
+
+    [nul, bad, scorer_nul, scorer_bad, details] = results(x.id)
+    assert {nul.status, nul.error} == {:error, "a�b"}
+    assert {bad.status, bad.error} == {:error, "c�d"}
+    assert scorer_nul.status == :ok
+    assert scorer_nul.scores == %{"fun" => %{"error" => "e�f"}}
+    assert scorer_bad.scores == %{"fun" => %{"error" => "g�h"}}
+    assert details.status == :ok
+    assert details.scores == %{"fun" => %{"error" => "scorer details are not JSON-encodable"}}
+  end
+
+  # r#4: the jsonb path alone. A scorer's raise message with a NUL byte made Postgres refuse
+  # the insert (:unavailable, on every resume); one with invalid UTF-8 made Postgrex's
+  # Jason encoding raise past Store.guard, out of run/4.
+  test "a scorer raise message with a NUL byte or invalid UTF-8 is stored by run/4",
+       %{cfg: cfg} do
+    for {message, stored} <- [{"e\0f", "e�f"}, {<<"e", 0xFF, "f">>, "e�f"}] do
+      ds = dataset!(cfg)
+      add!(ds, cfg, %{"q" => "a"})
+      bad = FunScorer.new(fun: fn _e, _o -> raise ArgumentError, message end, name: "bad")
+
+      assert {:ok, x} = Evals.run(ds.id, &{:ok, &1}, [bad], name: "bad", config: cfg)
+      assert [%Result{status: :ok, scores: %{"bad" => %{"error" => ^stored}}}] = results(x.id)
+    end
+  end
+
+  # r#5: an integer score past the float range raised ArithmeticError outside the scorer
+  # guard, so the whole example was stored as :error.
+  test "a score that cannot become a float is that scorer's error, not the example's",
+       %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"}, %{"value" => %{"q" => "a"}})
+    huge = FunScorer.new(fun: fn _e, _o -> {:ok, 10 ** 400, %{}} end, name: "huge")
+
+    assert {:ok, x} = Evals.run(ds.id, &{:ok, &1}, [huge, ExactMatch], name: "big", config: cfg)
+    assert x.stats == %{run: 1, skipped: 0, errors: 0, timeouts: 0}
+    assert [%Result{status: :ok, scores: scores}] = results(x.id)
+    assert %{"error" => "scorer returned a score outside the float range"} = scores["huge"]
+    assert scores["exact_match"]["score"] == 1.0
+  end
+
   # TC-1.14.3
   test "a blocked task times out and concurrency is capped", %{cfg: cfg} do
     ds = dataset!(cfg)
