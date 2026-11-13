@@ -1,0 +1,493 @@
+defmodule Cupel.WriterTest do
+  use Cupel.DataCase, async: true
+
+  alias Cupel.Writer
+  alias Ecto.Adapters.SQL.Sandbox
+
+  @events [[:cupel, :writer, :flush], [:cupel, :writer, :dropped]]
+
+  # Starts a task supervisor and a writer under unique names. Timers are injected
+  # (send_after records instead of scheduling), so no test waits on the clock.
+  defp start_writer(opts) do
+    {config_opts, opts} = Keyword.split(opts, Cupel.Config.keys())
+    name = unique_name()
+    writer = Module.concat(name, "Writer")
+    task_sup = Module.concat(name, "TaskSupervisor")
+    config = config([name: name, writer_flush_interval_ms: 60_000] ++ config_opts)
+    test = self()
+
+    start_supervised!(Supervisor.child_spec({Task.Supervisor, name: task_sup}, id: task_sup))
+
+    start_supervised!(
+      {Writer,
+       [
+         config: config,
+         name: writer,
+         task_supervisor: task_sup,
+         send_after: fn _pid, msg, ms ->
+           send(test, {:scheduled, msg, ms})
+           make_ref()
+         end
+       ] ++ opts}
+    )
+
+    attach(writer)
+    writer
+  end
+
+  defp attach(writer) do
+    test = self()
+    id = {__MODULE__, writer}
+
+    :telemetry.attach_many(
+      id,
+      @events,
+      fn event, measurements, metadata, _ ->
+        if metadata[:writer] == writer, do: send(test, {:event, event, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  defp reporting_insert do
+    test = self()
+
+    fn spans, _opts ->
+      send(test, {:inserted, spans})
+      {:ok, %{inserted: length(spans), invalid: 0}}
+    end
+  end
+
+  # insert_fun answering from a list the test owns; the last answer repeats.
+  defp scripted_insert(answers) do
+    agent = start_supervised!(Supervisor.child_spec({Agent, fn -> answers end}, id: make_ref()))
+    test = self()
+
+    fun = fn spans, _opts ->
+      answer =
+        Agent.get_and_update(agent, fn
+          [last] -> {last, [last]}
+          [next | rest] -> {next, rest}
+        end)
+
+      send(test, {:attempt, spans})
+      if answer == :ok, do: {:ok, %{inserted: length(spans), invalid: 0}}, else: answer
+    end
+
+    {fun, agent}
+  end
+
+  # TC-1.5.1
+  describe "enqueue/2" do
+    test "returns at once while the insert is blocked" do
+      test = self()
+
+      blocking = fn spans, _ ->
+        send(test, {:blocked, self()})
+
+        receive do
+          :go -> {:ok, %{inserted: length(spans), invalid: 0}}
+        end
+      end
+
+      writer =
+        start_writer(insert_fun: blocking, writer_batch_size: 1, writer_insert_timeout_ms: 100)
+
+      assert Writer.enqueue(span(%{}), server: writer) == :ok
+      assert_receive {:blocked, task}
+      assert Writer.enqueue(span(%{}), server: writer) == :ok
+      assert %{buffered: 1, in_flight: 1} = Writer.stats(writer)
+      send(task, :go)
+    end
+
+    test "drops a span when the writer is not running" do
+      attach(:no_such_writer)
+
+      assert Writer.enqueue(span(%{}), server: :no_such_writer) == :ok
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :not_running, writer: :no_such_writer, name: Cupel}}
+    end
+
+    test "drops a span when the writer's mailbox is past max_queue" do
+      writer = start_writer(insert_fun: reporting_insert())
+      :sys.suspend(writer)
+
+      for _ <- 1..6, do: assert(Writer.enqueue(span(%{}), server: writer, max_queue: 5) == :ok)
+      refute_received {:event, _, _, %{reason: :overloaded}}
+
+      assert Writer.enqueue(span(%{}), server: writer, max_queue: 5, instance: :mine) == :ok
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :overloaded, name: :mine}}
+
+      :sys.resume(writer)
+      assert %{buffered: 6} = Writer.stats(writer)
+    end
+
+    test "never raises, whatever it is given" do
+      assert Writer.enqueue(span(%{}), server: self()) == :ok
+      assert Writer.enqueue(:not_a_span, server: :nobody) == :ok
+      assert Writer.enqueue(span(%{}), server: {:global, :nobody}) == :ok
+    end
+  end
+
+  # TC-1.5.2
+  describe "batches" do
+    test "a full batch and a tick each produce one insert" do
+      writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 3)
+
+      spans = for i <- 1..3, do: span(%{name: "s#{i}"})
+      Enum.each(spans, &Writer.enqueue(&1, server: writer))
+      assert_receive {:inserted, three}
+      assert Enum.map(three, & &1.name) == ["s1", "s2", "s3"]
+
+      assert_receive {:event, [:cupel, :writer, :flush], %{count: 3, invalid: 0, duration: d}, _}
+      assert is_integer(d)
+
+      Writer.enqueue(span(%{name: "s4"}), server: writer)
+      _ = Writer.stats(writer)
+      refute_received {:inserted, _}
+      send(writer, :flush)
+      assert_receive {:inserted, [%{name: "s4"}]}
+    end
+
+    test "the first span into an empty buffer schedules the flush tick" do
+      writer =
+        start_writer(
+          insert_fun: reporting_insert(),
+          writer_batch_size: 3,
+          writer_flush_interval_ms: 250
+        )
+
+      Writer.enqueue(span(%{}), server: writer)
+      assert_receive {:scheduled, {:flush, ref}, 250}
+      Writer.enqueue(span(%{}), server: writer)
+      _ = Writer.stats(writer)
+      refute_received {:scheduled, {:flush, _}, _}
+
+      send(writer, {:flush, ref})
+      assert_receive {:inserted, [_, _]}
+    end
+
+    test "a tick sends at most one batch" do
+      writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
+      :sys.suspend(writer)
+      for _ <- 1..5, do: Writer.enqueue(span(%{}), server: writer)
+      :sys.resume(writer)
+
+      assert_receive {:inserted, [_, _]}
+      assert_receive {:inserted, [_, _]}
+      assert %{buffered: 1} = Writer.stats(writer)
+      send(writer, :flush)
+      assert_receive {:inserted, [_]}
+    end
+  end
+
+  # TC-1.5.3
+  describe "redaction" do
+    test "spans are stored redacted and a failing redactor drops only its span" do
+      writer =
+        start_writer(
+          redactors: [{Cupel.Redactor.Mask, patterns: [~r/secret/]}],
+          insert_fun: &Cupel.Store.insert_all/2
+        )
+
+      Sandbox.allow(Repo, self(), Process.whereis(writer))
+
+      %{span_id: id} = span = span(%{output: "a secret"})
+      Writer.enqueue(span, server: writer)
+      assert Writer.flush(writer) == :ok
+
+      stored = Repo.get_by!(Cupel.Span, span_id: id)
+      refute stored.output =~ "secret"
+
+      failing = start_writer(redactors: [{Cupel.Test.RaisingRedactor, []}])
+      Writer.enqueue(span(%{}), server: failing)
+      assert %{buffered: 0} = Writer.stats(failing)
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :redactor_error, writer: ^failing}}
+    end
+
+    test "250 spans reach the database in three batches through the real store" do
+      writer = start_writer(insert_fun: &Cupel.Store.insert_all/2)
+      Sandbox.allow(Repo, self(), Process.whereis(writer))
+
+      for _ <- 1..250, do: Writer.enqueue(span(%{}), server: writer)
+      assert Writer.flush(writer) == :ok
+
+      assert Repo.aggregate(Cupel.Span, :count) == 250
+
+      counts =
+        for _ <- 1..3 do
+          assert_receive {:event, [:cupel, :writer, :flush], %{count: n}, _}
+          n
+        end
+
+      assert Enum.sort(counts) == [50, 100, 100]
+      refute_received {:event, [:cupel, :writer, :flush], _, _}
+    end
+
+    test "a retried batch is not redacted again" do
+      {insert, _agent} = scripted_insert([{:error, :unavailable}, :ok])
+
+      writer =
+        start_writer(
+          redactors: [{Cupel.Redactor.HashContent, salt: "s"}],
+          insert_fun: insert,
+          writer_batch_size: 1
+        )
+
+      Writer.enqueue(span(%{output: "hello"}), server: writer)
+      assert_receive {:attempt, [first]}
+      send(writer, :retry)
+      assert_receive {:attempt, [second]}
+      assert first.output == second.output
+    end
+  end
+
+  # TC-1.5.4
+  describe "backoff" do
+    test "failures back off 1 s doubling to 30 s and reset on success" do
+      {insert, _agent} = scripted_insert(List.duplicate({:error, :unavailable}, 7) ++ [:ok])
+      writer = start_writer(insert_fun: insert, writer_batch_size: 1, rand: & &1)
+
+      Writer.enqueue(span(%{}), server: writer)
+
+      backoffs =
+        for _ <- 1..7 do
+          assert_receive {:attempt, [_]}
+          %{backoff_ms: ms, buffered: 1, in_flight: 0} = wait_settled(writer)
+          send(writer, :retry)
+          ms
+        end
+
+      assert backoffs == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+      assert_receive {:attempt, [_]}
+      assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}
+      assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+    end
+
+    test "a failure schedules the retry after the backoff delay" do
+      {insert, _agent} = scripted_insert([{:error, :unavailable}, :ok])
+      writer = start_writer(insert_fun: insert, writer_batch_size: 1, rand: & &1)
+
+      Writer.enqueue(span(%{}), server: writer)
+      assert_receive {:attempt, [_]}
+      assert_receive {:scheduled, {:retry, ref}, 1_000}
+
+      # A tick or a full batch while backing off does not jump the delay.
+      send(writer, :flush)
+      Writer.enqueue(span(%{}), server: writer)
+      assert %{buffered: 2, in_flight: 0} = Writer.stats(writer)
+      refute_received {:attempt, _}
+
+      send(writer, {:retry, ref})
+      assert_receive {:attempt, [_]}
+    end
+
+    @tag :capture_log
+    test "a raising insert is a failure and the batch goes back to the front" do
+      test = self()
+
+      agent = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+
+      insert = fn spans, _ ->
+        n = Agent.get_and_update(agent, &{&1, &1 + 1})
+        send(test, {:attempt, Enum.map(spans, & &1.name)})
+        if n == 0, do: raise("boom"), else: {:ok, %{inserted: length(spans), invalid: 0}}
+      end
+
+      writer = start_writer(insert_fun: insert, writer_batch_size: 2)
+      :sys.suspend(writer)
+      for i <- 1..3, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+      :sys.resume(writer)
+
+      assert_receive {:attempt, ["s1", "s2"]}
+      assert %{buffered: 3, in_flight: 0, backoff_ms: ms} = wait_settled(writer)
+      assert is_integer(ms)
+      send(writer, :retry)
+      assert_receive {:attempt, ["s1", "s2"]}
+    end
+
+    test "an unexpected insert answer is a failure" do
+      {insert, _agent} = scripted_insert([:weird, :ok])
+      writer = start_writer(insert_fun: insert, writer_batch_size: 1)
+      Writer.enqueue(span(%{}), server: writer)
+      assert_receive {:attempt, _}
+      assert %{buffered: 1, backoff_ms: ms} = wait_settled(writer)
+      assert is_integer(ms)
+    end
+  end
+
+  # TC-1.5.5
+  test "an insert that never replies counts as a failure" do
+    test = self()
+
+    insert = fn _spans, _ ->
+      send(test, {:started, self()})
+      Process.sleep(:infinity)
+    end
+
+    writer =
+      start_writer(
+        insert_fun: insert,
+        writer_insert_timeout_ms: 1,
+        rand: & &1,
+        writer_batch_size: 5
+      )
+
+    Writer.enqueue(span(%{}), server: writer)
+    send(writer, :flush)
+    assert_receive {:started, task}
+    assert_receive {:scheduled, {:insert_deadline, ref}, 1}
+    Process.monitor(task)
+    send(writer, {:insert_deadline, ref})
+    assert_receive {:DOWN, _, :process, ^task, _}
+
+    assert Writer.stats(writer) == %{buffered: 1, in_flight: 0, backoff_ms: 1_000}
+  end
+
+  test "a stale deadline or a late reply is ignored" do
+    writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 1)
+    send(writer, {:insert_deadline, make_ref()})
+    send(writer, {make_ref(), {:ok, %{inserted: 1, invalid: 0}}})
+    send(writer, {:retry, make_ref()})
+    send(writer, {:flush, make_ref()})
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+  end
+
+  # TC-1.5.6
+  test "the buffer drops the oldest past its bound" do
+    {insert, agent} = scripted_insert([{:error, :unavailable}])
+    writer = start_writer(insert_fun: insert, writer_buffer_size: 5, writer_batch_size: 100)
+
+    for i <- 1..8, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    assert %{buffered: 5} = Writer.stats(writer)
+
+    dropped =
+      for _ <- 1..3 do
+        assert_receive {:event, [:cupel, :writer, :dropped], %{count: n}, %{reason: :buffer_full}}
+        n
+      end
+
+    assert Enum.sum(dropped) == 3
+
+    Agent.update(agent, fn _ -> [:ok] end)
+    send(writer, :retry)
+    assert_receive {:attempt, spans}
+    assert Enum.map(spans, & &1.name) == ~w(s4 s5 s6 s7 s8)
+  end
+
+  test "a failed batch going back to a full buffer drops the oldest" do
+    {insert, _agent} = scripted_insert([{:error, :unavailable}])
+    writer = start_writer(insert_fun: insert, writer_buffer_size: 3, writer_batch_size: 2)
+
+    :sys.suspend(writer)
+    for i <- 1..2, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    :sys.resume(writer)
+    assert_receive {:attempt, _}
+    # While s1, s2 are in flight the buffer takes three more.
+    for i <- 3..5, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    assert %{buffered: 3, in_flight: 0} = wait_settled(writer)
+
+    # The failure may settle before or after s3..s5 arrive; either way two spans go.
+    assert sum_dropped(0) == 2
+  end
+
+  defp sum_dropped(acc) do
+    receive do
+      {:event, [:cupel, :writer, :dropped], %{count: n}, %{reason: :buffer_full}} ->
+        sum_dropped(acc + n)
+    after
+      0 -> acc
+    end
+  end
+
+  # TC-1.5.7
+  test "stopping the writer flushes its buffer" do
+    writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 100)
+    Writer.enqueue(span(%{}), server: writer)
+    Writer.enqueue(span(%{}), server: writer)
+    _ = Writer.stats(writer)
+
+    stop_supervised!(writer)
+    assert_receive {:inserted, [_, _]}
+  end
+
+  test "stopping drains in batches and gives up at the insert timeout" do
+    writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
+    :sys.suspend(writer)
+    for _ <- 1..3, do: Writer.enqueue(span(%{}), server: writer)
+    # Resuming and stopping at once: the batch of 2 may already be in flight.
+    :sys.resume(writer)
+    stop_supervised!(writer)
+    assert_receive {:inserted, first}
+    assert_receive {:inserted, second}
+    assert length(first) + length(second) == 3
+
+    test = self()
+
+    hanging = fn _, _ ->
+      send(test, :hanging)
+      Process.sleep(:infinity)
+    end
+
+    slow = start_writer(insert_fun: hanging, writer_insert_timeout_ms: 50)
+    Writer.enqueue(span(%{}), server: slow)
+    _ = Writer.stats(slow)
+    stop_supervised!(slow)
+    assert_received :hanging
+  end
+
+  test "flush/1 drains the buffer and waits for an insert in flight" do
+    writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
+    for _ <- 1..5, do: Writer.enqueue(span(%{}), server: writer)
+    assert Writer.flush(writer) == :ok
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+    assert Writer.flush(:no_such_writer) == {:error, :not_running}
+  end
+
+  test "flush/1 stops at the first failure and keeps the batch" do
+    {insert, _agent} = scripted_insert([{:error, :unavailable}])
+    writer = start_writer(insert_fun: insert, writer_batch_size: 10)
+    Writer.enqueue(span(%{}), server: writer)
+    assert Writer.flush(writer) == :ok
+    assert %{buffered: 1, in_flight: 0, backoff_ms: ms} = Writer.stats(writer)
+    assert is_integer(ms)
+  end
+
+  # TC-1.5.8
+  test "the Cupel supervisor starts the writer under its name" do
+    name = unique_name()
+    start_supervised!({Cupel, name: name, repo: Cupel.Test.Repo})
+
+    writer = Module.concat(name, "Writer")
+    assert is_pid(Process.whereis(writer))
+    assert is_pid(Process.whereis(Module.concat(name, "TaskSupervisor")))
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+
+    # which_children lists the last started first: the task supervisor starts before the writer.
+    task_sup = Module.concat(name, "TaskSupervisor")
+
+    assert [{^writer, _, :worker, _}, {^task_sup, _, :supervisor, _}] =
+             Supervisor.which_children(name)
+  end
+
+  test "the writer's child spec waits for the drain" do
+    config = config(writer_insert_timeout_ms: 2_000)
+    assert %{shutdown: 3_000} = Writer.child_spec(config: config)
+  end
+
+  # Waits until the attempt in flight has settled, without sleeping: a stats call is
+  # handled after every message already in the writer's mailbox.
+  defp wait_settled(writer) do
+    case Writer.stats(writer) do
+      %{in_flight: 0} = stats -> stats
+      _ -> wait_settled(writer)
+    end
+  end
+end

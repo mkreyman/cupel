@@ -9,7 +9,13 @@ defmodule Cupel.Config do
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
     prefix: [type: :string, default: "public"],
-    redactors: [type: :redactors, default: []]
+    redactors: [type: :redactors, default: []],
+    writer_batch_size: [type: :pos_integer, default: 100],
+    writer_flush_interval_ms: [type: :pos_integer, default: 1_000],
+    writer_buffer_size: [type: :pos_integer, default: 10_000],
+    writer_insert_timeout_ms: [type: :pos_integer, default: 15_000],
+    writer_backoff_min_ms: [type: :pos_integer, default: 1_000],
+    writer_backoff_max_ms: [type: :pos_integer, default: 30_000]
   ]
 
   @keys Keyword.keys(@schema)
@@ -20,7 +26,13 @@ defmodule Cupel.Config do
           name: atom(),
           repo: module(),
           prefix: String.t(),
-          redactors: [{module(), keyword()}]
+          redactors: [{module(), keyword()}],
+          writer_batch_size: pos_integer(),
+          writer_flush_interval_ms: pos_integer(),
+          writer_buffer_size: pos_integer(),
+          writer_insert_timeout_ms: pos_integer(),
+          writer_backoff_min_ms: pos_integer(),
+          writer_backoff_max_ms: pos_integer()
         }
 
   @type type ::

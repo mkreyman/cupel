@@ -72,6 +72,11 @@ defmodule Cupel do
       Logger.warning(Cupel.Redactor.no_redactor_warning(), cupel: config.name)
     end
 
-    Supervisor.init([], strategy: :one_for_one)
+    children = [
+      {Task.Supervisor, name: Module.concat(config.name, TaskSupervisor)},
+      {Cupel.Writer, config: config, name: Module.concat(config.name, Writer)}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
   end
 end
