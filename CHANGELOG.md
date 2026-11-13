@@ -306,3 +306,12 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- The pruner works through a backlog at most 10 batches (50,000 rows) per run and, when rows
+  may be left, runs again 5 s later instead of after `prune_interval`; `Cupel.Pruner.prune/2`
+  takes `:max_batches` and returns `more: true` when it stopped there (hardening, #11 item 34)
+- The pruner deletes through `Cupel.Store.guard/1`: a process with no sandbox connection, a
+  repo that is not started or a database failure is `{:error, :unavailable | :timeout}` in
+  the `[:cupel, :pruner, :run]` event, never a crash (hardening, #11 item 35)
+- The pruner reads the instance's `:now` clock (hardening, #11 item 36)
+- The pruner's deletes pass `log: false` and `telemetry_options: [cupel: true]`, so they are
+  not logged as host queries (hardening, #11 item 6)
