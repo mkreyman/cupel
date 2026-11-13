@@ -140,7 +140,9 @@ defmodule Cupel.Evals do
          metadata: metadata,
          concurrency: pos_int(opts[:concurrency], config.eval_concurrency),
          timeout: pos_int(opts[:timeout], config.eval_timeout_ms),
-         page_size: pos_int(opts[:page_size], @page_size)
+         page_size: pos_int(opts[:page_size], @page_size),
+         # Whose code may write a failure's text (Cupel.ErrorText, hardening #12 review 1).
+         host_app: ErrorText.host_app(config)
        }}
     end
   end
@@ -474,7 +476,7 @@ defmodule Cupel.Evals do
   # Runs in the task process: the task, then the scorers, so the timeout covers both.
   defp execute(example, task_fun, run_opts) do
     started = System.monotonic_time(:microsecond)
-    outcome = attempt(example, task_fun, run_opts.scorers)
+    outcome = attempt(example, task_fun, run_opts.scorers, run_opts.host_app)
 
     Map.merge(outcome, %{
       example_id: example.id,
@@ -482,10 +484,10 @@ defmodule Cupel.Evals do
     })
   end
 
-  defp attempt(example, task_fun, scorers) do
-    case call(fn -> task_fun.(example.input) end) do
+  defp attempt(example, task_fun, scorers, host_app) do
+    case call(fn -> task_fun.(example.input) end, host_app) do
       {:ok, {:ok, output}} ->
-        scored(example, output, scorers)
+        scored(example, output, scorers, host_app)
 
       {:ok, {:error, reason}} ->
         failed(ErrorText.reason(reason))
@@ -498,13 +500,13 @@ defmodule Cupel.Evals do
     end
   end
 
-  defp scored(example, output, scorers) do
+  defp scored(example, output, scorers, host_app) do
     if Span.json?(output) do
       %{
         status: :ok,
         output: %{"value" => output},
         error: nil,
-        scores: score_all(example, output, scorers)
+        scores: score_all(example, output, scorers, host_app)
       }
     else
       failed("output is not JSON-encodable: " <> ErrorText.shape(output))
@@ -529,10 +531,10 @@ defmodule Cupel.Evals do
   # never the values the task or scorer handled).
   # The raw :error reason, not a rescued exception: a rescue turns an Erlang `{:badarg, term}`
   # into an ArgumentError whose message quotes the term (hardening #12 review 1).
-  defp call(fun) do
+  defp call(fun, host_app) do
     {:ok, fun.()}
   catch
-    :error, reason -> {:caught, ErrorText.message(:error, reason, __STACKTRACE__)}
+    :error, reason -> {:caught, ErrorText.message(:error, reason, __STACKTRACE__, host_app)}
     :exit, reason -> {:caught, ErrorText.message(:exit, reason, [])}
     :throw, value -> {:caught, ErrorText.message(:throw, value, [])}
   end
@@ -671,18 +673,18 @@ defmodule Cupel.Evals do
   @spec score_example(Example.t(), term(), [Scorer.t()]) ::
           {:ok, %{optional(String.t()) => map()}} | {:error, {:invalid_option, :scorers}}
   def score_example(example, output, scorers) do
-    with {:ok, entries} <- scorers(scorers), do: {:ok, score_all(example, output, entries)}
+    with {:ok, entries} <- scorers(scorers), do: {:ok, score_all(example, output, entries, nil)}
   end
 
   # Entries already normalized and checked by scorers/1.
-  defp score_all(example, output, entries) do
+  defp score_all(example, output, entries, host_app) do
     Map.new(entries, fn {module, opts} ->
-      {Scorer.name({module, opts}), score_one(module, example, output, opts)}
+      {Scorer.name({module, opts}), score_one(module, example, output, opts, host_app)}
     end)
   end
 
-  defp score_one(module, example, output, opts) do
-    case call(fn -> module.score(example, output, opts) end) do
+  defp score_one(module, example, output, opts, host_app) do
+    case call(fn -> module.score(example, output, opts) end, host_app) do
       {:ok, {:ok, score, details}} -> stored_score(score, details)
       {:ok, {:error, reason}} -> score_error(ErrorText.reason(reason))
       {:ok, other} -> score_error("scorer returned " <> ErrorText.shape(other))

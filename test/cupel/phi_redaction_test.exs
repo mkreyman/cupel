@@ -3,6 +3,8 @@ defmodule Cupel.PhiRedactionTest do
   # Every storage test reads the stored row back as text and looks for the raw value.
   use Cupel.DataCase, async: true
 
+  require Ecto.Query
+
   import ExUnit.CaptureLog
 
   alias Cupel.Datasets
@@ -10,6 +12,7 @@ defmodule Cupel.PhiRedactionTest do
   alias Cupel.Redactor.HashContent
   alias Cupel.Redactor.Mask
   alias Cupel.Test.FunScorer
+  alias Cupel.Test.HostCode
   alias Cupel.Writer
   alias Ecto.Adapters.SQL.Sandbox
 
@@ -99,6 +102,76 @@ defmodule Cupel.PhiRedactionTest do
     assert lookup.attributes["exception.stacktrace"] =~ "Lookup.by_ssn/1"
     match = Repo.get_by!(Cupel.Span, name: "match")
     assert match.error =~ "** (MatchError) no match of right hand side value: {:error, %{"
+  end
+
+  # Hardening #12 review 1: a dependency's exception quotes the data it failed on as much as
+  # a built-in does; only a message raised in the host app's own code is kept.
+  describe "error text of a dependency's exception, DropKeys only" do
+    setup do
+      {inst, writer} = start_instance(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+      %{inst: inst, writer: writer}
+    end
+
+    defp failed_trace(inst, writer, name, fun) do
+      try do
+        Cupel.trace(name, [instance: inst], fun)
+        flunk("expected a failure")
+      rescue
+        _ -> :ok
+      end
+
+      assert Writer.flush(writer) == :ok
+      span = Repo.get_by!(Cupel.Span, name: name)
+
+      [[row]] =
+        Repo.query!("SELECT row_to_json(s)::text FROM cupel_spans s WHERE id = $1", [span.id]).rows
+
+      refute row =~ @ssn, row
+      span.error
+    end
+
+    test "Repo.insert! of an invalid changeset (Ecto.InvalidChangesetError)", ctx do
+      ssn = Enum.random([@ssn])
+
+      changeset =
+        %Cupel.Example{}
+        |> Ecto.Changeset.change(input: %{"ssn" => ssn})
+        |> Ecto.Changeset.add_error(:input, "is invalid")
+
+      error = failed_trace(ctx.inst, ctx.writer, "invalid", fn -> Repo.insert!(changeset) end)
+      assert error =~ "** (Ecto.InvalidChangesetError) (message withheld, raised in "
+      assert error =~ "changeset: %Ecto.Changeset{…}"
+    end
+
+    test "a unique violation whose Postgres detail carries the value (Postgrex.Error)", ctx do
+      Repo.query!("CREATE TEMP TABLE cupel_phi_unique (ssn text UNIQUE)")
+      Repo.query!("INSERT INTO cupel_phi_unique VALUES ($1)", [@ssn])
+
+      error =
+        failed_trace(ctx.inst, ctx.writer, "unique", fn ->
+          Repo.query!("INSERT INTO cupel_phi_unique VALUES ($1)", [@ssn])
+        end)
+
+      assert error =~ "** (Postgrex.Error) (message withheld, raised in "
+      assert error =~ ":unique_violation"
+    end
+
+    test "a query parameter that does not cast (Ecto.Query.CastError)", ctx do
+      ssn = Enum.random([@ssn])
+      query = Ecto.Query.from(s in Cupel.Span, where: s.id == ^ssn)
+      error = failed_trace(ctx.inst, ctx.writer, "cast", fn -> Repo.all(query) end)
+      assert error =~ "** (Ecto.Query.CastError) (message withheld, raised in "
+      assert error =~ "value: <binary>"
+    end
+
+    test "a message raised in the host app's own code is kept", ctx do
+      error =
+        failed_trace(ctx.inst, ctx.writer, "host", fn ->
+          HostCode.fail!("plain message")
+        end)
+
+      assert error == "** (RuntimeError) plain message"
+    end
   end
 
   describe "G1: HashContent covers error and attributes, end to end" do
@@ -510,7 +583,7 @@ defmodule Cupel.PhiRedactionTest do
       long = String.duplicate("é", 2_000)
 
       assert_raise RuntimeError, fn ->
-        Cupel.trace("long-error", [instance: inst], fn -> raise long end)
+        Cupel.trace("long-error", [instance: inst], fn -> HostCode.fail!(long) end)
       end
 
       assert Writer.flush(writer) == :ok

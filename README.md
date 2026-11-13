@@ -101,9 +101,15 @@ than run into PCRE's backtracking limit; a custom redactor must bound its own wo
 hold a JSON object or array, such as tool-call arguments), and does not touch error
 text. For spans Cupel captures itself (`Cupel.trace/3`, `Cupel.span/3`, eval tasks and
 scorers), the error text and stack trace never quote the call's arguments or the value it
-failed on: frames show arity, and Elixir's own exceptions show the shape of the term they
-carry. Only a message your own code wrote (`raise "..."`, your exception's `message/1`) is
-stored as raised, cut to 1 KB. A span that comes in through
+failed on: frames show arity, and an exception is described from its fields, each term
+shown as its shape (`<binary>`, `<integer>`, ...), never from its message. That holds for
+Elixir's exceptions and for your dependencies' (an `Ecto.InvalidChangesetError` quoting
+the changeset, a `Postgrex.Error` quoting `Key (ssn)=(...)`). An exception's message is
+stored as raised, cut to 1 KB, only when it was raised in your application's own code:
+the top stack frame's module belongs to the application of the repo Cupel was started
+with (`raise "..."` or your exception's `message/1` there). With no instance started, as
+with `Cupel.Evals.score_example/3` or `Cupel.Scorers.Judge` called directly, no message
+is kept. A span that comes in through
 `Cupel.OpenTelemetry.Exporter` stores the OTel status message as your instrumentation set
 it: `Mask` or `HashContent` cover that text, `DropKeys` does not. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,

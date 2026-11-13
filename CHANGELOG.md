@@ -334,14 +334,16 @@ All notable changes to this project are documented in this file. The format foll
   non-JSON output), never its values; a string reason or an exception's own message is
   kept, cut to 1 KB. The judge's raised-error text is built the same way
   (hardening, #11 item 2).
-- The error text of a failed span, eval result, scorer or judge call fails closed for
-  every Elixir built-in exception: its text is built from the exception's fields (term
-  fields shaped), never from its message, so `Enum.OutOfBoundsError`, the `ArgumentError`
-  Elixir builds from an Erlang `{:badarg, term}`, `Date.from_iso8601!/1`'s `ArgumentError`,
-  `File.Error`'s path and the like no longer store the value. A message is kept only for a
-  host exception module, or for a built-in raised with its message from the host's own
-  code (`raise "..."`); otherwise it reads `(message withheld, raised in M.f/a)` with the
-  other fields' shape (hardening, #12 review 1).
+- The error text of a failed span, eval result, scorer or judge call fails closed: an
+  exception's text is built from its fields (term fields shaped), never from its message,
+  whether Elixir or a dependency defines it, so `Enum.OutOfBoundsError`, the
+  `ArgumentError` Elixir builds from an Erlang `{:badarg, term}`, `File.Error`'s path,
+  `Ecto.InvalidChangesetError`'s changeset, `Ecto.Query.CastError`'s value and
+  `Postgrex.Error`'s `Key (ssn)=(...)` detail no longer store the value. A message is kept
+  only when the top stack frame's module belongs to the host app, the application of the
+  instance's repo; otherwise it reads `(message withheld, raised in M.f/a)` with the other
+  fields' shape. With no instance (`Cupel.Evals.score_example/3`, a judge called directly,
+  a span with only a `:sink`) no message is kept (hardening, #12 review 1).
 - `Cupel.Redactor.DropKeys` replaces a string that starts like a JSON object or array, holds
   a configured key's text and does not decode (tool-call arguments cut off at
   `max_tokens`, a trailing comma) with `"[DropKeys: undecodable JSON removed]"` instead of

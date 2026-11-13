@@ -24,9 +24,10 @@ defmodule Cupel.Redactor.DropKeys do
   DropKeys does not cover error text: `:error` and the `"exception.stacktrace"` attribute
   are plain strings, so they are never touched. For Cupel's own span capture
   (`Cupel.trace/3`, `Cupel.span/3`, eval tasks and scorers) the error text never quotes the
-  values the failed call handled: frames show arity, Elixir's own exceptions show the shape
-  of the term they failed on, and only a message the host's own code wrote is stored as
-  raised (cut to 1 KB). A span from `Cupel.OpenTelemetry.Exporter` stores the OTel status
+  values the failed call handled: frames show arity, an exception (Elixir's or a
+  dependency's, such as Ecto's or Postgrex's) is described by the shape of its fields, and
+  only a message raised in the host application's own code (the application of the
+  instance's repo) is stored as raised (cut to 1 KB). A span from `Cupel.OpenTelemetry.Exporter` stores the OTel status
   message as the host sent it. Pair DropKeys with `Cupel.Redactor.Mask` or
   `Cupel.Redactor.HashContent` when that text can carry sensitive values. Other fields are
   never touched.

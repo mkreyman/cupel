@@ -3,26 +3,29 @@ defmodule Cupel.ErrorText do
   # The error text and stack trace Cupel stores for a failed span (hardening #11 item 2).
   #
   # `Exception.format_stacktrace/1` prints a frame's argument list when the frame carries one
-  # (FunctionClauseError, UndefinedFunctionError, a BIF), and Elixir's own exceptions quote
-  # the term they failed on in their message (MatchError, KeyError, Enum.OutOfBoundsError,
-  # the ArgumentError built from an Erlang `{:badarg, term}`, Date.from_iso8601!/1's
-  # ArgumentError, File.Error's path, ...). Either can put the value the code was handling (a
-  # patient record, an SSN) into storage, past a DropKeys-only redactor. So frames keep their
-  # arity only, and the text of an error is built as follows (hardening #12 review 1: the
-  # rule fails closed, it does not list the exceptions that quote):
+  # (FunctionClauseError, UndefinedFunctionError, a BIF), and an exception's message quotes
+  # the data it failed on, whoever defines it: Elixir's MatchError, KeyError,
+  # Enum.OutOfBoundsError, the ArgumentError built from an Erlang `{:badarg, term}`,
+  # File.Error's path; Ecto.InvalidChangesetError's changeset (the record's fields),
+  # Ecto.Query.CastError's value, Postgrex.Error's `Key (ssn)=(...) already exists`. Any of
+  # them can put the value the code was handling into storage, past a DropKeys-only
+  # redactor. So frames keep their arity only, and the text of an error is built as follows
+  # (hardening #12 review 1: the rule fails closed, it does not list the exceptions that
+  # quote):
   #
-  #   * An exception module defined outside Elixir's own applications (elixir, eex, ex_unit,
-  #     iex, logger, mix) is the host's: its message/1 is kept, cut to 1 KB.
-  #   * For one of Elixir's own exceptions the text comes from its fields, never from its
-  #     message/1: a term field shows the term's shape (atoms as they are, every other leaf
-  #     as its type, `<binary>`, `<integer>`, ..., bounded in depth, length and bytes); a
-  #     module, function and arity are named. An exception that holds only its defaults
-  #     (`:badarg`, `:badarith`, CondClauseError) keeps its fixed message.
-  #   * Its `:message` field is kept only when the host wrote it: the exception was raised as
-  #     an exception (not an Erlang term Elixir translated) and the top stack frame is in a
-  #     host module (`raise "..."`, `raise ArgumentError, "..."` in host code). Otherwise the
-  #     text is "(message withheld)", the raising function, and the other fields' shape; for
-  #     an Erlang term, the term's shape.
+  #   * An exception's own text is kept, cut to 1 KB, only when the host app wrote it: it
+  #     was raised as an exception (not an Erlang term Elixir translated) and the TOP stack
+  #     frame's module belongs to the host app, the application of the instance's repo
+  #     (`host_app/1`). Its text is then message/1, or, for one of Elixir's own exceptions,
+  #     its `:message` field only (message/1 of a KeyError raised with a term still quotes).
+  #   * Every other exception, a dependency's or Elixir's, is described from its fields,
+  #     never its message: a term field shows the term's shape (atoms as they are, every
+  #     other leaf as its type, `<binary>`, `<integer>`, ..., bounded in depth, length and
+  #     bytes); a module, function and arity are named. An exception that holds only its
+  #     defaults (`:badarg`, `:badarith`, CondClauseError) keeps its fixed message. The rest
+  #     read "(message withheld, raised in M.f/a)" and the other fields' shape; an Erlang
+  #     term reads as the term's shape.
+  #   * With no host app (no repo given, or a repo in no loaded application) no text is kept.
   #
   # Nothing here raises.
 
@@ -34,25 +37,47 @@ defmodule Cupel.ErrorText do
   @elixir_apps [:elixir, :eex, :ex_unit, :iex, :logger, :mix]
 
   @doc false
-  @spec banner(:error | :exit | :throw, term(), Exception.stacktrace()) :: String.t()
-  def banner(:error, reason, stacktrace) do
-    exception = normalize(reason, stacktrace)
-    "** (#{inspect(exception.__struct__)}) " <> bound(text(exception, reason, stacktrace))
+  # The host app whose code may write an error's text: the application of the repo given
+  # (a module, or a `Cupel.Config`), nil when it belongs to none.
+  @spec host_app(Cupel.Config.t() | module() | nil) :: atom() | nil
+  def host_app(%{repo: repo}), do: host_app(repo)
+
+  def host_app(repo) when is_atom(repo) and not is_nil(repo) do
+    case :application.get_application(repo) do
+      {:ok, app} -> app
+      :undefined -> nil
+    end
   end
 
-  def banner(:throw, value, _stacktrace), do: "** (throw) " <> bound(shape(value))
-  def banner(:exit, reason, _stacktrace), do: "** (exit) " <> bound(exit_text(reason))
+  def host_app(_other), do: nil
 
   @doc false
-  # The banner's text without its `** (Kind) ` prefix: an exception's message (shaped for
-  # the value-quoting built-ins), or the shape of a thrown value or an exit reason. What an
-  # eval result or a scorer error stores.
-  @spec message(:error | :exit | :throw, term(), Exception.stacktrace()) :: String.t()
-  def message(:error, reason, stacktrace),
-    do: bound(text(normalize(reason, stacktrace), reason, stacktrace))
+  @spec banner(:error | :exit | :throw, term(), Exception.stacktrace(), atom() | nil) ::
+          String.t()
+  def banner(kind, reason, stacktrace, host_app \\ nil)
 
-  def message(:throw, value, _stacktrace), do: shape(value)
-  def message(:exit, reason, _stacktrace), do: bound(exit_text(reason))
+  def banner(:error, reason, stacktrace, host_app) do
+    exception = normalize(reason, stacktrace)
+
+    "** (#{inspect(exception.__struct__)}) " <>
+      bound(text(exception, reason, stacktrace, host_app))
+  end
+
+  def banner(:throw, value, _stacktrace, _host_app), do: "** (throw) " <> bound(shape(value))
+  def banner(:exit, reason, _stacktrace, _host_app), do: "** (exit) " <> bound(exit_text(reason))
+
+  @doc false
+  # The banner's text without its `** (Kind) ` prefix: an exception's text as above, or the
+  # shape of a thrown value or an exit reason. What an eval result or a scorer error stores.
+  @spec message(:error | :exit | :throw, term(), Exception.stacktrace(), atom() | nil) ::
+          String.t()
+  def message(kind, reason, stacktrace, host_app \\ nil)
+
+  def message(:error, reason, stacktrace, host_app),
+    do: bound(text(normalize(reason, stacktrace), reason, stacktrace, host_app))
+
+  def message(:throw, value, _stacktrace, _host_app), do: shape(value)
+  def message(:exit, reason, _stacktrace, _host_app), do: bound(exit_text(reason))
 
   @doc false
   # The reason of an `{:error, reason}` a task or scorer returned: a string is its author's
@@ -88,13 +113,9 @@ defmodule Cupel.ErrorText do
     _ -> %ErlangError{original: reason}
   end
 
-  defp text(%module{} = exception, reason, stacktrace) do
-    if own_module?(module) do
-      fields(exception) || defaults(exception) || host_message(exception, reason, stacktrace) ||
-        withheld(exception, reason, stacktrace)
-    else
-      message(exception)
-    end
+  defp text(exception, reason, stacktrace, host_app) do
+    fields(exception) || host_text(exception, reason, stacktrace, host_app) ||
+      defaults(exception) || withheld(exception, reason, stacktrace)
   end
 
   # Elixir's own exceptions with a dedicated text, built from their fields.
@@ -144,13 +165,19 @@ defmodule Cupel.ErrorText do
     _ -> nil
   end
 
-  # A `:message` the host wrote: raised as an exception, from a frame in host code.
-  defp host_message(%{message: message}, reason, [frame | _])
-       when is_binary(message) and is_exception(reason) do
-    if host_frame?(frame), do: message
+  # Text the host app wrote: raised as an exception, with the top frame in the host app.
+  defp host_text(%module{} = exception, reason, [{frame_module, _, _, _} | _], host_app)
+       when is_exception(reason) and is_atom(frame_module) and is_atom(host_app) and
+              not is_nil(host_app) do
+    if :application.get_application(frame_module) == {:ok, host_app} do
+      if in_elixir_app?(module), do: message_field(exception), else: message(exception)
+    end
   end
 
-  defp host_message(_exception, _reason, _stacktrace), do: nil
+  defp host_text(_exception, _reason, _stacktrace, _host_app), do: nil
+
+  defp message_field(%{message: message}) when is_binary(message), do: message
+  defp message_field(_exception), do: nil
 
   # An Erlang term Elixir translated: the term's shape is all there is to show.
   defp withheld(_exception, reason, _stacktrace) when not is_exception(reason),
@@ -180,20 +207,7 @@ defmodule Cupel.ErrorText do
 
   defp raised_in(_stacktrace), do: ""
 
-  defp host_frame?({module, _function, _arity, _location}) when is_atom(module),
-    do: not own_module?(module)
-
-  defp host_frame?(_frame), do: false
-
-  # Erlang/OTP's modules and those of Elixir's own applications. An Erlang-named module is
-  # counted as Erlang's own, so a host's Erlang module fails closed too.
-  defp own_module?(module) do
-    case Atom.to_string(module) do
-      "Elixir." <> _ -> in_elixir_app?(module)
-      _ -> true
-    end
-  end
-
+  # An exception module of Elixir's own applications, by where its beam was loaded from.
   defp in_elixir_app?(module) do
     case :code.which(module) do
       path when is_list(path) and path != [] ->

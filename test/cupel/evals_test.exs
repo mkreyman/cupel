@@ -9,6 +9,7 @@ defmodule Cupel.EvalsTest do
   alias Cupel.Result
   alias Cupel.Scorers.ExactMatch
   alias Cupel.Test.FunScorer
+  alias Cupel.Test.HostCode
 
   setup do
     %{cfg: config([])}
@@ -95,7 +96,7 @@ defmodule Cupel.EvalsTest do
     task = fn
       %{"mode" => "ok"} -> {:ok, "fine"}
       %{"mode" => "error"} -> {:error, :rate_limited}
-      %{"mode" => "raise"} -> raise ArgumentError, "the model said no"
+      %{"mode" => "raise"} -> HostCode.raise!(ArgumentError, "the model said no")
       %{"mode" => "exit"} -> exit(:boom)
       %{"mode" => "pid"} -> {:ok, self()}
       %{"mode" => "other"} -> :unexpected
@@ -131,16 +132,16 @@ defmodule Cupel.EvalsTest do
     for mode <- ~w(nul bad scorer_nul scorer_bad details), do: add!(ds, cfg, %{"mode" => mode})
 
     task = fn
-      %{"mode" => "nul"} -> raise ArgumentError, "a\0b"
-      %{"mode" => "bad"} -> raise ArgumentError, <<"c", 0xFF, "d">>
+      %{"mode" => "nul"} -> HostCode.raise!(ArgumentError, "a\0b")
+      %{"mode" => "bad"} -> HostCode.raise!(ArgumentError, <<"c", 0xFF, "d">>)
       %{"mode" => mode} -> {:ok, mode}
     end
 
     scorer =
       FunScorer.new(
         fun: fn
-          _e, "scorer_nul" -> raise ArgumentError, "e\0f"
-          _e, "scorer_bad" -> raise ArgumentError, <<"g", 0xFE, "h">>
+          _e, "scorer_nul" -> HostCode.raise!(ArgumentError, "e\0f")
+          _e, "scorer_bad" -> HostCode.raise!(ArgumentError, <<"g", 0xFE, "h">>)
           _e, "details" -> {:ok, 1.0, %{"why" => <<0xFF>>}}
         end,
         name: "fun"
@@ -168,7 +169,9 @@ defmodule Cupel.EvalsTest do
     for {message, stored} <- [{"e\0f", "e�f"}, {<<"e", 0xFF, "f">>, "e�f"}] do
       ds = dataset!(cfg)
       add!(ds, cfg, %{"q" => "a"})
-      bad = FunScorer.new(fun: fn _e, _o -> raise ArgumentError, message end, name: "bad")
+
+      bad =
+        FunScorer.new(fun: fn _e, _o -> HostCode.raise!(ArgumentError, message) end, name: "bad")
 
       assert {:ok, x} = Evals.run(ds.id, &{:ok, &1}, [bad], name: "bad", config: cfg)
       assert [%Result{status: :ok, scores: %{"bad" => %{"error" => ^stored}}}] = results(x.id)

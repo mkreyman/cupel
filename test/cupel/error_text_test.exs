@@ -4,6 +4,7 @@ defmodule Cupel.ErrorTextTest do
   use ExUnit.Case, async: true
 
   alias Cupel.ErrorText
+  alias Cupel.Test.HostCode
 
   @ssn "123-45-6789"
 
@@ -20,9 +21,13 @@ defmodule Cupel.ErrorTextTest do
     kind, reason -> {kind, reason, __STACKTRACE__}
   end
 
+  # The host app is the test repo's, :cupel; Cupel.Test.HostCode is its code. A raise in
+  # this file's anonymous functions is in no application, so its text is never the host's.
+  defp host, do: ErrorText.host_app(Cupel.Test.Repo)
+
   defp banner(fun) do
     {kind, reason, stacktrace} = caught(fun)
-    ErrorText.banner(kind, reason, stacktrace)
+    ErrorText.banner(kind, reason, stacktrace, host())
   end
 
   defp stacktrace(fun) do
@@ -67,8 +72,12 @@ defmodule Cupel.ErrorTextTest do
       assert ErrorText.message(kind, reason, st) ==
                "no match of right hand side value: {:error, <binary>}"
 
-      {kind, reason, st} = caught(fn -> raise "boom" end)
-      assert ErrorText.message(kind, reason, st) == "boom"
+      {kind, reason, st} = caught(fn -> HostCode.fail!("boom") end)
+      assert ErrorText.message(kind, reason, st, host()) == "boom"
+
+      assert ErrorText.message(kind, reason, st) ==
+               "(message withheld, raised in Cupel.Test.HostCode.fail!/1)"
+
       assert ErrorText.message(:throw, {:x, @ssn}, []) == "{:x, <binary>}"
       assert ErrorText.message(:exit, {:x, @ssn}, []) == "{:x, <binary>}"
     end
@@ -82,13 +91,22 @@ defmodule Cupel.ErrorTextTest do
   end
 
   describe "banner/3" do
-    test "an exception with its own message keeps the module and the message" do
-      assert banner(fn -> raise "boom" end) == "** (RuntimeError) boom"
-      assert banner(fn -> raise ArgumentError, "bad" end) == "** (ArgumentError) bad"
+    test "an exception raised in the host app keeps the module and the message" do
+      assert host() == :cupel
+      assert banner(fn -> HostCode.fail!("boom") end) == "** (RuntimeError) boom"
+      assert banner(fn -> HostCode.raise!(ArgumentError, "bad") end) == "** (ArgumentError) bad"
+    end
+
+    test "a message raised outside the host app is withheld" do
+      assert banner(fn -> raise "boom" end) =~ "** (RuntimeError) (message withheld, raised in "
+      {kind, reason, st} = caught(fn -> HostCode.fail!("boom") end)
+      assert ErrorText.banner(kind, reason, st, :some_other_app) =~ "(message withheld"
+      assert ErrorText.host_app(nil) == nil
+      assert ErrorText.host_app(:cupel_no_such_module) == nil
     end
 
     test "a long message is cut to 1 KB" do
-      text = banner(fn -> raise String.duplicate("x", 5_000) end)
+      text = banner(fn -> HostCode.fail!(String.duplicate("x", 5_000)) end)
       assert byte_size(text) < 1_200
       assert text =~ "(truncated, 5000 bytes)"
     end
@@ -138,7 +156,8 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "a KeyError with its own message keeps it" do
-      assert banner(fn -> raise KeyError, message: "custom" end) == "** (KeyError) custom"
+      assert banner(fn -> HostCode.raise!(KeyError, message: "custom") end) ==
+               "** (KeyError) custom"
     end
 
     # Hardening #12 review 1: a built-in exception's message is never trusted; only its
@@ -211,13 +230,13 @@ defmodule Cupel.ErrorTextTest do
       assert ErrorText.message(:error, %RuntimeError{message: @ssn}, []) == "(message withheld)"
     end
 
-    test "a host exception keeps its message" do
+    test "a host exception raised in the host app keeps its message" do
       defmodule HostError do
         @moduledoc false
         defexception [:message]
       end
 
-      assert banner(fn -> raise HostError, "patient lookup failed" end) ==
+      assert banner(fn -> HostCode.raise!(HostError, "patient lookup failed") end) ==
                "** (Cupel.ErrorTextTest.HostError) patient lookup failed"
     end
 
@@ -246,7 +265,7 @@ defmodule Cupel.ErrorTextTest do
       end
 
       ssn = @ssn
-      text = banner(fn -> raise BadMessageError, secret: ssn end)
+      text = banner(fn -> HostCode.raise!(BadMessageError, secret: ssn) end)
       assert text == "** (Cupel.ErrorTextTest.BadMessageError) (message/1 failed)"
     end
 

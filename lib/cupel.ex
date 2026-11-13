@@ -408,7 +408,7 @@ defmodule Cupel do
           {:ok, nil, %{}}
 
         {:error, kind, reason, stacktrace} ->
-          {:error, ErrorText.banner(kind, reason, stacktrace),
+          {:error, ErrorText.banner(kind, reason, stacktrace, host_app(ctx.instance)),
            %{"exception.stacktrace" => ErrorText.stacktrace(stacktrace)}}
       end
 
@@ -531,6 +531,15 @@ defmodule Cupel do
 
   defp non_neg_int(n) when is_integer(n) and n >= 0, do: n
   defp non_neg_int(_), do: 0
+
+  # The application of the instance's repo, whose code may write a failure's text
+  # (Cupel.ErrorText); nil, so no text is kept, for an instance not started.
+  defp host_app(instance) do
+    case Config.fetch(instance) do
+      {:ok, config} -> ErrorText.host_app(config)
+      :error -> nil
+    end
+  end
 
   # The instance's :now clock (Cupel.Config); the system clock for an instance not started.
   defp now(instance) do
