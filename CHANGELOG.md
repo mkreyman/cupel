@@ -41,7 +41,7 @@ All notable changes to this project are documented in this file. The format foll
   a Task (US-1.6).
 - `:prices` option (USD per 1M input and output tokens per model) and `Cupel.Cost`: the
   writer sets each LLM span's cost after redaction, leaves it blank for an unpriced model,
-  and logs "No price for model X: cost is blank." once per model (US-1.8).
+  and logs `No price for model "X": cost is blank.` once per model (US-1.8).
 - Retention: each instance runs a pruner that deletes spans older than `:retention`
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
@@ -323,3 +323,6 @@ All notable changes to this project are documented in this file. The format foll
   part type that is not a short lowercase name, and takes `hash_numbers: true` and
   `hash_dates: true` to hash numbers and dates; its moduledoc no longer claims more than
   it does (hardening, #11 item 4).
+- The unpriced-model warning quotes the model (`No price for model "X": cost is blank.`),
+  so a model string carrying a newline or an escape code cannot forge a log line, and a
+  writer warns about and remembers at most 1,000 unpriced models (hardening, #11 item 7).

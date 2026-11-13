@@ -43,7 +43,8 @@ defmodule Cupel.WriterCostTest do
     assert Decimal.equal?(stored.cost, Cost.compute(priced, cfg.prices))
     assert Decimal.equal?(stored.cost, Decimal.new("0.018"))
 
-    assert length(String.split(log, "No price for model #{other}: cost is blank.")) == 2
+    assert length(String.split(log, "No price for model #{inspect(other)}: cost is blank.")) ==
+             2
   end
 
   test "pricing runs after redaction and a retried batch keeps its cost" do
