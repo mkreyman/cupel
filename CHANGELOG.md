@@ -69,3 +69,9 @@ All notable changes to this project are documented in this file. The format foll
   `:too_large` and refuses a writer over `:max_writer_bytes` (256 MiB) as `:overloaded`;
   the writer truncates input, output and attributes past `:max_field_bytes` (64 KiB) after
   redaction (US-1.18).
+- `cupel_mcp "/cupel/mcp", resolver: R`: an MCP endpoint (2025-06-18, Streamable HTTP POST,
+  no sessions) with the tools `search_traces`, `get_trace` and `usage_summary`, gated by
+  the dashboard's resolver and scopes. Results are capped at `:mcp_max_result_bytes`
+  (32 KiB), content is left out unless `:mcp_include_content` is true, store errors are
+  tool errors, and each call emits `[:cupel, :mcp, :call]`. `Cupel.Store.usage/1` gives
+  calls, errors, tokens, cost and p95 per model, name or scope (US-1.19).

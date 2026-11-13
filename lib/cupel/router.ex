@@ -1,6 +1,7 @@
 defmodule Cupel.Router do
   @moduledoc """
-  Mounts the Cupel dashboard in the host's Phoenix router.
+  Mounts the Cupel dashboard (`cupel_dashboard/2`) and its MCP endpoint (`cupel_mcp/2`) in
+  the host's Phoenix router.
 
       defmodule MyAppWeb.Router do
         use Phoenix.Router
@@ -76,6 +77,61 @@ defmodule Cupel.Router do
         end
       end
     end
+  end
+
+  @mcp_known [:resolver, :allow_dev, :config]
+
+  @doc """
+  Mounts Cupel's MCP endpoint at `path`, so a coding agent (Claude Code, Codex) can search
+  traces, read one trace and total token use and cost:
+
+      scope "/" do
+        pipe_through [:api, :require_api_token]
+        cupel_mcp "/cupel/mcp", resolver: MyAppWeb.CupelResolver
+      end
+
+  The endpoint runs inside the host's pipeline, then decides access through the resolver
+  exactly as the dashboard does; options `:resolver`, `:allow_dev` and `:config` mean what
+  they mean for `cupel_dashboard/2`. It answers JSON-RPC 2.0 POSTs (MCP 2025-06-18,
+  Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
+  with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
+  """
+  defmacro cupel_mcp(path, opts \\ []) do
+    opts =
+      if Macro.quoted_literal?(opts) do
+        Macro.prewalk(opts, &expand_alias(&1, __CALLER__))
+      else
+        opts
+      end
+
+    env = mix_env()
+
+    quote bind_quoted: [path: path, opts: opts, env: env] do
+      full_path = Phoenix.Router.scoped_path(__MODULE__, path)
+      access = Cupel.Router.__mcp_options__(opts, env, full_path)
+
+      scope path, alias: false, as: false do
+        match :*, "/", Cupel.MCP.Plug, access, as: :cupel_mcp
+      end
+    end
+  end
+
+  @doc false
+  @spec __mcp_options__(keyword(), atom(), String.t()) :: Auth.access_opts()
+  def __mcp_options__(opts, env, path) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "cupel_mcp options must be a keyword list, got: #{inspect(opts)}"
+    end
+
+    Enum.each(opts, fn {key, _} ->
+      unless key in @mcp_known do
+        raise ArgumentError,
+              "unknown cupel_mcp option #{inspect(key)}; known options: #{inspect(@mcp_known)}"
+      end
+    end)
+
+    {_session, _session_opts, _route_opts, access} = __options__(opts, env, path)
+    access
   end
 
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release

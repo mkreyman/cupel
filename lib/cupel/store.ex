@@ -223,6 +223,101 @@ defmodule Cupel.Store do
      }}
   end
 
+  @typedoc "One group of LLM spans in `usage/1`."
+  @type usage_row :: %{
+          group: String.t() | nil,
+          calls: non_neg_integer(),
+          errors: non_neg_integer(),
+          input_tokens: non_neg_integer(),
+          output_tokens: non_neg_integer(),
+          cost: Decimal.t() | nil,
+          p95_ms: float() | nil
+        }
+
+  @usage_groups 100
+
+  @doc """
+  Token use and cost of the viewer's visible spans of kind `:llm`, in one grouped query:
+  per group the calls, errors, input and output tokens, summed cost (`nil` when no span
+  of the group has one) and the 95th percentile duration in ms, ordered by cost (highest
+  first, unpriced last) then calls, at most 100 groups.
+
+  Options: `:config`, `:scopes` (as `get_trace/2`: a span's effective scope is its own or
+  its root's), `:from` (inclusive, on the span's `started_at`), `:group_by` (`:model`
+  (default), `:name` or `:scope`, the effective scope) and `:timeout`.
+  """
+  @spec usage(keyword()) :: {:ok, [usage_row()]} | error()
+  def usage(opts \\ []) do
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      group = usage_group(Keyword.get(opts, :group_by, :model))
+
+      query =
+        from(s in Span,
+          as: :span,
+          left_lateral_join: r in subquery(root_scope()),
+          as: :root,
+          on: true,
+          where: s.kind == ^:llm,
+          group_by: ^[group],
+          order_by: [desc_nulls_last: sum(s.cost), desc: count(s.id)],
+          limit: @usage_groups
+        )
+        |> select(^usage_select(group))
+        |> filter_span_from(opts[:from])
+        |> restrict_effective(scopes)
+
+      wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+    else
+      :none -> {:ok, []}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  # A select map of dynamics: Ecto accepts a dynamic only at the top level of a select.
+  defp usage_select(group) do
+    %{
+      group: group,
+      calls: dynamic([span: s], count(s.id)),
+      errors: dynamic([span: s], filter(count(s.id), s.status == ^:error)),
+      input_tokens: dynamic([span: s], type(sum(coalesce(s.input_tokens, 0)), :integer)),
+      output_tokens: dynamic([span: s], type(sum(coalesce(s.output_tokens, 0)), :integer)),
+      cost: dynamic([span: s], sum(s.cost)),
+      p95_ms:
+        dynamic(
+          [span: s],
+          type(
+            fragment("percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) / 1000.0", s.duration_us),
+            :float
+          )
+        )
+    }
+  end
+
+  defp usage_group(:name), do: dynamic([span: s], s.name)
+  defp usage_group(:scope), do: dynamic([span: s, root: r], coalesce(s.scope, r.scope))
+  defp usage_group(_model), do: dynamic([span: s], s.model)
+
+  defp filter_span_from(query, %DateTime{} = from),
+    do: where(query, [span: s], s.started_at >= ^from)
+
+  defp filter_span_from(query, _), do: query
+
+  defp restrict_effective(query, :all), do: query
+
+  defp restrict_effective(query, scopes),
+    do: where(query, [span: s, root: r], coalesce(s.scope, r.scope) in ^scopes)
+
+  # The scope of the trace's root (the earliest span with no parent), for a lateral join.
+  defp root_scope do
+    from(r in Span,
+      where: r.trace_id == parent_as(:span).trace_id and is_nil(r.parent_span_id),
+      order_by: [asc: r.started_at, asc: r.id],
+      limit: 1,
+      select: %{scope: r.scope}
+    )
+  end
+
   ## Queries
 
   defp traces_query(opts, scopes) do
@@ -295,16 +390,8 @@ defmodule Cupel.Store do
   # The root is found with a lateral join on the same trace (the earliest span with no
   # parent), so a trace with no stored root leaves its nil-scope spans hidden.
   defp visible_spans(query, scopes) do
-    root =
-      from(r in Span,
-        where: r.trace_id == parent_as(:span).trace_id and is_nil(r.parent_span_id),
-        order_by: [asc: r.started_at, asc: r.id],
-        limit: 1,
-        select: %{scope: r.scope}
-      )
-
     from(s in query,
-      left_lateral_join: r in subquery(root),
+      left_lateral_join: r in subquery(root_scope()),
       on: true,
       where: coalesce(s.scope, r.scope) in ^scopes
     )
@@ -377,7 +464,8 @@ defmodule Cupel.Store do
     :name,
     :limit,
     :offset,
-    :max_spans
+    :max_spans,
+    :group_by
   ]
 
   defp repo_opts(opts, config, default_timeout) do

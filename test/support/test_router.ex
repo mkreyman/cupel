@@ -15,6 +15,22 @@ defmodule Cupel.Test.Router do
     plug :protect_from_forgery
   end
 
+  # The MCP mount: the session carries the test viewer and config, and nothing parses the
+  # body, so Cupel reads it itself.
+  pipeline :mcp do
+    plug :fetch_session
+  end
+
+  scope "/" do
+    pipe_through :mcp
+
+    cupel_mcp "/mcp",
+      resolver: Cupel.Test.Resolver,
+      config: {Cupel.Test.DashboardConfig, :build, []}
+
+    cupel_mcp "/mcp-locked"
+  end
+
   scope "/" do
     pipe_through :browser
 

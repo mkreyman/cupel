@@ -45,6 +45,36 @@ children = [
 ]
 ```
 
+## Connecting a coding agent (MCP)
+
+Mount the MCP endpoint in your router, behind the pipeline that authenticates your API
+callers. Access is decided by the same resolver as the dashboard, and every tool sees
+only the viewer's scopes:
+
+```elixir
+scope "/" do
+  pipe_through [:api, :require_api_token]
+  cupel_mcp "/cupel/mcp", resolver: MyAppWeb.CupelResolver
+end
+```
+
+The tools are `search_traces`, `get_trace` and `usage_summary`. Span input and output
+stay out of tool results unless you start Cupel with `mcp_include_content: true`, and
+each result is capped at `mcp_max_result_bytes` (default 32,768).
+
+On a development host, mount with `allow_dev: true` and connect Claude Code with:
+
+```sh
+claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
+```
+
+On a production host, send the header your API pipeline expects:
+
+```sh
+claude mcp add --transport http cupel https://myapp.example/cupel/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
 Status: in development. See `docs/DESIGN.md` and `docs/user_stories/`.
 
 License: Apache-2.0.

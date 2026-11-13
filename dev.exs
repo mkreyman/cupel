@@ -192,6 +192,12 @@ defmodule DemoWeb.Router do
     plug :protect_from_forgery
   end
 
+  # The MCP endpoint takes JSON POSTs, so it sits outside the browser pipeline's CSRF check.
+  # Connect Claude Code: claude mcp add --transport http cupel http://127.0.0.1:4040/cupel/mcp
+  scope "/" do
+    cupel_mcp "/cupel/mcp", allow_dev: true
+  end
+
   scope "/" do
     pipe_through :browser
 

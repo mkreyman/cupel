@@ -32,7 +32,11 @@ defmodule Cupel.Config do
     restart_backoff_max_ms: [type: :pos_integer, default: 300_000],
     restart_stable_ms: [type: :pos_integer, default: 60_000],
     restart_send_after: [type: {:fun, 3}, default: &Process.send_after/3],
-    restart_rand: [type: {:fun, 1}, default: &:rand.uniform/1]
+    restart_rand: [type: {:fun, 1}, default: &:rand.uniform/1],
+    # US-1.19: the MCP endpoint. Span content stays out of tool results unless enabled,
+    # and every result is capped in bytes.
+    mcp_include_content: [type: :boolean, default: false],
+    mcp_max_result_bytes: [type: :pos_integer, default: 32_768]
   ]
 
   @keys Keyword.keys(@schema)
@@ -63,7 +67,9 @@ defmodule Cupel.Config do
           restart_backoff_max_ms: pos_integer(),
           restart_stable_ms: pos_integer(),
           restart_send_after: (pid(), term(), non_neg_integer() -> term()),
-          restart_rand: (pos_integer() -> pos_integer())
+          restart_rand: (pos_integer() -> pos_integer()),
+          mcp_include_content: boolean(),
+          mcp_max_result_bytes: pos_integer()
         }
 
   @type type ::
