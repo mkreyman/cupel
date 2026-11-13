@@ -89,9 +89,17 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
   list (`WITH a AS (...), b(n) AS (...)`) reads as a call to `b` and is refused: name the
   columns inside that CTE instead. `OPERATOR(...)` is refused. A `U&"..."` identifier is
   refused too.
-- Text inside quotes and comments is never read as a name. The same name checks run again
-  over the calls in the statement's plan, as PostgreSQL parsed it (a view's definition
-  included).
+- Text inside quotes and comments is never read as a name. A quoted identifier is one
+  name whatever it holds (`"a as ("`, `"x.y"`, `"q""uote"`), and a quoted function name
+  is checked like a plain one. A quoted identifier with no closing `"` is refused, and so
+  is a `"` inside a table's alias (`AS "a""b"`): the plan prints that alias unquoted. The
+  same name checks run again over the calls in the statement's plan, as PostgreSQL parsed
+  it (a view's definition included).
+- PostgreSQL evaluates some expressions while it plans the statement, before every check
+  has run. An error raised then comes back as its SQLSTATE alone (`query_sql: PostgreSQL
+  raised SQLSTATE 22P02 while planning the statement...`), unless it is a syntax or name
+  error (SQLSTATE class 42) or an unsupported feature (0A), whose message names only what
+  the statement wrote. An error raised while the rows are read keeps its message.
 - `limit` (default 100, at most 500) caps the rows; `"truncated": true` means there were
   more. Aggregate in SQL instead of reading many rows.
 - The app's dashboard query timeout applies: a slow query is cancelled.
@@ -110,8 +118,9 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 
 ## Known limits
 
-- A PostgreSQL error message can quote a stored value (a failed cast quotes the text it
-  could not cast). Cupel cannot cut that message inside PostgreSQL; it cuts the tool error
+- A PostgreSQL error message raised while the rows are read can quote a stored value (a
+  failed cast quotes the text it could not cast). Cupel cannot cut that message inside
+  PostgreSQL; it cuts the tool error
   to `mcp_max_result_bytes` (default 32,768) before the agent sees it, but the whole
   message reaches the app's node first.
 - `query_sql` runs as the app's own database user, guarded by the checks above. A

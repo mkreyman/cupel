@@ -112,8 +112,8 @@ defmodule Cupel.MCP.Tools.Dev do
   def query_sql(%{"sql" => sql, "limit" => limit}, %{config: config}) do
     with :ok <- content_allowed(config),
          {:ok, body} <- one_statement(sql),
-         {:ok, masked} <- allowed_text(body) do
-      run(body, masked, limit, config)
+         {:ok, code} <- allowed_text(body) do
+      run(body, code, limit, config)
     end
   end
 
@@ -230,52 +230,61 @@ defmodule Cupel.MCP.Tools.Dev do
   @spec allowed() :: keyword([String.t()])
   def allowed, do: @allowed
 
+  # `code` is {text, names} from mask/1: the text holds no quote, comment or string, and
+  # each quoted identifier is a \0<n>\0 token naming elem(names, n).
   defp allowed_text(body) do
-    masked = mask(body)
-
-    cond do
-      Regex.match?(~r/u&"/i, masked) ->
-        {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
-
-      name = refused_call(masked) ->
-        {:tool_error, refused_function(name)}
-
-      true ->
-        {:ok, masked}
+    case mask(body) do
+      {:ok, text, names} -> allowed_code({text, names})
+      {:refused, message} -> {:tool_error, message}
     end
   end
 
-  defp refused_call(masked),
-    do:
-      Enum.find(calls(masked), &(not MapSet.member?(@allowed_names, &1) and &1 not in @keywords))
+  defp allowed_code({text, _names} = code) do
+    cond do
+      # U&"..." is one token in PostgreSQL only when U& touches the quote.
+      Regex.match?(~r/u&\x00/i, text) ->
+        {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
+
+      name = refused_call(code) ->
+        {:tool_error, refused_function(name)}
+
+      true ->
+        {:ok, code}
+    end
+  end
+
+  defp refused_call(code),
+    do: Enum.find(calls(code), &(not MapSet.member?(@allowed_names, &1) and &1 not in @keywords))
 
   defp refused_function(name), do: "query_sql does not allow the function #{name}."
 
-  @name ~S'(?:"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))'
+  # A quoted identifier's token, or an unquoted name. \0 is outside the unquoted class, so
+  # a token always matches whole and never joins the name before or after it.
+  @name ~S'(?:\x00(\d+)\x00|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))'
   @identifier Regex.compile!(@name, "u")
 
-  # Every identifier of the masked text: a quoted one as written ("" is one "), an unquoted
-  # one lower-cased, as Postgres folds it.
-  defp identifiers(masked) do
+  # Every identifier of the code: a quoted one as PostgreSQL reads it, an unquoted one
+  # lower-cased, as Postgres folds it.
+  defp identifiers({text, names}) do
     @identifier
-    |> Regex.scan(masked, capture: :all_but_first)
-    |> Enum.map(&identifier/1)
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(&identifier(&1, names))
     |> Enum.uniq()
   end
 
-  defp identifier([quoted]), do: String.replace(quoted, ~s(""), ~s("))
-  defp identifier(["", plain]), do: String.downcase(plain)
+  defp identifier([index], names), do: elem(names, String.to_integer(index))
+  defp identifier(["", plain], _names), do: String.downcase(plain)
 
   # The names written before a "(": function calls, and also keywords and type names
   # (count, in, numeric). A name after AS, WITH or RECURSIVE is an alias's or a CTE's
   # column list (generate_series(1, 3) AS g(n)), not a call.
   @call Regex.compile!("(?:\\b(as|with|recursive)\\s+)?" <> @name <> "\\s*\\(", "iu")
 
-  defp calls(masked) do
+  defp calls({text, names}) do
     @call
-    |> Regex.scan(masked, capture: :all_but_first)
+    |> Regex.scan(text, capture: :all_but_first)
     |> Enum.flat_map(fn
-      ["" | name] -> [identifier(name)]
+      ["" | name] -> [identifier(name, names)]
       [_alias | _name] -> []
     end)
     |> Enum.uniq()
@@ -285,17 +294,17 @@ defmodule Cupel.MCP.Tools.Dev do
   # by attribute notation.
   @dotted Regex.compile!("\\.\\s*" <> @name, "u")
 
-  defp dotted(masked) do
+  defp dotted({text, names}) do
     @dotted
-    |> Regex.scan(masked, capture: :all_but_first)
-    |> Enum.map(&identifier/1)
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(&identifier(&1, names))
     |> Enum.uniq()
   end
 
   # Runs of operator characters, as PostgreSQL's scanner reads them (op_chars).
-  defp operators(masked) do
+  defp operators({text, _names}) do
     ~r{[+\-*/<>=~!@#%^&|`?]+}
-    |> Regex.scan(masked)
+    |> Regex.scan(text)
     |> List.flatten()
     |> Enum.uniq()
   end
@@ -304,7 +313,7 @@ defmodule Cupel.MCP.Tools.Dev do
   # value never reaches the BEAM (hardening #11 item 28: the LIMIT bounded rows, not bytes).
   @max_row_chars 8_192
 
-  defp run(body, masked, limit, config) do
+  defp run(body, code, limit, config) do
     %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
     subquery = "FROM (\n" <> body <> "\n) AS cupel_q"
@@ -341,7 +350,7 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, statements, masked, prefix, ms))
+            repo.rollback(checked_select(repo, statements, code, prefix, ms))
           end,
           timeout: ms + 2_000
         )
@@ -349,7 +358,7 @@ defmodule Cupel.MCP.Tools.Dev do
 
     case result do
       {:error, {:result, columns, rows}} -> {:ok, payload(columns, rows, limit)}
-      {:error, {:postgres, message}} -> {:tool_error, message}
+      {:error, {:postgres, message, _sqlstate}} -> {:tool_error, message}
       {:error, {:refused, message}} -> {:tool_error, message}
       error -> Tools.store_error(error, :no_range)
     end
@@ -357,9 +366,9 @@ defmodule Cupel.MCP.Tools.Dev do
 
   # The columns come from the statement with LIMIT 0 (to_json's keys would lose a result
   # with no rows); the rows from the to_json wrapper, the one the plan check reads.
-  defp checked_select(repo, statements, masked, prefix, ms) do
-    with :ok <- attribute_calls(repo, masked, prefix, ms),
-         :ok <- catalog_checks(repo, masked, prefix, ms),
+  defp checked_select(repo, statements, code, prefix, ms) do
+    with :ok <- attribute_calls(repo, code, prefix, ms),
+         :ok <- catalog_checks(repo, code, prefix, ms),
          :ok <- cupel_relations(repo, statements.rows, prefix, ms),
          {:rows, %{columns: columns}} <- select(repo, statements.columns, ms),
          {:rows, %{rows: rows}} <- select(repo, statements.rows, ms) do
@@ -368,10 +377,10 @@ defmodule Cupel.MCP.Tools.Dev do
   end
 
   # Check 2, over the statement's text or a plan's expressions.
-  defp catalog_checks(repo, masked, prefix, ms) do
-    with :ok <- built_in_functions(repo, calls(masked), ms),
-         :ok <- built_in_operators(repo, operators(masked), prefix, ms) do
-      built_in_types(repo, identifiers(masked), ms)
+  defp catalog_checks(repo, code, prefix, ms) do
+    with :ok <- built_in_functions(repo, calls(code), ms),
+         :ok <- built_in_operators(repo, operators(code), prefix, ms) do
+      built_in_types(repo, identifiers(code), ms)
     end
   end
 
@@ -413,8 +422,8 @@ defmodule Cupel.MCP.Tools.Dev do
   LIMIT 1
   """
 
-  defp attribute_calls(repo, masked, prefix, ms) do
-    case Enum.reject(dotted(masked), &MapSet.member?(@allowed_names, &1)) do
+  defp attribute_calls(repo, code, prefix, ms) do
+    case Enum.reject(dotted(code), &MapSet.member?(@allowed_names, &1)) do
       [] ->
         :ok
 
@@ -532,12 +541,30 @@ defmodule Cupel.MCP.Tools.Dev do
 
   defp cupel_relations(repo, wrapped, prefix, ms) do
     with {:rows, _} <- select(repo, "SELECT set_config('cupel.explain', $1, true)", [wrapped], ms),
-         {:rows, _} <- select(repo, @bounded_explain, [], ms),
+         {:rows, _} <- planned(select(repo, @bounded_explain, [], ms)),
          {:rows, %{rows: [[plan]]}} <-
            select(repo, "SELECT current_setting('cupel.explain')", [], ms) do
       checked_plan(repo, plan, prefix, ms)
     end
   end
+
+  # Hardening #12 review 8 and 9: planning runs before check 3 and the plan checks, and it
+  # evaluates expressions (an immutable call folded to a constant, a stable one estimated
+  # for selectivity), so an error raised there can carry what a call read: a cast error
+  # quoted a host table's XML back to the agent. Its text is kept only for errors parse
+  # analysis raises (class 42: syntax, an unknown column or function; 0A: not supported),
+  # which name what the statement wrote and evaluate nothing; any other error is reported
+  # by its SQLSTATE alone. Errors after all checks pass keep their text.
+  defp planned({:postgres, _message, "42" <> _} = error), do: error
+  defp planned({:postgres, _message, "0A" <> _} = error), do: error
+
+  defp planned({:postgres, _message, sqlstate}) do
+    {:refused,
+     "query_sql: PostgreSQL raised SQLSTATE #{sqlstate} while planning the statement. " <>
+       "Planning evaluates expressions before the checks finish, so its message is withheld."}
+  end
+
+  defp planned(result), do: result
 
   defp checked_plan(_repo, "", _prefix, _ms) do
     {:refused,
@@ -573,12 +600,31 @@ defmodule Cupel.MCP.Tools.Dev do
   # where PostgreSQL does) must stop a call first. The plan prints every call as name(...),
   # so attribute notation needs no check here.
   defp plan_checks(repo, plan, prefix, ms) do
-    # The ; keeps one string's last word from reading as a call on the next one's "(".
-    masked = plan |> plan_strings() |> Enum.map_join("\n;\n", &mask/1)
+    with {:ok, code} <- plan_code(plan_strings(plan)) do
+      case refused_call(code) do
+        nil -> catalog_checks(repo, code, prefix, ms)
+        name -> {:refused, refused_function(name)}
+      end
+    end
+  end
 
-    case refused_call(masked) do
-      nil -> catalog_checks(repo, masked, prefix, ms)
-      name -> {:refused, refused_function(name)}
+  # Each string is lexed on its own, so a quote one leaves open (a raw Alias holding ")
+  # cannot run into the next; the names go into one tuple. The ; keeps one string's last
+  # word from reading as a call on the next one's "(".
+  defp plan_code(strings) do
+    Enum.reduce_while(strings, {[], [], 0}, fn string, {texts, names, count} ->
+      case lex(string, names, count) do
+        {:ok, text, names, count} -> {:cont, {[text | texts], names, count}}
+        refused -> {:halt, refused}
+      end
+    end)
+    |> case do
+      {:refused, _message} = refused ->
+        refused
+
+      {texts, names, _count} ->
+        text = texts |> Enum.reverse() |> Enum.join("\n;\n")
+        {:ok, {text, names |> Enum.reverse() |> List.to_tuple()}}
     end
   end
 
@@ -602,15 +648,16 @@ defmodule Cupel.MCP.Tools.Dev do
   defp relations(_value), do: []
 
   # A Postgres error in the statement (a write in a read-only transaction, an unknown
-  # column) is the agent's to read; a cancelled statement or a lost connection is raised,
-  # so Store.guard/1 turns it into :timeout or :unavailable.
+  # column) is the agent's to read, with its SQLSTATE for planned/1; a cancelled statement
+  # or a lost connection is raised, so Store.guard/1 turns it into :timeout or :unavailable.
   defp select(repo, sql, params \\ [], ms) do
     case repo.query(sql, params, timeout: ms + 1_000, log: false) do
       {:ok, result} ->
         {:rows, result}
 
-      {:error, %Postgrex.Error{postgres: %{code: code}} = error} when code != :query_canceled ->
-        {:postgres, Exception.message(error)}
+      {:error, %Postgrex.Error{postgres: %{code: code} = postgres} = error}
+      when code != :query_canceled ->
+        {:postgres, Exception.message(error), postgres.pg_code}
 
       {:error, error} ->
         raise error
@@ -751,58 +798,91 @@ defmodule Cupel.MCP.Tools.Dev do
   defp skip_escaped(<<"'", _::binary>>, count), do: count + 1
   defp skip_escaped(<<_, rest::binary>>, count), do: skip_escaped(rest, count + 1)
 
+  @nul "query_sql does not accept a NUL byte (\\0) in the SQL; PostgreSQL cannot read one."
+  @unterminated ~s(query_sql cannot read a quoted identifier with no closing "; ) <>
+                  "end it, or write the name plainly."
+
   @doc false
-  # `sql` with every string literal, dollar-quoted body and comment replaced by one space,
-  # so what is left is code: keywords, identifiers ("quoted" ones kept as written),
-  # operators and numbers. Uses the splitter's rules for where each one ends; an
-  # unterminated one runs to the end of the text.
-  @spec mask(String.t()) :: String.t()
-  def mask(sql), do: mask(sql, nil, [])
-
-  defp mask(<<>>, _prev, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-  defp mask(<<"--", rest::binary>>, _prev, acc), do: masked(rest, skip_line(rest), acc)
-  defp mask(<<"/*", rest::binary>>, _prev, acc), do: masked(rest, skip_block(rest, 1, 0), acc)
-
-  defp mask(<<e, "'", rest::binary>>, prev, acc) when e in [?E, ?e] do
-    if identifier_char?(prev) or prev == ?.,
-      do: masked(rest, skip_to(rest, "'"), [e | acc]),
-      else: masked(rest, skip_escaped(rest, 0), acc)
+  # `sql` as code, for the name checks: every string literal, dollar-quoted body and comment
+  # becomes one space, and every "quoted" identifier becomes the token \0<n>\0, where n is
+  # its index in the names tuple (the name as PostgreSQL reads it, "" as one "). What is
+  # left holds no quote character, so no later scan can open a quote where PostgreSQL does
+  # not (hardening #12 review 8 and 9: a "(", "." or AS inside a quoted name misaligned the
+  # call and attribute scans and hid calls between two identifiers). Uses the splitter's
+  # rules for where strings and comments end (an unterminated one runs to the end of the
+  # text). Refused, as it cannot be classified: a quoted identifier with no closing quote,
+  # and a NUL byte, which no PostgreSQL text holds and which would forge a token.
+  @spec mask(String.t()) :: {:ok, String.t(), tuple()} | {:refused, String.t()}
+  def mask(sql) do
+    with {:ok, text, names, _count} <- lex(sql, [], 0),
+         do: {:ok, text, names |> Enum.reverse() |> List.to_tuple()}
   end
 
-  defp mask(<<"'", rest::binary>>, _prev, acc), do: masked(rest, skip_to(rest, "'"), acc)
+  # The names are kept reversed with their count, so the plan's strings share one tuple.
+  defp lex(sql, names, count) do
+    if String.contains?(sql, <<0>>),
+      do: {:refused, @nul},
+      else: mask(sql, nil, {[], names, count})
+  end
 
-  defp mask(<<"\"", rest::binary>>, _prev, acc) do
-    case skip_to(rest, "\"") do
+  defp mask(<<>>, _prev, {acc, names, count}),
+    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), names, count}
+
+  defp mask(<<"--", rest::binary>>, _prev, state), do: masked(rest, skip_line(rest), state)
+
+  defp mask(<<"/*", rest::binary>>, _prev, state),
+    do: masked(rest, skip_block(rest, 1, 0), state)
+
+  defp mask(<<e, "'", rest::binary>>, prev, {acc, names, count} = state) when e in [?E, ?e] do
+    if identifier_char?(prev) or prev == ?.,
+      do: masked(rest, skip_to(rest, "'"), {[e | acc], names, count}),
+      else: masked(rest, skip_escaped(rest, 0), state)
+  end
+
+  defp mask(<<"'", rest::binary>>, _prev, state), do: masked(rest, skip_to(rest, "'"), state)
+
+  defp mask(<<"\"", rest::binary>>, _prev, {acc, names, count}) do
+    case skip_quoted(rest, 0) do
       nil ->
-        mask(<<>>, nil, [rest, ?" | acc])
+        {:refused, @unterminated}
 
-      n ->
-        <<quoted::binary-size(^n), after_quote::binary>> = rest
-        mask(after_quote, ?", [quoted, ?" | acc])
+      size ->
+        <<quoted::binary-size(^size), ?", after_quote::binary>> = rest
+        name = String.replace(quoted, ~s(""), ~s("))
+        token = [0, Integer.to_string(count), 0]
+        mask(after_quote, ?", {[token | acc], [name | names], count + 1})
     end
   end
 
-  defp mask(<<"$", _::binary>> = rest, prev, acc) do
+  defp mask(<<"$", _::binary>> = rest, prev, {acc, names, count} = state) do
     case dollar_tag(rest, prev) do
       nil ->
         <<_, after_dollar::binary>> = rest
-        mask(after_dollar, ?$, [?$ | acc])
+        mask(after_dollar, ?$, {[?$ | acc], names, count})
 
       tag ->
         size = byte_size(tag)
         <<_::binary-size(^size), body::binary>> = rest
-        masked(body, skip_to(body, tag), acc)
+        masked(body, skip_to(body, tag), state)
     end
   end
 
-  defp mask(<<char, rest::binary>>, _prev, acc), do: mask(rest, char, [char | acc])
+  defp mask(<<char, rest::binary>>, _prev, {acc, names, count}),
+    do: mask(rest, char, {[char | acc], names, count})
 
-  defp masked(_rest, nil, acc), do: mask(<<>>, nil, [?\s | acc])
+  defp masked(_rest, nil, {acc, names, count}), do: mask(<<>>, nil, {[?\s | acc], names, count})
 
-  defp masked(rest, skipped, acc) do
+  defp masked(rest, skipped, {acc, names, count}) do
     <<_::binary-size(^skipped), after_skip::binary>> = rest
-    mask(after_skip, nil, [?\s | acc])
+    mask(after_skip, nil, {[?\s | acc], names, count})
   end
+
+  # Bytes of a quoted identifier's body before its closing quote ("" is an escaped quote,
+  # as PostgreSQL's xddouble), or nil when it never closes.
+  defp skip_quoted(<<>>, _count), do: nil
+  defp skip_quoted(<<"\"\"", rest::binary>>, count), do: skip_quoted(rest, count + 2)
+  defp skip_quoted(<<"\"", _::binary>>, count), do: count
+  defp skip_quoted(<<_, rest::binary>>, count), do: skip_quoted(rest, count + 1)
 
   # $tag$ or $$ opens a dollar quote, unless the $ continues an identifier (foo$bar) or is
   # a parameter ($1). The tag follows PostgreSQL's scanner (dolq_start, dolq_cont), which

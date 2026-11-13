@@ -260,6 +260,29 @@ defmodule Cupel.MCPDevTest do
     test "a Postgres error is a tool error with its message", %{conn: conn} do
       assert {true, message} = sql(conn, "select nope from cupel_spans")
       assert message =~ ~s(column "nope" does not exist)
+
+      # Raised while the rows are read, after every check passed: the text is kept.
+      assert {true, message} = sql(conn, "select (span_id || 'x')::int from cupel_spans")
+      assert message =~ "invalid input syntax for type integer"
+    end
+
+    # Hardening #12 review 8 and 9: planning evaluates expressions before check 3 and the
+    # plan checks, so an error it raises is reported by SQLSTATE, without the values.
+    test "an error raised while planning keeps its SQLSTATE and withholds its text",
+         %{conn: conn} do
+      for sql <- [
+            "select 1 from cupel_spans " <>
+              "where span_id = (current_setting('server_version')::int)::text",
+            "select 'abc'::int"
+          ] do
+        assert {true, message} = sql(conn, sql), sql
+        assert message =~ "SQLSTATE 22P02 while planning the statement", sql
+        refute message =~ "invalid input syntax", sql
+      end
+
+      # Parse analysis evaluates nothing, so its 0A (not supported) text is kept, as 42's is.
+      assert {true, message} = sql(conn, "select count(*) from cupel_spans for update")
+      assert message =~ "FOR UPDATE is not allowed with aggregate functions"
     end
 
     test "search_path is the instance's prefix; an interval comes back as Postgres text",
@@ -552,9 +575,23 @@ defmodule Cupel.MCPDevTest do
     # plan exists, so the lexer must end every quote and comment where PostgreSQL does.
     test "the lexer ends dollar quotes and -- comments where PostgreSQL does" do
       # $é$ is a tag (bytes 0x80-0xFF allowed), so the ' inside it is quoted text.
-      assert Dev.mask("select $é$ ' $é$ , pg_read_file('x')") =~ "pg_read_file("
+      assert {:ok, text, {}} = Dev.mask("select $é$ ' $é$ , pg_read_file('x')")
+      assert text =~ "pg_read_file("
       # A -- comment ends at \r as well as \n.
-      assert Dev.mask("select 1 -- c\r, pg_read_file('x')") =~ "pg_read_file("
+      assert {:ok, text, {}} = Dev.mask("select 1 -- c\r, pg_read_file('x')")
+      assert text =~ "pg_read_file("
+    end
+
+    test "the lexer turns each quoted identifier into a token, leaving no quote" do
+      assert {:ok, "select \u00000\u0000(1), 1 as \u00001\u0000 from \u00002\u0000", names} =
+               Dev.mask(~s[select "pg_sleep"(1), 1 as "a as (" from "q""uote"])
+
+      assert names == {"pg_sleep", "a as (", ~s(q"uote)}
+
+      assert {:refused, message} = Dev.mask(~s[select 1 as "open])
+      assert message =~ "quoted identifier"
+      assert {:refused, message} = Dev.mask("select 1 -- \u0000")
+      assert message =~ "NUL"
     end
 
     test "a -- comment ended by \\r does not hide a denied call", %{conn: conn} do
@@ -563,6 +600,99 @@ defmodule Cupel.MCPDevTest do
           "true, false, '') as leak \n"
 
       assert {true, "query_sql does not allow the function query_to_xml."} = sql(conn, leak)
+    end
+
+    # Hardening #12 review 8 and 9: the call and attribute regexes ran over text that still
+    # held quoted identifiers, so a quote inside one ("a as ", "a.", "(t") let a match open
+    # at an identifier's closing quote and swallow real code up to the next quote. A STABLE
+    # off-list function in that span was folded during the bounded EXPLAIN and its result
+    # came back in the cast error.
+    test "a quoted identifier does not hide a call from the name checks", %{conn: conn} do
+      n = System.unique_integer([:positive])
+      Repo.query!("CREATE TABLE public.host_secret_#{n} (pw text)")
+      Repo.query!("INSERT INTO public.host_secret_#{n} VALUES ('hunter2')")
+
+      call =
+        ~s[select * from (select 1 as "a as " from cupel_spans where span_id = ] <>
+          ~s[(table_to_xml('public.host_secret_#{n}', true, false, '')::text::int)::text) as "(t"]
+
+      assert {true, "query_sql does not allow the function table_to_xml."} = sql(conn, call)
+    end
+
+    test "a quoted identifier does not hide an attribute-notation call", %{conn: conn} do
+      n = System.unique_integer([:positive])
+      Repo.query!("CREATE VIEW public.host_view_#{n} AS SELECT 'hunter2'::text AS pw")
+
+      # Text under 64 bytes between the quotes passed every check, and the view's definition
+      # came back in the cast error.
+      short =
+        ~s[select 1 from cupel_spans "a." where span_id=(('public.host_view_#{n}'::text)] <>
+          ~s[.pg_get_viewdef::int)::text and "a.".span_id is not null]
+
+      assert {true, "query_sql does not allow the function pg_get_viewdef."} = sql(conn, short)
+
+      # The finding's statement: the text between the quotes is over 63 bytes, which the
+      # name lookup cannot encode, so before the fix it failed as "could not reach the
+      # database" rather than leaking.
+      attribute =
+        ~s[select * from (select 1 as "a." from cupel_spans where span_id = ] <>
+          ~s[(('public.host_view_#{n}'::regclass::oid).pg_get_viewdef::int)::text) as "t"]
+
+      assert {true, "query_sql does not allow the function pg_get_viewdef."} =
+               sql(conn, attribute)
+    end
+
+    test "quoted identifiers holding ( . AS WITH RECURSIVE and \"\" are names, not code",
+         %{conn: conn} do
+      failing = %{repo: Cupel.Test.FailingRepo}
+
+      for {sql, function} <- [
+            {~s[select 1 as "with (", pg_advisory_lock(42) as "x"], "pg_advisory_lock"},
+            {~s[select 1 as "recursive ", pg_advisory_lock(42), 2 as "(y"], "pg_advisory_lock"},
+            {~s[select 1 as "as", pg_advisory_lock(42) as "z("], "pg_advisory_lock"},
+            {~s[select 1 as "q""as ", pg_advisory_lock(42) as """("], "pg_advisory_lock"},
+            {~s[select "pg_advisory_lock"(42)], "pg_advisory_lock"},
+            {~s[select pg_catalog."pg_advisory_lock" (42)], "pg_advisory_lock"},
+            {~s[with "r(" as (select pg_advisory_lock(42)) select 1 as "("], "pg_advisory_lock"}
+          ] do
+        assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"
+        assert message == "query_sql does not allow the function #{function}.", sql
+      end
+
+      for sql <- [
+            ~s[select 1 as "a.", (42::bigint).pg_advisory_lock as "b"],
+            ~s[select (42::bigint)."pg_advisory_lock"],
+            ~s[select (42::bigint) . "pg_advisory_lock" as "x."]
+          ] do
+        assert {true, "query_sql does not allow the function pg_advisory_lock."} =
+                 sql(conn, sql),
+               sql
+      end
+
+      assert {false, %{"columns" => columns, "rows" => [[1, 2, 3, 4, 1]]}} =
+               sql(
+                 conn,
+                 ~s[select 1 as "a(b", 2 as "x.y", 3 as "as (", 4 as "q""uote", ] <>
+                   ~s["count"(*)::int as "with recursive (" from cupel_spans]
+               )
+
+      assert columns == ["a(b", "x.y", "as (", ~s(q"uote), "with recursive ("]
+
+      assert {false, %{"rows" => [[1]]}} =
+               sql(conn, ~s[with recursive "r."("n.") as (select 1) select "n." from "r."])
+
+      # U&"..." spells a name by escapes, so it stays refused before any query.
+      assert {true, message} = sql(conn, ~s[select U&"\\0070g_sleep"(1)], %{}, failing)
+      assert message =~ ~s(U&"...")
+
+      # An unterminated quoted identifier cannot be classified, so it is refused unread.
+      assert {true, message} = sql(conn, ~s[select 1 as "x, pg_advisory_lock(42)], %{}, failing)
+      assert message =~ "quoted identifier"
+
+      # The plan prints a relation's alias raw, so a lone " in one leaves a quote open in
+      # the plan's text; that is refused too rather than read past.
+      assert {true, message} = sql(conn, ~s[select 1 from cupel_spans as "a""b"])
+      assert message =~ "quoted identifier"
     end
 
     test "strings are parsed with standard_conforming_strings on", %{conn: conn} do
