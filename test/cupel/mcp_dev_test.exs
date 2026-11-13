@@ -1,3 +1,28 @@
+defmodule Cupel.MCPDevTest.MeasuringRepo do
+  @moduledoc false
+  # Cupel.Test.Repo, telling the calling process how many bytes each query's rows took in
+  # the BEAM. Selected through config.repo.
+
+  alias Cupel.Test.Repo
+
+  @spec transaction((-> term()), keyword()) :: {:ok, term()} | {:error, term()}
+  def transaction(fun, opts), do: Repo.transaction(fun, opts)
+  @spec rollback(term()) :: no_return()
+  def rollback(value), do: Repo.rollback(value)
+  @spec query!(String.t(), list(), keyword()) :: Postgrex.Result.t()
+  def query!(sql, params, opts), do: Repo.query!(sql, params, opts)
+
+  @spec query(String.t(), list(), keyword()) :: {:ok, Postgrex.Result.t()} | {:error, term()}
+  def query(sql, params, opts) do
+    result = Repo.query(sql, params, opts)
+
+    with {:ok, %{rows: rows}} when is_list(rows) <- result,
+         do: send(self(), {:rows_bytes, :erlang.external_size(rows)})
+
+    result
+  end
+end
+
 defmodule Cupel.MCPDevTest do
   use Cupel.ConnCase, async: true
 
@@ -45,6 +70,14 @@ defmodule Cupel.MCPDevTest do
 
   defp store!(spans, config \\ config()),
     do: assert({:ok, %{invalid: 0}} = Store.insert_all(spans, config: config))
+
+  defp largest_rows_bytes(largest) do
+    receive do
+      {:rows_bytes, bytes} -> largest_rows_bytes(max(bytes, largest))
+    after
+      0 -> largest
+    end
+  end
 
   defp count do
     %{rows: [[n]]} = Repo.query!("SELECT count(*) FROM cupel_spans")
@@ -146,8 +179,35 @@ defmodule Cupel.MCPDevTest do
 
       [[_, cost, started] | _] = rows
       assert cost == "0.0125"
-      assert {:ok, ~U[2026-11-01 00:00:00.000000Z], 0} = DateTime.from_iso8601(started)
+      assert {:ok, started, _offset} = DateTime.from_iso8601(started)
+      assert DateTime.compare(started, ~U[2026-11-01 00:00:00Z]) == :eq
       assert Enum.at(rows, 1) |> Enum.at(1) == nil
+    end
+
+    # Hardening #11 item 28: the LIMIT bounded rows, not bytes, so a 2 MB value per row
+    # reached the BEAM whole before the 4,000-character cut.
+    # The value is built from a column: a constant one (repeat('x', 2000000)) is folded by
+    # the planner and printed whole in the EXPLAIN the relation check reads.
+    test "each row is cut in SQL, so a huge value never reaches the BEAM", %{conn: conn} do
+      measuring = %{repo: Cupel.MCPDevTest.MeasuringRepo}
+
+      sql =
+        "select repeat(left(span_id, 1), 2000000) as big, 1 as n " <>
+          "from cupel_spans order by started_at limit 3"
+
+      assert {false, %{"rows" => rows, "rows_cut" => 3, "row_count" => 3}} =
+               sql(conn, sql, %{}, measuring)
+
+      for [text] <- rows, do: assert(text =~ ~r/^{"big":"(.)\1{100}/)
+
+      largest = largest_rows_bytes(0)
+      assert largest < 3 * 8_192 * 2, "#{largest} bytes of rows reached the BEAM"
+
+      # A row under the cut keeps its columns, in order, duplicates included.
+      assert {false, %{"columns" => ["a", "a", "b"], "rows" => [[1, 2, %{"k" => [1, "x"]}]]}} =
+               sql(conn, ~s(select 1 as a, 2 as a, '{"k": [1, "x"]}'::jsonb as b))
+
+      refute Map.has_key?(elem(sql(conn, "select 1"), 1), "rows_cut")
     end
 
     # Review #6 finding 10: a JSON null is an absent argument (AC-1.21.5).
@@ -171,7 +231,8 @@ defmodule Cupel.MCPDevTest do
       assert message =~ ~s(column "nope" does not exist)
     end
 
-    test "search_path is the instance's prefix; an interval comes back inspected", %{conn: conn} do
+    test "search_path is the instance's prefix; an interval comes back as Postgres text",
+         %{conn: conn} do
       prefix = "cupel_q_#{System.unique_integer([:positive])}"
       Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
 
@@ -186,7 +247,7 @@ defmodule Cupel.MCPDevTest do
                  prefix: prefix
                })
 
-      assert age =~ "Postgrex.Interval"
+      assert age =~ ~r/^-?(\d+ days? )?\d{2}:\d{2}:\d{2}/
     end
 
     test "an unreachable database is the dashboard's text with HTTP 200", %{conn: conn} do
@@ -643,15 +704,26 @@ defmodule Cupel.MCPDevTest do
   end
 
   describe "values" do
-    test "uuid bytes, other bytes and structs" do
-      uuid =
-        <<0xA0, 0xEE, 0xBC, 0x99, 0x9C, 0x0B, 0x4E, 0xF8, 0xBB, 0x6D, 0x6B, 0xB9, 0xBD, 0x38,
-          0x0A, 0x11>>
-
-      assert Dev.value(uuid) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
-      assert Dev.value(<<0xFF, 0xFE>>) == inspect(<<0xFF, 0xFE>>)
+    test "a fraction is an exact string, at any depth" do
       assert Dev.value(%{"a" => [Decimal.new("1.50")]}) == %{"a" => ["1.5"]}
-      assert Dev.value(~D[2026-11-12]) == "2026-11-12"
+      assert Dev.value(Jason.OrderedObject.new([{"b", Decimal.new("0.10")}])) == %{"b" => "0.1"}
+      assert Dev.value(7) == 7
+    end
+
+    test "uuid, bytea, interval and timestamp columns come back as Postgres text",
+         %{conn: conn} do
+      assert {false, %{"rows" => [[uuid, bytes, interval, at]]}} =
+               sql(
+                 conn,
+                 "select 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '\\x0102'::bytea, " <>
+                   "interval '1 day 2 hours', timestamptz '2026-11-12 10:00:00+00'"
+               )
+
+      assert uuid == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+      assert bytes == "\\x0102"
+      assert interval == "1 day 02:00:00"
+      assert {:ok, at, _} = DateTime.from_iso8601(at)
+      assert DateTime.compare(at, ~U[2026-11-12 10:00:00Z]) == :eq
     end
 
     test "a text payload over the cap becomes the note" do

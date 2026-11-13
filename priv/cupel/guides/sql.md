@@ -6,7 +6,8 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 ## How query_sql runs
 
 - One statement per call. A second statement is refused before anything runs.
-- The statement runs as a subquery (`SELECT * FROM (<your sql>) AS cupel_q LIMIT n`) in a
+- The statement runs as a subquery
+  (`SELECT left(to_json(cupel_q)::text, 8192) FROM (<your sql>) AS cupel_q LIMIT n`) in a
   read-only transaction that is rolled back, so `INSERT`, `UPDATE`, `DELETE` and DDL are
   refused by Postgres and change nothing.
 - `search_path` is Cupel's schema alone, so `cupel_spans` needs no prefix.
@@ -91,8 +92,13 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 - `limit` (default 100, at most 500) caps the rows; `"truncated": true` means there were
   more. Aggregate in SQL instead of reading many rows.
 - The app's dashboard query timeout applies: a slow query is cancelled.
-- Decimals come back as strings, timestamps as ISO 8601, anything else JSON cannot hold
-  (an interval, raw bytes) as its Elixir `inspect` text.
+- Each row is cut to 8,192 characters of its JSON text inside PostgreSQL. A row that fits
+  comes back as its values; a longer one comes back as that cut text followed by "…", in
+  place of its values, and `"rows_cut"` counts such rows. Select fewer or shorter columns
+  (`left(input::text, 200)`) to see them whole.
+- Values come back as PostgreSQL's `to_json` writes them: numbers with a fraction as exact
+  strings (`"0.0125"`), whole numbers as numbers, `jsonb` as JSON, timestamps as ISO 8601
+  with the session's offset, and an interval, a uuid or bytes as PostgreSQL's text.
 
 ## The cupel_spans table
 

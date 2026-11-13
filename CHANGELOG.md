@@ -316,3 +316,8 @@ All notable changes to this project are documented in this file. The format foll
   or domain check runs a function outside `pg_catalog`, before the statement is planned:
   PostgreSQL ran such code while planning, and an inlined one left no trace in the plan
   (hardening, #11 item 30).
+- `query_sql` cuts each row to 8,192 characters of its JSON text inside PostgreSQL, so a
+  huge value no longer reaches the BEAM before the 4,000-character cut; a cut row comes
+  back as that text with "…" and the result counts it in `rows_cut`. Values are now
+  PostgreSQL's JSON forms: an interval, uuid or bytea as Postgres text instead of Elixir
+  `inspect` output (hardening, #11 item 28).

@@ -285,10 +285,21 @@ defmodule Cupel.MCP.Tools.Dev do
     |> Enum.uniq()
   end
 
+  # Each row leaves PostgreSQL as its JSON text cut at this many characters, so a huge
+  # value never reaches the BEAM (hardening #11 item 28: the LIMIT bounded rows, not bytes).
+  @max_row_chars 8_192
+
   defp run(body, masked, limit, config) do
     %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
-    wrapped = "SELECT * FROM (\n" <> body <> "\n) AS cupel_q LIMIT #{limit + 1}"
+    subquery = "FROM (\n" <> body <> "\n) AS cupel_q"
+
+    statements = %{
+      rows:
+        "SELECT left(to_json(cupel_q)::text, #{@max_row_chars}) #{subquery} " <>
+          "LIMIT #{limit + 1}",
+      columns: "SELECT * #{subquery} LIMIT 0"
+    }
 
     result =
       Store.guard(fn ->
@@ -315,25 +326,29 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, wrapped, masked, prefix, ms))
+            repo.rollback(checked_select(repo, statements, masked, prefix, ms))
           end,
           timeout: ms + 2_000
         )
       end)
 
     case result do
-      {:error, {:rows, %{columns: columns, rows: rows}}} -> {:ok, payload(columns, rows, limit)}
+      {:error, {:result, columns, rows}} -> {:ok, payload(columns, rows, limit)}
       {:error, {:postgres, message}} -> {:tool_error, message}
       {:error, {:refused, message}} -> {:tool_error, message}
       error -> Tools.store_error(error, :no_range)
     end
   end
 
-  defp checked_select(repo, wrapped, masked, prefix, ms) do
+  # The columns come from the statement with LIMIT 0 (to_json's keys would lose a result
+  # with no rows); the rows from the to_json wrapper, the one the plan check reads.
+  defp checked_select(repo, statements, masked, prefix, ms) do
     with :ok <- attribute_calls(repo, masked, prefix, ms),
          :ok <- catalog_checks(repo, masked, prefix, ms),
-         :ok <- cupel_relations(repo, wrapped, prefix, ms) do
-      select(repo, wrapped, ms)
+         :ok <- cupel_relations(repo, statements.rows, prefix, ms),
+         {:rows, %{columns: columns}} <- select(repo, statements.columns, ms),
+         {:rows, %{rows: rows}} <- select(repo, statements.rows, ms) do
+      {:result, columns || [], rows}
     end
   end
 
@@ -557,49 +572,45 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  # A whole row decodes to its values in column order, duplicate names included; a cut one
+  # is its JSON text with "…", in place of its values, counted in rows_cut.
   defp payload(columns, rows, limit) do
     {rows, truncated?} =
       if length(rows) > limit, do: {Enum.take(rows, limit), true}, else: {rows, false}
 
-    rows = Enum.map(rows, fn row -> Enum.map(row, &value/1) end)
-    base = %{columns: columns || [], rows: rows, row_count: length(rows)}
-    if truncated?, do: Map.put(base, :truncated, true), else: base
+    rows = Enum.map(rows, fn [json] -> row(json) end)
+    cut = Enum.count(rows, &match?({:cut, _}, &1))
+    rows = Enum.map(rows, fn {_whole_or_cut, values} -> values end)
+
+    %{columns: columns, rows: rows, row_count: length(rows)}
+    |> then(&if(truncated?, do: Map.put(&1, :truncated, true), else: &1))
+    |> then(&if(cut > 0, do: Map.put(&1, :rows_cut, cut), else: &1))
+  end
+
+  # Fractional numbers decode as Decimal, so value/1 returns them as exact strings.
+  defp row(json) do
+    case Jason.decode(json, floats: :decimals, objects: :ordered_objects) do
+      {:ok, %Jason.OrderedObject{values: values}} ->
+        {:whole, Enum.map(values, fn {_name, value} -> value(value) end)}
+
+      _cut ->
+        {:cut, [json <> "…"]}
+    end
   end
 
   @doc false
-  # A database value as JSON can hold it: Decimal as a string, dates and times as ISO 8601,
-  # a 16-byte binary that is not text as a hyphenated uuid, and anything else Jason cannot
-  # encode (an interval, non-UTF-8 bytes, a point) as inspect/1.
+  # A decoded JSON value as the tool returns it: an object as a map, and a number with a
+  # fraction or an exponent (decoded as Decimal) as its exact decimal string.
   @spec value(term()) :: term()
   def value(%Decimal{} = decimal),
     do: decimal |> Decimal.normalize() |> Decimal.to_string(:normal)
 
-  def value(%DateTime{} = value), do: DateTime.to_iso8601(value)
-  def value(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
-  def value(%Date{} = value), do: Date.to_iso8601(value)
-  def value(%Time{} = value), do: Time.to_iso8601(value)
-  def value(%{__struct__: _} = other), do: inspect(other)
-  def value(map) when is_map(map), do: Map.new(map, fn {k, v} -> {key(k), value(v)} end)
+  def value(%Jason.OrderedObject{values: values}),
+    do: Map.new(values, fn {name, value} -> {name, value(value)} end)
+
+  def value(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, value(v)} end)
   def value(list) when is_list(list), do: Enum.map(list, &value/1)
-
-  def value(binary) when is_binary(binary) do
-    cond do
-      String.valid?(binary) -> binary
-      byte_size(binary) == 16 -> uuid(binary)
-      true -> inspect(binary)
-    end
-  end
-
-  def value(other) when is_number(other) or is_boolean(other) or is_nil(other), do: other
-  def value(other) when is_atom(other), do: Atom.to_string(other)
-  def value(other), do: inspect(other)
-
-  defp key(key) when is_binary(key), do: key
-  defp key(key), do: inspect(key)
-
-  defp uuid(<<a::binary-4, b::binary-2, c::binary-2, d::binary-2, e::binary-6>>) do
-    [a, b, c, d, e] |> Enum.map_join("-", &Base.encode16(&1, case: :lower))
-  end
+  def value(other), do: other
 
   ## The statement splitter
 
