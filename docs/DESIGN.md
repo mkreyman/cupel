@@ -57,8 +57,11 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    agent (Claude Code, Codex) over MCP: search traces, read one trace, total tokens and
    cost by model, and in release 2 build datasets from spans and compare experiments.
    It uses the dashboard's resolver and scopes, keeps no session, returns size-capped
-   summaries, and leaves message content out unless the host turns it on. It offers no
-   SQL tool, because raw SQL would bypass the scope filter.
+   summaries, and leaves message content out unless the host turns it on. Read-only SQL
+   exists only on a dev mount (`allow_dev` in `:dev`), where every viewer sees every
+   scope anyway, because on any other mount raw SQL would bypass the scope filter.
+   Agent guides load on demand (`load_guide`), and `mix cupel.gen.skill` writes them
+   as a Claude Code skill.
 
 ## Design principles
 

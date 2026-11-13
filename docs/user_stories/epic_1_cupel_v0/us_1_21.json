@@ -1,0 +1,52 @@
+{
+  "id": "US-1.21",
+  "title": "Dev-only MCP tools and a shipped agent skill: read-only SQL on a dev mount, guides on every mount",
+  "epic": {"id": "epic_1", "name": "Cupel v0 (traces, then evals)"},
+  "priority": "medium",
+  "phase": "release_1_traces",
+  "story": {"as_a": "developer of the host app working with a coding agent on my own machine", "i_want_to": "let the agent query Cupel's tables with read-only SQL on my dev server, and teach it how to use Cupel through a guide it can load", "so_that": "the agent can answer questions the fixed tools do not cover (which prompt grew, which retry doubled cost) without that power ever reaching a production mount"},
+  "rationale": "Arize Phoenix's MCP server offers read-only SQL over its telemetry and load_skill/load_skill_reference for agent instructions (arize.com/docs/phoenix, integrations/mcp, read 2026-11-12). US-1.19 left SQL out because raw SQL bypasses the scope filter. On a dev mount (allow_dev in :dev) every viewer already sees every scope, so SQL bypasses nothing there; production mounts never list it. A guide the agent loads on demand costs tokens only when it is read, unlike instructions in every tool description.",
+  "acceptance_criteria": [
+    {"id": "AC-1.21.1", "description": "On a `cupel_mcp` mount whose access came from `allow_dev: true` in `:dev` (`Cupel.Router.__options__/2`), `tools/list` adds `describe_tables` and `query_sql`; on any other mount they are not listed, and a `tools/call` of either returns `isError: true` with \"query_sql and describe_tables exist only on a dev mount.\""},
+    {"id": "AC-1.21.2", "description": "`describe_tables` returns, for every table whose name starts with `cupel_` in the instance's prefix, its columns (name, data type, nullable) and index definitions, read from `information_schema.columns` and `pg_indexes`."},
+    {"id": "AC-1.21.3", "description": "`query_sql` with `sql` runs it inside one transaction that first executes `SET TRANSACTION READ ONLY` and `SET LOCAL statement_timeout` to the instance's dashboard_query_timeout, then rolls back, so an INSERT, UPDATE, DELETE or DDL statement returns a tool error carrying Postgres's message and changes nothing."},
+    {"id": "AC-1.21.4", "description": "`query_sql` refuses, before touching the database, a `sql` holding more than one statement (a `;` outside quotes and comments that is not the last character) with \"Send one SQL statement at a time.\""},
+    {"id": "AC-1.21.5", "description": "`query_sql` returns `%{columns: [...], rows: [[...]], row_count: n}` with at most `limit` rows (default 100, maximum 500), JSON-encoding Decimal as a string, DateTime and NaiveDateTime as ISO 8601 and a 16-byte binary uuid as its hyphenated text, inside US-1.19's byte cap with `\"truncated\": true` when rows were cut; a Postgres error returns `isError: true` with its message and a timeout the dashboard's timeout text."},
+    {"id": "AC-1.21.6", "description": "`load_guide` with `topic` (\"traces\", \"evals\", or \"sql\" on a dev mount only) is listed on every mount and returns the markdown of `priv/cupel/guides/<topic>.md` shipped with the package; another topic returns a tool error listing the topics this mount offers."},
+    {"id": "AC-1.21.7", "description": "`mix cupel.gen.skill` writes `.claude/skills/cupel/SKILL.md` in the host project: frontmatter `name: cupel` and a description naming its triggers, then the three guides; it refuses to overwrite an existing file unless `--force` is given, printing the path either way."}
+  ],
+  "test_cases": [
+    {"id": "TC-1.21.1", "verifies": ["AC-1.21.1", "AC-1.21.6"], "name": "tool lists on a dev and a resolver mount (ConnCase)", "type": "integration", "preconditions": ["a test router with two mounts: `forward \"/dev-mcp\", Cupel.MCP.Plug, Cupel.Router.__options__([allow_dev: true], :dev)` (the macro would read Mix.env :test and refuse) and `cupel_mcp \"/mcp\", resolver: Cupel.Test.AllowAllResolver`"], "steps": ["tools/list on each", "tools/call query_sql on /mcp", "load_guide traces on /mcp, sql on /mcp, sql on /dev-mcp"], "expected_results": ["/dev-mcp lists describe_tables and query_sql; /mcp does not", "the dev-mount-only error", "traces markdown; a tool error naming traces and evals; sql markdown"]},
+    {"id": "TC-1.21.2", "verifies": ["AC-1.21.2", "AC-1.21.5"], "name": "describe_tables and a SELECT over seeded spans (DataCase)", "type": "integration", "preconditions": ["25 spans stored through Cupel.Test.Repo.insert_all of Cupel.Fixtures.trace/1, some with cost"], "steps": ["describe_tables", "query_sql \"select span_id, cost, started_at from cupel_spans order by started_at\" with limit 10", "query_sql \"select nope from cupel_spans\""], "expected_results": ["cupel_spans with its columns and indexes", "10 rows, row_count 10, truncated true, cost a string, started_at ISO 8601", "isError with Postgres's undefined-column message"]},
+    {"id": "TC-1.21.3", "verifies": ["AC-1.21.3", "AC-1.21.4"], "name": "writes and multiple statements are refused (DataCase)", "type": "integration", "preconditions": ["one stored span"], "steps": ["query_sql \"delete from cupel_spans\"", "query_sql \"select 1; select 2\"", "query_sql \"select ';' as x;\"", "query_sql \"select pg_sleep(10)\" with dashboard_query_timeout 50"], "expected_results": ["a read-only-transaction error; count of cupel_spans unchanged", "the one-statement text, with no query run", "one row with x = \";\"", "the timeout text"]},
+    {"id": "TC-1.21.4", "verifies": ["AC-1.21.7"], "name": "mix cupel.gen.skill in a temp project dir (unit)", "type": "unit", "preconditions": ["a tmp dir from ExUnit's @tag :tmp_dir, passed as the task's --root option"], "steps": ["run the task", "run it again", "run it with --force"], "expected_results": ["the file exists with name: cupel frontmatter and all three guide headings", "the refusal message and an unchanged file", "the file rewritten"]}
+  ],
+  "technical_notes": [
+    "Files: lib/cupel/mcp/tools/dev.ex (describe_tables, query_sql), lib/cupel/mcp/tools/guide.ex (load_guide), lib/mix/tasks/cupel.gen.skill.ex, priv/cupel/guides/traces.md, evals.md and sql.md. lib/cupel/mcp/tools.ex (provided by US-1.19) appends them; the dev tools only when the mount's options mark it a dev mount.",
+    "The dev flag comes from US-1.10's `Cupel.Router.__options__/2` (provided by US-1.10), which already decides `allow_dev` with the env read at the host router's compile time, so a release build (env :prod) can never list the SQL tools whatever the options say.",
+    "query_sql runs `repo.transaction(fn -> repo.query!(\"SET TRANSACTION READ ONLY\"); repo.query!(\"SET LOCAL statement_timeout = #{ms}\"); repo.query(sql, [], timeout: ms + 1_000) end)` and always ends with repo.rollback/1. The statement splitter is a small scanner over single quotes, double quotes, dollar quotes, -- and /* */ comments; it decides only whether a second statement exists.",
+    "The guides are documentation the agent reads: which tool answers which question, the cupel_* tables and what a span row holds, and two worked SQL examples (cost by model per day; the 10 largest prompts). sql.md exists only for dev mounts. The SKILL.md written by the mix task concatenates them, so Claude Code loads the same text without an MCP round trip.",
+    "No new dependency; the mix task uses File and Mix.shell (DESIGN.md § Dependencies)."
+  ],
+  "dependencies": [
+    "US-1.10",
+    "US-1.19"
+  ],
+  "non_goals": [
+    "SQL on a production mount, and any write over MCP besides add_span_to_dataset (US-1.20): not in v0.",
+    "A code-mode execute tool that runs agent-written code: it would be remote code execution inside the host; not planned.",
+    "Reading the host's own tables: describe_tables lists cupel_* tables only, and the guides describe only those (the read-only transaction is the guard, not a table filter)."
+  ],
+  "failure_modes": {"partition": "AC-1.21.5: a query that cannot reach the database returns a tool error with the dashboard's text, never an HTTP 500.", "state": "AC-1.21.3: every query_sql runs in a read-only transaction that is rolled back, so no tool in this story changes stored state; the guides are files shipped in priv.", "retry": "n/a: query_sql and describe_tables only read, inside a rolled-back transaction, so a retry changes nothing.", "slow": "AC-1.21.3: SET LOCAL statement_timeout makes Postgres cancel a slow query at dashboard_query_timeout, and AC-1.21.5 returns the timeout text.", "reach": "AC-1.21.1: the tools run in the request process of the dev server the agent's MCP client posts to; they are never listed on a mount compiled for :prod."},
+  "definition_of_done": [
+    "On the demo host (`mix dev`): Claude Code connected to /cupel/mcp lists describe_tables, query_sql and load_guide; query_sql \"select model, sum(cost) from cupel_spans group by model\" matches usage_summary; a DELETE is refused and the row count is unchanged.",
+    "`mix cupel.gen.skill` in the demo host writes .claude/skills/cupel/SKILL.md, and a new Claude Code session there lists the cupel skill."
+  ],
+  "defaults": [
+    "query_sql limit 100, maximum 500; the dev tools exist only on an allow_dev mount in :dev (owner may change).",
+    "load_guide is on every mount; its sql topic only on a dev mount (owner may change).",
+    "SKILL.md description: \"Cupel LLM traces and evals for this app: token use, cost, failing calls, datasets, experiments. Use when asked why an AI feature is slow, costly or wrong.\" (owner may change)."
+  ],
+  "expected_size": {"insertions": 380, "files": 7},
+  "estimated_tokens": 230000
+}

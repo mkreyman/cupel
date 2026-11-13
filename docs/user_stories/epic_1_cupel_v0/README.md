@@ -33,11 +33,12 @@ external APIs name the package and version (e.g. `opentelemetry 1.7.0, :otel_exp
 | 1.18 | Crash isolation: a fault in Cupel stops recording, never the host (release 1) | 1.1, 1.5, 1.6, 1.8, 1.9 |
 | 1.19 | MCP endpoint: `cupel_mcp/2`, trace and usage tools for coding agents (release 1) | 1.3, 1.10, 1.11 |
 | 1.20 | MCP eval tools: datasets from spans, experiment summaries, compare (release 2) | 1.13, 1.14, 1.17, 1.19 |
+| 1.21 | Dev-only MCP tools (read-only SQL, table description) and the agent guides and skill (release 1) | 1.10, 1.19 |
 
 Each story's `dependencies` field is the authority; this table mirrors it. No story waits on an
 event outside this epic.
 
-**Releases.** Release 1 (traces) is 1.1-1.12, 1.18 and 1.19 on `epic/cupel-r1`. Release 2 (evals) is
+**Releases.** Release 1 (traces) is 1.1-1.12, 1.18, 1.19 and 1.21 on `epic/cupel-r1`. Release 2 (evals) is
 1.13-1.17 and 1.20 on `epic/cupel-r2`, cut from master after release 1 merges.
 
 **Hub files**
@@ -54,7 +55,7 @@ event outside this epic.
 | `lib/cupel/backoff.ex` | 1.5 | 1.18 (the Guardian's restart delay) |
 | `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
 | `lib/cupel/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17, 1.19 (`cupel_mcp/2`) |
-| `lib/cupel/mcp/tools.ex` | 1.19 | 1.20 (the eval tools) |
+| `lib/cupel/mcp/tools.ex` | 1.19 | 1.20 (the eval tools), 1.21 (dev tools, `load_guide`) |
 | `lib/cupel/web/layout.ex` (navigation) | 1.10 | 1.16, 1.17 |
 | `dev.exs` (the demo host) | 1.10 | 1.11, 1.12, 1.14, 1.16, 1.17 (seed data) |
 | `config/test.exs` | 1.1 | 1.10 (`config :phoenix, :logger, false`) |
@@ -62,14 +63,14 @@ event outside this epic.
 
 ## Lanes
 
-From `scripts/lane_plan.py` over all 20 stories: serial 6.24M tokens, critical path 2.35M
+From `scripts/lane_plan.py` over all 21 stories: serial 6.47M tokens, critical path 2.35M
 (1.1, 1.2, 1.3, 1.13, 1.14, 1.17, 1.20), makespan 2.37M with 4 lanes. Release 2 is cut only after release 1
 merges, so the lanes are planned per release:
 
 | release | lane | stories, in order | waits on another lane for |
 |---|---|---|---|
 | 1 | A: store | 1.1, 1.2, 1.3, 1.5, 1.6, 1.8 | 1.5 on 1.4 |
-| 1 | B: redaction, retention, screens, MCP | 1.4, 1.9, 1.11, 1.12, 1.19 | 1.4 on 1.1; 1.9 on 1.2 and 1.3; 1.11 on 1.3 and 1.10 |
+| 1 | B: redaction, retention, screens, MCP | 1.4, 1.9, 1.11, 1.12, 1.19, 1.21 | 1.4 on 1.1; 1.9 on 1.2 and 1.3; 1.11 on 1.3 and 1.10 |
 | 1 | C: dashboard, OpenTelemetry, crash isolation | 1.10, 1.7, 1.18 | 1.10 on 1.1; 1.7 on 1.5; 1.18 on 1.6, 1.8 and 1.9 |
 | 2 | A: evals | 1.13, 1.14, 1.15 | none |
 | 2 | B: eval screens, MCP eval tools | 1.16, 1.17, 1.20 | 1.16 on 1.13; 1.17 on 1.14 |
@@ -115,7 +116,7 @@ How the lanes share one branch:
 | dashboard helpers (1.11, used by 1.12 and 1.16) | `Cupel.Web.Load` (`lib/cupel/web/load.ex`): `result(socket, store_result, opts \\ [])`, `opts[:timeout_message]` replacing the timeout flash; `Cupel.Web.Format` (`lib/cupel/web/format.ex`) |
 | element ids (shared) | `cupel-nav-traces`, `cupel-nav-datasets` (1.16), `cupel-nav-experiments` (1.17), `flash-error`, `cupel-span-panel` (1.12) |
 | router macro | `Cupel.Router.cupel_dashboard(path, opts)`, `Cupel.Router.cupel_mcp(path, opts)` (1.19) (`lib/cupel/router.ex`) |
-| MCP tools | `search_traces`, `get_trace`, `usage_summary` (1.19); `list_datasets`, `add_span_to_dataset`, `list_experiments`, `experiment_summary`, `compare_experiments` (1.20) |
+| MCP tools | `search_traces`, `get_trace`, `usage_summary` (1.19); `list_datasets`, `add_span_to_dataset`, `list_experiments`, `experiment_summary`, `compare_experiments` (1.20); `load_guide` on every mount, `describe_tables` and `query_sql` on a dev mount only (1.21) |
 | resolver | `Cupel.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Cupel.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/cupel/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
