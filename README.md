@@ -1,9 +1,9 @@
-# Sightline
+# Cupel
 
 LLM tracing and evaluation for Elixir and Phoenix applications, stored in your own
 Postgres and viewed in a LiveView dashboard mounted in your own router.
 
-Sightline records each LLM call, tool call and agent step as a span, keeps it in
+Cupel records each LLM call, tool call and agent step as a span, keeps it in
 the host application's database (with redaction applied before anything is
 written), and lets you turn real traces into datasets and run experiments over
 them with scorers.
