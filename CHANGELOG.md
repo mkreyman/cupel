@@ -16,7 +16,7 @@ All notable changes to this project are documented in this file. The format foll
   and `mix dev` runs a demo host on port 4040 (US-1.10).
 - `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
   its own migration, creating `cupel_spans` and its indexes; the installed version is the
-  table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
+  table comment (`Cupel.Migration.migrated_version!/2`). `Cupel.Span` and `Span.to_row/1`,
   the one check that turns a span map into a row (US-1.2).
 - `Cupel.Redactor` behaviour, the `:redactors` option and the built-in redactors
   `Cupel.Redactor.DropKeys`, `Cupel.Redactor.Mask` and `Cupel.Redactor.HashContent`; a
@@ -304,7 +304,7 @@ All notable changes to this project are documented in this file. The format foll
 - Adding a span to a new dataset by name, on the dashboard or over MCP, creates the dataset
   and copies the span in one transaction, so a span or root pruned meanwhile leaves no
   empty dataset (gap analysis, G16).
-- `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
+- `plug` is declared as a dependency (`~> 1.15`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
 - `Cupel.Redactor.Mask` fails closed when a pattern hits PCRE's match or recursion limit:
   it raises `Cupel.Redactor.Mask.MatchLimitError`, so the span is dropped as
@@ -334,3 +334,31 @@ All notable changes to this project are documented in this file. The format foll
   non-JSON output), never its values; a string reason or an exception's own message is
   kept, cut to 1 KB. The judge's raised-error text is built the same way
   (hardening, #11 item 2).
+- The pruner works through a backlog at most 10 batches (50,000 rows) per run and, when rows
+  may be left, runs again 5 s later instead of after `prune_interval`; `Cupel.Pruner.prune/2`
+  takes `:max_batches` and returns `more: true` when it stopped there (hardening, #11 item 34)
+- The pruner deletes through `Cupel.Store.guard/1`: a process with no sandbox connection, a
+  repo that is not started or a database failure is `{:error, :unavailable | :timeout}` in
+  the `[:cupel, :pruner, :run]` event, never a crash (hardening, #11 item 35)
+- The pruner reads the instance's `:now` clock (hardening, #11 item 36)
+- The pruner's deletes pass `log: false` and `telemetry_options: [cupel: true]`, so they are
+  not logged as host queries (hardening, #11 item 6)
+- `Cupel.Migration` and the `:prefix` option accept only a plain schema name matching
+  `^[A-Za-z_][A-Za-z0-9_]{0,62}$`, refused with `ArgumentError` before any SQL runs
+  (hardening, #11 item 37)
+- `Cupel.Migration.migrated_version/2` is renamed `migrated_version!/2`, since it raises when
+  its query fails (hardening, #11 item 38)
+- README and DESIGN.md state the PostgreSQL 12 floor (the pruner's `MATERIALIZED` CTE)
+  (hardening, #11 item 40)
+- Cupel installs on Elixir 1.17 / OTP 26 and later, with `ecto_sql ~> 3.12`,
+  `postgrex ~> 0.19`, `plug ~> 1.15`, `jason ~> 1.4`, `decimal ~> 2.0 or ~> 3.0` and
+  `telemetry ~> 1.0`, each the lowest version the suite passes at (hardening, #11 item 41)
+- CI runs the suite on Elixir 1.20 / OTP 28 with Postgres 16 and on Elixir 1.17 / OTP 26
+  with Postgres 12, the latter once more with every runtime dependency at its floor
+  (`CUPEL_LOWEST_DEPS=1`) (hardening, #11 item 42)
+- Every GitHub Action in CI is pinned to a full commit SHA, its release tag in a comment
+  (hardening, #11 item 43)
+- The README installs `{:cupel, "~> 0.1"}` from Hex and states the release status
+  (hardening, #11 item 44)
+- `SECURITY.md`: report a vulnerability privately through the repository's Security tab;
+  0.1.x is supported (hardening, #11 item 45)

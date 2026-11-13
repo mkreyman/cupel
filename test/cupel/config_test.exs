@@ -46,12 +46,29 @@ defmodule Cupel.ConfigTest do
     end
 
     test "refuses a value of the wrong type" do
-      assert_raise ArgumentError, "Cupel option :prefix must be a string, got: 1", fn ->
-        Config.validate!(repo: Cupel.Test.Repo, prefix: 1)
-      end
+      assert_raise ArgumentError,
+                   "Cupel option :prefix must be a schema name matching " <>
+                     "^[A-Za-z_][A-Za-z0-9_]{0,62}$, got: 1",
+                   fn ->
+                     Config.validate!(repo: Cupel.Test.Repo, prefix: 1)
+                   end
 
       assert_raise ArgumentError, "Cupel option :repo must be a module, got: \"Repo\"", fn ->
         Config.validate!(repo: "Repo")
+      end
+    end
+
+    # Hardening #11 item 37: the prefix names a Postgres schema, so it must be a plain
+    # identifier, as Cupel.Migration requires.
+    test "refuses a :prefix that is not a plain identifier" do
+      for bad <- ["a$$b", ~s(a"b), "a b", "1abc", "a-b", "", String.duplicate("a", 64)] do
+        assert_raise ArgumentError, ~r/:prefix must be a schema name matching/, fn ->
+          Config.validate!(repo: Cupel.Test.Repo, prefix: bad)
+        end
+      end
+
+      for good <- ["public", "_cupel", "Tenant_9", String.duplicate("a", 63)] do
+        assert %Config{prefix: ^good} = Config.validate!(repo: Cupel.Test.Repo, prefix: good)
       end
     end
 

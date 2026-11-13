@@ -41,6 +41,8 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    database. The redactors have no time limit (see Failure design).
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
    the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
+   PostgreSQL 12 is the floor: the pruner's delete uses a `MATERIALIZED` CTE, which 12
+   introduced. CI runs the suite on 12 and 16.
 5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
    ships no prices, because a bundled list goes stale.
 6. **Retention.** A pruner process deletes spans older than the configured age in
@@ -89,6 +91,14 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 | `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Cupel's own events |
 | `opentelemetry_api` | optional | 1.5.0 | 2025-10-17 | 3.0M | the exporter only |
 | `opentelemetry` | optional | 1.7.0 | 2025-10-17 | 2.8M | the exporter's behaviour; the repo released `opentelemetry_exporter` 1.11.0 on 2026-09-16, so the project is active and the API is stable by design |
+
+The requirements in `mix.exs` state the lowest version each runtime dependency is tested
+at, not the latest: `ecto_sql ~> 3.12` (the first whose Ecto leaves the query prefix off a
+CTE name, which the pruner needs), `postgrex ~> 0.19`, `plug ~> 1.15`, `jason ~> 1.4`,
+`decimal ~> 2.0 or ~> 3.0` and `telemetry ~> 1.0`, on Elixir 1.17 and OTP 26 or later.
+CI's lowest-deps job resolves each at exactly its floor. Several of those floor versions
+have published advisories fixed in later releases (`mix hex.audit` names them); none is in
+code Cupel calls on untrusted input, and a host's own lock decides what it runs.
 
 Considered and dropped, because Cupel can do the job in a few dozen lines of its own:
 
