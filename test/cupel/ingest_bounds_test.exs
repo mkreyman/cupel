@@ -15,6 +15,8 @@ defmodule Cupel.IngestBoundsTest.PoisonRepo do
   @spec insert_all(module(), [map()], keyword()) :: {non_neg_integer(), nil}
   def insert_all(schema, rows, opts) do
     {code, opts} = Keyword.pop(opts, :poison_code)
+    {notify, opts} = Keyword.pop(opts, :notify)
+    if notify, do: send(notify, {:insert_all, length(rows)})
 
     cond do
       Enum.any?(rows, &(&1.name == "poison")) -> raise refusal(code)
@@ -146,6 +148,29 @@ defmodule Cupel.IngestBoundsTest do
       assert Repo.aggregate(Span, :count) == 8
     end
 
+    # Hardening #12 review 3: a refused chunk is bisected, so one bad row among n costs
+    # O(log n) round trips, not n, and fits the writer's insert deadline.
+    test "one refused row among 1,000 costs about 2 log2(n) round trips, not n" do
+      cfg = config(repo: Cupel.IngestBoundsTest.PoisonRepo)
+      good = for i <- 1..999, do: span(%{name: "ok-#{i}"})
+      spans = List.insert_at(good, 500, span(%{name: "poison"}))
+
+      assert Store.insert_all(spans, config: cfg, poison_code: "22003", notify: self()) ==
+               {:ok, %{inserted: 999, invalid: 1}}
+
+      calls = round_trips(0)
+      assert calls <= 2 * 10 + 1, "#{calls} round trips"
+      assert Repo.aggregate(Span, :count) == 999
+    end
+
+    test "every row refused is counted invalid, each alone" do
+      cfg = config(repo: Cupel.IngestBoundsTest.PoisonRepo)
+      spans = for _ <- 1..5, do: span(%{name: "poison"})
+
+      assert Store.insert_all(spans, config: cfg, poison_code: "23514") ==
+               {:ok, %{inserted: 0, invalid: 5}}
+    end
+
     test "an encode error is retried row by row" do
       cfg = config(repo: Cupel.IngestBoundsTest.PoisonRepo)
       spans = [span(%{name: "poison"}), span(%{name: "ok"})]
@@ -170,6 +195,14 @@ defmodule Cupel.IngestBoundsTest do
 
       assert Store.insert_all(spans, config: cfg, poison_code: "22003") ==
                {:error, :unavailable}
+    end
+  end
+
+  defp round_trips(acc) do
+    receive do
+      {:insert_all, _rows} -> round_trips(acc + 1)
+    after
+      0 -> acc
     end
   end
 end

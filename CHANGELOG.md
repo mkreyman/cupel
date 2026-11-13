@@ -367,8 +367,8 @@ All notable changes to this project are documented in this file. The format foll
   digits, a `started_at` outside years 1 to 9999 or in another calendar, an id over 128
   bytes, a scope over 1 KB and a name, model or provider over 2 KB, and rounds `cost` to
   its column's 10 places; a chunk Postgres still refuses with a data error (SQLSTATE class
-  22, 23 or 54) or that cannot be encoded is written row by row, the refused rows counted
-  `invalid` (hardening, #11 item 8).
+  22, 23 or 54) or that cannot be encoded is split until the refused rows stand alone, the
+  refused rows counted `invalid` (hardening, #11 item 8).
 - The caller of `Cupel.Writer.enqueue/2` bounds each field (`max_field_bytes`), sized with
   `:erlang.external_size/1` instead of `inspect/2`, so the one writer no longer spends its
   time on it; the overload gate counts the bytes sent to the writer and not yet taken in on
@@ -382,7 +382,7 @@ All notable changes to this project are documented in this file. The format foll
   by the model); `scope` is not cut, so two long scopes never merge into one tenant, and
   `Span.to_row/1` refuses one over 1 KB (hardening, #11 item 5).
 - `max_writer_bytes` defaults to 32 MiB instead of 256 MiB; an instance holds at most about
-  twice that (buffer and mailbox), sized in DESIGN.md's failure design (hardening, #11
+  twice that (buffer with the batch in flight, and mailbox), sized in DESIGN.md's failure design (hardening, #11
   item 12).
 - `Cupel.Config` refuses an Ecto repo whose adapter is not `Ecto.Adapters.Postgres`
   (hardening, #11 item 15).
@@ -478,3 +478,17 @@ All notable changes to this project are documented in this file. The format foll
 - `query_sql` no longer allows `repeat`, `lpad`, `rpad` or `array_fill`, and refuses a
   statement whose plan is over 262,144 bytes inside PostgreSQL, so a constant the planner
   folds never reaches the app's node whole (hardening, #11 item 28).
+- A batch holding a row Postgres refuses can no longer stall the writer on a slow
+  database: the refused chunk is split in halves down to the refused rows (one bad row
+  among n costs about 2 log2(n) round trips instead of n), and an insert that times out is
+  retried with half as many spans, the size doubling back after each success
+  (hardening, #12 review 3).
+- The writer's byte gate adds a span's bytes and then checks the sum, giving them back on
+  overflow, so callers enqueueing at once can no longer pass `max_writer_bytes` together
+  (hardening, #12 review 4).
+- The OpenTelemetry exporter stores a span as a root when its parent is in the same batch
+  but cannot be mapped, so the trace is still listed; the moduledoc says that a parent the
+  writer drops later still leaves its children off the list (hardening, #12 review 5).
+- The batch the writer is inserting counts against `max_writer_bytes` with its buffer, so
+  an instance holds at most about twice `max_writer_bytes` during an outage, as documented,
+  instead of three times (hardening, #12 review 13).

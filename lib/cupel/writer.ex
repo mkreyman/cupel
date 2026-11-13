@@ -15,12 +15,14 @@ defmodule Cupel.Writer do
   # the caller drops a span when the writer's mailbox is past max_queue messages, or when
   # the bytes sent and not yet taken in (config.writer_bytes, a :counters ref the caller
   # adds to and the writer subtracts from on receipt) would pass max_writer_bytes; the
-  # buffer drops its oldest spans past writer_buffer_size spans or max_writer_bytes bytes;
-  # and an insert that does not answer within writer_insert_timeout_ms is killed and counted
-  # as a failure. A writer that starts sets the counter to zero: what a dead writer's
-  # mailbox held is gone. A span sent while the old writer died and counted after the reset
-  # is subtracted once too often, so the count can sit below the truth by such spans until
-  # the next restart; it never sits above it for longer than a restart. Failures
+  # buffer drops its oldest spans past writer_buffer_size spans, or when it and the batch in
+  # flight together pass max_writer_bytes bytes; and an insert that does not answer within
+  # writer_insert_timeout_ms is killed and counted as a failure, its batch retried with half
+  # as many spans (the size doubles back after each success). A writer that starts sets the
+  # counter to zero: what a dead writer's mailbox held is gone. A span sent while the old
+  # writer died and counted after the reset is subtracted once too often, so the count can
+  # sit below the truth by such spans until the next restart; it never sits above it for
+  # longer than a restart. Failures
   # back off through Cupel.Backoff with jitter, each one emitting [:cupel, :writer,
   # :insert_error]; a retried batch is the same, already redacted spans, and
   # Store.insert_all/2 is ON CONFLICT DO NOTHING, so a batch whose first attempt did commit
@@ -142,20 +144,31 @@ defmodule Cupel.Writer do
       size > max_span_bytes or size > max_writer_bytes ->
         dropped(server, instance, 1, :too_large)
 
-      pending(config) + size > max_writer_bytes ->
-        dropped(server, instance, 1, :overloaded)
+      reserve(config, size, max_writer_bytes) ->
+        GenServer.cast(server, {:span, span, size})
 
       true ->
-        add_pending(config, size)
-        GenServer.cast(server, {:span, span, size})
+        dropped(server, instance, 1, :overloaded)
     end
   end
 
-  defp pending(%Config{writer_bytes: nil}), do: 0
-  defp pending(%Config{writer_bytes: counter}), do: :counters.get(counter, 1)
+  # Adds the span's bytes first and checks the sum after, giving them back on overflow, so
+  # callers running at once cannot all pass on one reading (hardening #12 review 4). The
+  # counter is sequentially consistent (no :write_concurrency, Cupel.Config), so the last
+  # caller to keep its bytes saw every earlier keeper's: what is sent and not yet taken in
+  # never passes max_writer_bytes. Two callers can both give back when only one had to.
+  defp reserve(%Config{writer_bytes: nil}, _size, _max), do: true
 
-  defp add_pending(%Config{writer_bytes: nil}, _size), do: :ok
-  defp add_pending(%Config{writer_bytes: counter}, size), do: :counters.add(counter, 1, size)
+  defp reserve(%Config{writer_bytes: counter}, size, max) do
+    :counters.add(counter, 1, size)
+
+    if :counters.get(counter, 1) > max do
+      :counters.sub(counter, 1, size)
+      false
+    else
+      true
+    end
+  end
 
   defp config(instance, opts) do
     case Keyword.get(opts, :config) do
@@ -214,6 +227,12 @@ defmodule Cupel.Writer do
        len: 0,
        bytes: 0,
        in_flight: nil,
+       # The bytes of the batch in flight, counted against max_writer_bytes with the buffer's
+       # (hardening #12 review 13).
+       in_flight_bytes: 0,
+       # The most spans the next insert sends: halved by an insert that timed out, doubled
+       # by one that succeeded, between 1 and writer_batch_size (hardening #12 review 3).
+       batch_limit: config.writer_batch_size,
        failures: 0,
        backoff_ms: nil,
        retry_ref: nil,
@@ -337,8 +356,9 @@ defmodule Cupel.Writer do
 
   ## Buffer
 
-  # Drops the oldest spans while the buffer is past writer_buffer_size spans or
-  # max_writer_bytes bytes, and reports them as one :buffer_full event.
+  # Drops the oldest spans while the buffer is past writer_buffer_size spans, or the buffer
+  # and the batch in flight together are past max_writer_bytes bytes, and reports them as
+  # one :buffer_full event. The batch in flight is never dropped.
   defp trim(state) do
     case drop_oldest(state, 0) do
       {state, 0} ->
@@ -351,7 +371,9 @@ defmodule Cupel.Writer do
   end
 
   defp drop_oldest(%{config: config} = state, dropped)
-       when state.len > config.writer_buffer_size or state.bytes > config.max_writer_bytes do
+       when state.len > 0 and
+              (state.len > config.writer_buffer_size or
+                 state.bytes + state.in_flight_bytes > config.max_writer_bytes) do
     {{:value, {_span, size}}, queue} = :queue.out(state.queue)
 
     drop_oldest(
@@ -371,7 +393,7 @@ defmodule Cupel.Writer do
   defp schedule_tick_if(state, _), do: state
 
   defp maybe_send_full(state) do
-    if state.len >= state.config.writer_batch_size, do: attempt(state), else: state
+    if state.len >= state.batch_limit, do: attempt(state), else: state
   end
 
   # Starts an insert unless one is in flight, a backoff is running or nothing is buffered.
@@ -383,7 +405,7 @@ defmodule Cupel.Writer do
   # After an attempt settles: the next full batch at once, else a tick for what is left.
   defp next(%{in_flight: nil, retry_ref: nil} = state) do
     cond do
-      state.len >= state.config.writer_batch_size -> start_insert(state)
+      state.len >= state.batch_limit -> start_insert(state)
       state.len > 0 -> schedule_tick_if(state, true)
       true -> state
     end
@@ -394,11 +416,18 @@ defmodule Cupel.Writer do
   ## Inserts
 
   defp start_insert(state) do
-    count = min(state.len, state.config.writer_batch_size)
+    count = min(state.len, state.batch_limit)
     {batch, rest} = :queue.split(count, state.queue)
     batch = :queue.to_list(batch)
     sent = batch |> Enum.map(&elem(&1, 1)) |> Enum.sum()
-    state = %{state | queue: rest, len: state.len - count, bytes: state.bytes - sent}
+
+    state = %{
+      state
+      | queue: rest,
+        len: state.len - count,
+        bytes: state.bytes - sent,
+        in_flight_bytes: sent
+    }
 
     case spawn_insert(state, batch) do
       {:ok, task} ->
@@ -451,7 +480,14 @@ defmodule Cupel.Writer do
           metadata(state)
         )
 
-        %{state | in_flight: nil, failures: 0, backoff_ms: nil}
+        %{
+          state
+          | in_flight: nil,
+            in_flight_bytes: 0,
+            failures: 0,
+            backoff_ms: nil,
+            batch_limit: min(state.batch_limit * 2, state.config.writer_batch_size)
+        }
 
       failure ->
         failures = state.failures + 1
@@ -464,6 +500,8 @@ defmodule Cupel.Writer do
         %{
           state
           | in_flight: nil,
+            in_flight_bytes: 0,
+            batch_limit: batch_limit_after(failure, in_flight.count, state.batch_limit),
             queue: :queue.join(:queue.from_list(in_flight.batch), state.queue),
             len: state.len + in_flight.count,
             bytes: state.bytes + (in_flight.batch |> Enum.map(&elem(&1, 1)) |> Enum.sum()),
@@ -474,6 +512,14 @@ defmodule Cupel.Writer do
         |> trim()
     end
   end
+
+  # An insert that outlived writer_insert_timeout_ms is retried with half as many spans, so a
+  # batch that one insert cannot finish in time (a slow database, or a refused row's
+  # bisection over a slow link, Cupel.Store.insert_all/2) never repeats unchanged: the
+  # writer gets through whenever a single-span insert fits the deadline. Other failures
+  # (the database down) keep the size.
+  defp batch_limit_after({:error, :timeout}, count, _limit), do: max(div(count, 2), 1)
+  defp batch_limit_after(_failure, _count, limit), do: limit
 
   defp kill(state, task) do
     Process.demonitor(task.ref, [:flush])

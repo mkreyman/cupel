@@ -33,8 +33,10 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
      produce, and maps the GenAI semantic conventions and OpenInference attributes onto
      the span record. It runs as an additional span processor beside the host's own
      exporter, stores by default only LLM spans (and the request spans above them in the
-     same batch; a stored span whose parent is in no stored batch becomes a root), never
-     Cupel's own queries, and compiles only when the host has `:opentelemetry`.
+     same batch; a stored span whose parent is not stored in its own batch becomes a
+     root, so an LLM parent that ends in a later batch gives its trace more than one
+     root), never Cupel's own queries, and compiles only when the host has
+     `:opentelemetry`.
 2. **Redaction.** A `Cupel.Redactor` behaviour runs on every span before it is
    written. Built-ins drop keys, mask by regex, and replace message content with a
    hash. A host that handles PHI configures it; with none configured Cupel stores
@@ -165,18 +167,22 @@ root span is the one with no parent.
 - **Memory.** The calling process redacts each span and bounds its fields
   (`max_field_bytes`, default 64 KiB; name, model and provider 1 KiB), then drops it when
   it is still over `max_span_bytes` (default 1 MiB). The writer's buffer holds at most
-  `writer_buffer_size` spans and `max_writer_bytes` bytes (default 32 MiB), and the spans
-  sent to it but not yet taken in are bounded by the same byte count, all measured with
+  `writer_buffer_size` spans, and the buffer and the batch being inserted together at most
+  `max_writer_bytes` bytes (default 32 MiB); the spans sent to the writer but not yet taken
+  in are bounded by the same byte count, all measured with
   `:erlang.external_size/1` so large prompts held off-heap count. An instance therefore
   holds about twice `max_writer_bytes` at worst during an outage: size it to a few percent
   of the node's memory (64 MiB on a 512 MB machine at the default).
 - **Poison rows.** A span the database refuses (an index row too large, jsonb too deep, a
   value out of range) is refused by `Cupel.Span.to_row/1` before the insert; one that
-  still reaches Postgres and fails with a data error is written again row by row, and the
-  refused rows are counted `invalid` in `[:cupel, :writer, :flush]`. No row is retried
+  still reaches Postgres and fails with a data error has its chunk split in halves until
+  the refused rows stand alone (about 2 log2(n) round trips for one bad row among n), and
+  the refused rows are counted `invalid` in `[:cupel, :writer, :flush]`. No row is retried
   forever.
 - **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
-  buffer, which is bounded. Dashboard queries are paginated and indexed on
+  buffer, which is bounded. A batch that times out is retried with half as many spans,
+  and the size doubles back after each success, so a batch one insert cannot finish in
+  time never repeats unchanged. Dashboard queries are paginated and indexed on
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
   lookups by trace, and `(kind, started_at)` the usage screen's LLM spans. The eval tables
   index every foreign key's lookup: `(dataset_id, id)` on examples, the unique

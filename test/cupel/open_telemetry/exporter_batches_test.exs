@@ -127,5 +127,34 @@ if Code.ensure_loaded?(:otel_exporter) do
       assert spans["chat"].parent_span_id == hex(id(root), 16)
       refute Map.has_key?(spans["chat"].attributes, "cupel.parent_span_id")
     end
+
+    # Hardening #12 review 5: a parent in the batch that cannot be mapped is not stored, so
+    # its child becomes a root, as for a parent missing from the batch.
+    for keep_all <- [false, true] do
+      test "a parent that fails to map leaves its child a root (keep_all: #{keep_all})",
+           %{cfg: cfg, sink: sink} do
+        trace_id = if unquote(keep_all), do: 16, else: 15
+
+        agent =
+          record(
+            name: "agent",
+            trace_id: trace_id,
+            attributes: %{
+              "openinference.span.kind" => "AGENT",
+              "gen_ai.usage.input_tokens" => "12.5"
+            }
+          )
+
+        chat = chat(trace_id, agent)
+        {:ok, state} = Exporter.init(%{sink: sink, keep_all: unquote(keep_all)})
+        assert Exporter.export(:traces, table([agent, chat]), @resource, state) == :ok
+        assert_received {:stored, {:ok, %{invalid: 0}}}
+        refute_received {:stored, _}
+
+        assert roots(cfg) == ["chat"]
+        stored = trace_spans(trace_id, cfg)["chat"]
+        assert stored.attributes["cupel.parent_span_id"] == hex(id(agent), 16)
+      end
+    end
   end
 end

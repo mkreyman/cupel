@@ -49,6 +49,12 @@ if Code.ensure_loaded?(:otel_exporter) do
     leaves them with scope `nil`, seen only by a viewer of every scope. `keep_all: true`
     stores every parent and keeps every link.
 
+    A parent in the batch that cannot be mapped (see below) is not stored, so its children
+    are stored as roots too, with or without `keep_all`. A parent the writer drops after the
+    sink took it (`:too_large`, `:redactor_error`, `:overloaded`, `:buffer_full`) is not
+    known here: its children keep its id as `parent_span_id`, are not roots, and their trace
+    is not listed.
+
     With `keep_all: true` every record is stored except queries on Cupel's own tables (a
     record whose name contains `:cupel_` or whose `db.sql.table`, `db.collection.name` or
     `source` attribute starts with `cupel_`, as `opentelemetry_ecto` tags them), so Cupel's
@@ -297,8 +303,9 @@ if Code.ensure_loaded?(:otel_exporter) do
     @spec export(:traces | :logs | :metrics, :ets.tab(), term(), state()) :: :ok
     def export(:traces, tab, _resource, state) do
       records = tab |> :ets.tab2list() |> kept(state)
-      stored = stored_ids(records, state)
-      Enum.each(records, &export_record(&1, stored, state))
+      mapped = Enum.flat_map(records, &map_record(&1, state))
+      stored = stored_ids(records, mapped, state)
+      Enum.each(mapped, &export_record(&1, stored, state))
     rescue
       exception -> report(state, :error, exception, nil)
     catch
@@ -426,16 +433,37 @@ if Code.ensure_loaded?(:otel_exporter) do
       _ -> nil
     end
 
-    # The span ids this batch stores, or :all with keep_all, where a parent missing from the
-    # batch is stored when its own batch is exported.
-    defp stored_ids(_records, %{keep_all: true}), do: :all
-    defp stored_ids(records, _state), do: MapSet.new(records, &safe_span_id/1)
+    # The span ids this batch stores: the records that mapped (hardening #12 review 5), so a
+    # parent in the batch that fails to map does not keep its child off the trace list. With
+    # keep_all, {:all_but, failed}: a parent missing from the batch is stored when its own
+    # batch is exported, and only one of this batch that failed to map is not.
+    defp stored_ids(records, mapped, %{keep_all: true}) do
+      ok = mapped_ids(mapped)
+      {:all_but, records |> MapSet.new(&safe_span_id/1) |> MapSet.difference(ok)}
+    end
+
+    defp stored_ids(_records, mapped, _state), do: mapped_ids(mapped)
+
+    defp mapped_ids(mapped), do: MapSet.new(mapped, fn {record, _} -> safe_span_id(record) end)
 
     ## Export
 
-    defp export_record(record, stored, state) do
-      record
-      |> to_span_map(state.scope_attribute)
+    # [{record, span_map}], or [] for a record that cannot be mapped, reported.
+    defp map_record(record, state) do
+      [{record, to_span_map(record, state.scope_attribute)}]
+    rescue
+      exception -> report_record(state, :error, exception, record)
+    catch
+      kind, reason -> report_record(state, kind, reason, record)
+    end
+
+    defp report_record(state, kind, reason, record) do
+      report(state, kind, reason, record_name(record))
+      []
+    end
+
+    defp export_record({record, span_map}, stored, state) do
+      span_map
       |> unlink(record, stored)
       |> state.sink.()
 
@@ -447,21 +475,29 @@ if Code.ensure_loaded?(:otel_exporter) do
     end
 
     # By default a parent that is not in this batch is never stored: it ends later and, the
-    # batch holding its LLM descendants already gone, is filtered as a host span. The span is
-    # stored as a root, so its trace is listed, and keeps the parent's id as an attribute.
+    # batch holding its LLM descendants already gone, is filtered as a host span. Nor is one
+    # in this batch that failed to map. The span is stored as a root, so its trace is listed,
+    # and keeps the parent's id as an attribute.
     defp unlink(%{parent_span_id: nil} = span_map, _record, _stored), do: span_map
-    defp unlink(span_map, _record, :all), do: span_map
+
+    defp unlink(span_map, record, {:all_but, failed}) do
+      if MapSet.member?(failed, span(record, :parent_span_id)),
+        do: as_root(span_map),
+        else: span_map
+    end
 
     defp unlink(span_map, record, stored) do
-      if MapSet.member?(stored, span(record, :parent_span_id)) do
+      if MapSet.member?(stored, span(record, :parent_span_id)),
+        do: span_map,
+        else: as_root(span_map)
+    end
+
+    defp as_root(span_map) do
+      %{
         span_map
-      else
-        %{
-          span_map
-          | parent_span_id: nil,
-            attributes: Map.put(span_map.attributes, @parent_key, span_map.parent_span_id)
-        }
-      end
+        | parent_span_id: nil,
+          attributes: Map.put(span_map.attributes, @parent_key, span_map.parent_span_id)
+      }
     end
 
     defp report(state, kind, reason, span_name) do
