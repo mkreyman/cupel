@@ -17,3 +17,7 @@ All notable changes to this project are documented in this file. The format foll
   `Cupel.Redactor.DropKeys`, `Cupel.Redactor.Mask` and `Cupel.Redactor.HashContent`; a
   failing redactor fails the span instead of letting it through unredacted, and an instance
   started with no redactor logs one warning (US-1.4).
+- `Cupel.Store`: idempotent chunked `insert_all/2`, paginated `list_traces/1` and
+  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`; a viewer's
+  `:scopes` restrict every read, and database failures return `{:error, :timeout}` or
+  `{:error, :unavailable}` instead of raising (US-1.3).
