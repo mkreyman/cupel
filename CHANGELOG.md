@@ -327,3 +327,6 @@ All notable changes to this project are documented in this file. The format foll
   `@disable_migration_lock true`. Without them it builds on an empty table and raises
   naming the attributes when the table holds rows; an index a failed concurrent build left
   invalid is rebuilt (hardening, #11 item 39)
+- A dashboard session whose access decision was made more than 300 s in this node's future
+  is no longer fresh, so a node with a fast clock cannot mint a session that outlives the
+  max age by its skew (hardening, #11 item 24)

@@ -37,6 +37,9 @@ defmodule Cupel.Web.Auth do
   @type origin :: {String.t(), String.t(), :inet.port_number()}
 
   @type reason :: nil | :no_resolver | :refused | :not_started
+
+  # Seconds a session's issue time may be ahead of this node's clock and still be fresh.
+  @max_clock_skew 300
   @type access :: %{required(String.t()) => boolean() | reason() | :all | [String.t()]}
 
   @messages %{
@@ -197,8 +200,10 @@ defmodule Cupel.Web.Auth do
   @doc """
   Whether the access decision in a LiveView `session` is younger than its max age. A
   session without an issue time, a max age or a clock (signed before they existed) is not.
-  A decision from a clock ahead of this node's counts as fresh, so nodes whose clocks
-  differ by a little never reload each other's sessions in a loop.
+  A decision from a clock up to 300 s ahead of this node's counts as fresh, so nodes whose
+  clocks differ by a little never reload each other's sessions in a loop; one further
+  ahead does not, so a node whose clock runs hours fast cannot mint a session that stays
+  fresh for those hours plus the max age (hardening #11 item 24).
   """
   @spec fresh?(map()) :: boolean()
   def fresh?(
@@ -209,7 +214,8 @@ defmodule Cupel.Web.Auth do
         } = session
       )
       when is_integer(issued_at) and is_integer(max_age) do
-    unix_now(mfa, session) - issued_at <= max_age
+    age = unix_now(mfa, session) - issued_at
+    age <= max_age and -age <= @max_clock_skew
   end
 
   def fresh?(_session), do: false
