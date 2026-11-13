@@ -528,7 +528,10 @@ defmodule Cupel.Store do
 
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
-  # :raise), with the instance's prefix.
+  # :raise), with the instance's prefix. Cupel's queries are not logged (an insert's
+  # parameters are span content) and carry telemetry_options: [cupel: true], so a host's
+  # Ecto telemetry handler (opentelemetry_ecto among them) can tell them from its own
+  # (hardening #11 item 6).
   @store_opts [
     :config,
     :scopes,
@@ -549,6 +552,8 @@ defmodule Cupel.Store do
     |> Keyword.drop(@store_opts)
     |> Keyword.put(:prefix, config.prefix)
     |> Keyword.put_new(:timeout, default_timeout)
+    |> Keyword.put_new(:log, false)
+    |> Keyword.put_new(:telemetry_options, cupel: true)
   end
 
   defp to_rows(spans) do

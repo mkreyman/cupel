@@ -330,3 +330,6 @@ All notable changes to this project are documented in this file. The format foll
   item 12).
 - `Cupel.Config` refuses an Ecto repo whose adapter is not `Ecto.Adapters.Postgres`
   (hardening, #11 item 15).
+- `Cupel.Store` passes `log: false` and `telemetry_options: [cupel: true]` on every repo
+  call, so span content is no longer logged as query parameters and a host's Ecto
+  telemetry handlers can tell Cupel's queries from their own (hardening, #11 item 6).
