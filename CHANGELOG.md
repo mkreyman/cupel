@@ -318,3 +318,8 @@ All notable changes to this project are documented in this file. The format foll
   array (OpenAI tool-call `arguments`, exporter attributes such as
   `llm.invocation_parameters`), at any depth; such a string is re-encoded only when an
   entry was dropped (hardening, #11 item 3).
+- `Cupel.Redactor.HashContent` hashes the string keys of every map that is not a message
+  (a tool result shaped `%{"Jane Doe" => ...}`), hashes a role outside the known set and a
+  part type that is not a short lowercase name, and takes `hash_numbers: true` and
+  `hash_dates: true` to hash numbers and dates; its moduledoc no longer claims more than
+  it does (hardening, #11 item 4).

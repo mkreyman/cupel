@@ -133,7 +133,8 @@ defmodule Cupel.PhiRedactionTest do
 
       llm = stored_span(trace_id, "llm")
       assert llm.error =~ ~r/^sha256:/
-      assert llm.attributes["chart"]["ssn"] =~ ~r/^sha256:/
+      # Hardening #11 item 4: the key of a map that is not a message is hashed too.
+      assert [{"sha256:" <> _, "sha256:" <> _}] = Map.to_list(llm.attributes["chart"])
       assert llm.attributes["gen_ai.response.id"] == "resp_1"
       assert llm.model == "m"
     end

@@ -26,7 +26,7 @@ defmodule Cupel.Redactor do
   | --- | --- | --- | --- |
   | `Cupel.Redactor.DropKeys` | removes entries by key, any depth, also inside strings that hold a JSON object or array | the same | untouched (a string has no keys) |
   | `Cupel.Redactor.Mask` | replaces matches in every string, any depth | the same | the same |
-  | `Cupel.Redactor.HashContent` | hashes every string (a message's role and a part's type stay) | hashes every string except under its allowlist of call-identifying keys | hashed |
+  | `Cupel.Redactor.HashContent` | hashes every string, map keys included (a message's own keys, a known role and a part's type name stay); numbers and dates on request | hashes every string except under its allowlist of call-identifying keys | hashed |
 
   None of them touches `:name`, `:model`, `:provider`, `:scope`, the ids, kind, status,
   times, token counts or cost.
