@@ -309,3 +309,7 @@ All notable changes to this project are documented in this file. The format foll
 - The trace detail panel shows a value nested deeper than 32 levels as compact JSON instead
   of pretty JSON, whose size grows with the square of the depth, so a deep value can no
   longer stall the viewer's node before the 100 KB cut (hardening, #11 item 17)
+- The trace detail screen builds its tree from summary columns (`Cupel.Store.get_trace/2`
+  with `content: false`) and reads only the selected span's content (`get_span/3`), so a
+  viewer's LiveView no longer holds the input, output and error of up to 2,000 spans; a
+  span pruned since the page loaded says its content is gone (hardening, #11 item 18)

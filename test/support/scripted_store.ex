@@ -38,8 +38,35 @@ defmodule Cupel.Test.ScriptedStore do
     {:error, :not_found}
   end
 
+  # One stored-looking span whose own read (get_span/3) is scripted by the trace id.
+  def get_trace("__span_" <> _ = trace_id, _opts) do
+    span = %Cupel.Span{
+      trace_id: trace_id,
+      span_id: "s1",
+      kind: :llm,
+      name: "scripted",
+      status: :ok,
+      started_at: DateTime.utc_now()
+    }
+
+    {:ok, %{spans: [span], truncated: false}}
+  end
+
   def get_trace(trace_id, opts),
     do: script(opts, {:error, :not_found}, fn -> Store.get_trace(trace_id, opts) end)
+
+  # "__span_timeout__" / "__span_down__" fail; "__span_record__" sends its options to the
+  # test process and finds nothing.
+  @spec get_span(String.t(), String.t(), keyword()) :: term()
+  def get_span("__span_timeout__", _span_id, _opts), do: {:error, :timeout}
+  def get_span("__span_down__", _span_id, _opts), do: {:error, :unavailable}
+
+  def get_span("__span_record__", _span_id, opts) do
+    for pid <- Process.get(:"$callers", []), do: send(pid, {:get_span_opts, opts})
+    {:error, :not_found}
+  end
+
+  def get_span(trace_id, span_id, opts), do: Store.get_span(trace_id, span_id, opts)
 
   # The MCP usage_summary tool reads usage/1 through the dashboard store too.
   @spec usage(keyword()) :: term()

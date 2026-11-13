@@ -29,6 +29,7 @@ defmodule Cupel.Web.TraceDetailLive do
   @blank_name "Enter a name."
   @bad_name "Cupel cannot store this name. Choose another one."
   @span_gone "This span is no longer stored, so it cannot be added."
+  @content_gone "This span is no longer stored, so its content is gone."
   @trace_changed "This span's trace changed since the page loaded. Reload the trace and try again."
   @dataset_gone "That dataset no longer exists. Choose another one."
 
@@ -104,11 +105,14 @@ defmodule Cupel.Web.TraceDetailLive do
   # A viewer with no scope sees nothing, so its page is the not-found page, with no read.
   defp load(%{assigns: %{cupel_scopes: []}} = socket, _trace_id), do: not_found(socket)
 
+  # The tree reads only summary columns (content: false); the selected span's content is
+  # read on its own in select/2 (hardening #11 item 18), so assigns never hold up to 2,000
+  # spans' input, output, error and attributes.
   defp load(socket, trace_id) do
-    %{cupel_config: config, cupel_scopes: scopes} = socket.assigns
-    opts = [config: config, scopes: scopes, timeout: config.dashboard_query_timeout]
-
-    case config.dashboard_store.get_trace(trace_id, opts) do
+    case socket.assigns.cupel_config.dashboard_store.get_trace(
+           trace_id,
+           read_opts(socket) ++ [content: false]
+         ) do
       {:error, :not_found} ->
         socket |> clear_flash(:error) |> not_found()
 
@@ -118,13 +122,13 @@ defmodule Cupel.Web.TraceDetailLive do
             loaded(socket, spans, truncated)
 
           {:error, socket} ->
-            assign(socket, state: :error, spans: %{}, tree: [], truncated: false)
+            assign(socket, state: :error, spans: %{}, tree: [], truncated: false, panel: nil)
         end
     end
   end
 
   defp not_found(socket),
-    do: assign(socket, state: :not_found, spans: %{}, tree: [], truncated: false)
+    do: assign(socket, state: :not_found, spans: %{}, tree: [], truncated: false, panel: nil)
 
   defp loaded(socket, [], _truncated), do: not_found(socket)
 
@@ -135,6 +139,7 @@ defmodule Cupel.Web.TraceDetailLive do
       order: Enum.map(spans, & &1.span_id),
       tree: tree(spans),
       truncated: truncated,
+      panel: nil,
       page_title: root_span(spans).name
     )
   end
@@ -205,12 +210,13 @@ defmodule Cupel.Web.TraceDetailLive do
         do: span_id,
         else: default_span(order, spans)
 
-    socket =
-      if id == socket.assigns.selected,
-        do: socket,
-        else: assign(socket, add_form: nil, added: nil)
-
-    assign(socket, selected: id, panel: panel(Map.fetch!(spans, id)))
+    if id == socket.assigns.selected and socket.assigns.panel != nil do
+      socket
+    else
+      socket
+      |> assign(selected: id, add_form: nil, added: nil)
+      |> assign_panel(Map.fetch!(spans, id))
+    end
   end
 
   defp select(socket, _span_id),
@@ -222,11 +228,30 @@ defmodule Cupel.Web.TraceDetailLive do
       order |> Enum.map(&spans[&1]) |> root_span() |> Map.fetch!(:span_id)
   end
 
-  defp panel(span) do
+  # The panel of `summary` (a span of the tree), with its content read on its own. A span
+  # pruned since the page loaded keeps its summary and says its content is gone; a failed
+  # read keeps the summary and shows the error flash.
+  defp assign_panel(socket, summary) do
+    store = socket.assigns.cupel_config.dashboard_store
+
+    case store.get_span(socket.assigns.trace_id, summary.span_id, read_opts(socket)) do
+      {:error, :not_found} ->
+        assign(socket, panel: Map.put(panel(summary, false), :gone?, true))
+
+      result ->
+        case Load.result(socket, result, timeout_message: Load.timeout_no_range_message()) do
+          {:ok, span, socket} -> assign(socket, panel: panel(span, true))
+          {:error, socket} -> assign(socket, panel: panel(summary, false))
+        end
+    end
+  end
+
+  defp panel(span, content?) do
     {input_label, output_label} =
       if span.kind == :tool, do: {"Arguments", "Result"}, else: {"Input", "Output"}
 
     %{
+      gone?: false,
       id: span.span_id,
       name: span.name,
       kind: kind(span.kind),
@@ -237,11 +262,15 @@ defmodule Cupel.Web.TraceDetailLive do
       output_tokens: Format.tokens(span.output_tokens),
       cost: Format.cost(span.cost),
       duration: Format.duration(span.duration_us),
-      error: if(span.status == :error, do: SpanContent.build(span.error)),
-      fields: [
-        {"input", input_label, SpanContent.build(span.input)},
-        {"output", output_label, SpanContent.build(span.output)}
-      ]
+      error: if(content? and span.status == :error, do: SpanContent.build(span.error)),
+      fields:
+        if(content?,
+          do: [
+            {"input", input_label, SpanContent.build(span.input)},
+            {"output", output_label, SpanContent.build(span.output)}
+          ],
+          else: []
+        )
     }
   end
 
@@ -261,7 +290,7 @@ defmodule Cupel.Web.TraceDetailLive do
     end
   end
 
-  defp dataset_opts(socket) do
+  defp read_opts(socket) do
     %{cupel_config: config, cupel_scopes: scopes} = socket.assigns
     [config: config, scopes: scopes, timeout: config.dashboard_query_timeout]
   end
@@ -285,7 +314,7 @@ defmodule Cupel.Web.TraceDetailLive do
   end
 
   defp list_form_datasets(socket) do
-    opts = dataset_opts(socket) ++ [scope: effective_scope(socket), limit: @form_size]
+    opts = read_opts(socket) ++ [scope: effective_scope(socket), limit: @form_size]
 
     case dataset_result(socket, Datasets.list_datasets(opts)) do
       {:ok, datasets, socket} ->
@@ -328,7 +357,7 @@ defmodule Cupel.Web.TraceDetailLive do
     %{trace_id: trace_id, selected: span_id} = socket.assigns
     scope = effective_scope(socket)
 
-    case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, dataset_opts(socket)) do
+    case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, read_opts(socket)) do
       {:ok, dataset, _example, outcome} ->
         added(socket, %{id: dataset.id, name: dataset.name}, outcome, true)
 
@@ -343,7 +372,7 @@ defmodule Cupel.Web.TraceDetailLive do
   defp copy(socket, dataset, new?) do
     %{trace_id: trace_id, selected: span_id} = socket.assigns
 
-    case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, dataset_opts(socket)) do
+    case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, read_opts(socket)) do
       {:ok, _example, outcome} -> added(socket, dataset, outcome, new?)
       error -> copy_failed(socket, error, to_string(dataset.id))
     end
@@ -465,6 +494,8 @@ defmodule Cupel.Web.TraceDetailLive do
 
         <.add_to_dataset form={@add_form} added={@added} cupel_path={@cupel_path} />
 
+        <p :if={@panel.gone?} id="span-gone" class="cupel-note">{span_gone_message()}</p>
+
         <div :if={@panel.error} class="cupel-span-error-block">
           <h3>Error</h3>
           <pre id="span-error" class="cupel-pre cupel-pre-error">{error_text(@panel.error)}</pre>
@@ -576,4 +607,5 @@ defmodule Cupel.Web.TraceDetailLive do
   end
 
   defp not_found_message, do: @not_found
+  defp span_gone_message, do: @content_gone
 end
