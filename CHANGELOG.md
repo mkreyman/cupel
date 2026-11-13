@@ -21,3 +21,7 @@ All notable changes to this project are documented in this file. The format foll
   `count_traces/1` with scope, time, model and status filters, and `get_trace/2`; a viewer's
   `:scopes` restrict every read, and database failures return `{:error, :timeout}` or
   `{:error, :unavailable}` instead of raising (US-1.3).
+- Retention: each instance runs a pruner that deletes spans older than `:retention`
+  (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
+  `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
+  `[:cupel, :pruner, :run]` (US-1.9).
