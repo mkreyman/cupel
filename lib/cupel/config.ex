@@ -8,14 +8,23 @@ defmodule Cupel.Config do
   @schema [
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
-    prefix: [type: :string, default: "public"]
+    prefix: [type: :string, default: "public"],
+    # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
+    dashboard_query_timeout: [type: :pos_integer, default: 5_000],
+    dashboard_store: [type: :module, default: Cupel.Store]
   ]
 
   @keys Keyword.keys(@schema)
 
   defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end)
 
-  @type t :: %__MODULE__{name: atom(), repo: module(), prefix: String.t()}
+  @type t :: %__MODULE__{
+          name: atom(),
+          repo: module(),
+          prefix: String.t(),
+          dashboard_query_timeout: pos_integer(),
+          dashboard_store: module()
+        }
 
   @type type ::
           :module

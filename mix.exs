@@ -44,6 +44,11 @@ defmodule Cupel.MixProject do
       {:jason, "~> 1.4"},
       {:decimal, "~> 3.2"},
       {:telemetry, "~> 1.4"},
+      # Dev and test only (DESIGN.md § Dependencies): the asset build, the `mix dev` demo
+      # endpoint, and the HTML parser Phoenix.LiveViewTest uses. None ship to the host.
+      {:esbuild, "~> 0.10.1", only: :dev, runtime: false},
+      {:bandit, "~> 1.14", only: :dev},
+      {:lazy_html, "~> 0.1.14", only: :test},
       {:ex_doc, "~> 0.38", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
@@ -53,6 +58,8 @@ defmodule Cupel.MixProject do
   # The commit hook's gate; CI runs the same steps one by one.
   defp aliases do
     [
+      dev: "run --no-halt dev.exs",
+      "assets.build": ["esbuild cupel_js", "esbuild cupel_css"],
       precommit: [
         "format --check-formatted",
         "compile --warnings-as-errors",
