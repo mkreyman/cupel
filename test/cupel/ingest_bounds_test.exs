@@ -163,6 +163,19 @@ defmodule Cupel.IngestBoundsTest do
       assert Repo.aggregate(Span, :count) == 999
     end
 
+    # Lean review of #12: when both halves are refused, the rest goes row by row, so a
+    # refusal in every row costs about n + 3 round trips, not the 2n of bisecting to the end.
+    test "every row of 100 refused costs about n round trips, not 2n" do
+      cfg = config(repo: Cupel.IngestBoundsTest.PoisonRepo)
+      spans = for _ <- 1..100, do: span(%{name: "poison"})
+
+      assert Store.insert_all(spans, config: cfg, poison_code: "23514", notify: self()) ==
+               {:ok, %{inserted: 0, invalid: 100}}
+
+      calls = round_trips(0)
+      assert calls <= 100 + 3, "#{calls} round trips"
+    end
+
     test "every row refused is counted invalid, each alone" do
       cfg = config(repo: Cupel.IngestBoundsTest.PoisonRepo)
       spans = for _ <- 1..5, do: span(%{name: "poison"})

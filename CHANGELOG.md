@@ -341,13 +341,16 @@ All notable changes to this project are documented in this file. The format foll
   `Ecto.InvalidChangesetError`'s changeset, `Ecto.Query.CastError`'s value and
   `Postgrex.Error`'s `Key (ssn)=(...)` detail no longer store the value. A message is kept
   only when the top stack frame's module belongs to the host app, the application of the
-  instance's repo; otherwise it reads `(message withheld, raised in M.f/a)` with the other
+  instance's repo, and then only an exception the host app defines keeps `message/1`, an
+  Elixir one keeps its `:message` field, and a dependency's exception the host code raised
+  or re-raised (`raise e`) keeps nothing; otherwise it reads `(message withheld, raised in M.f/a)` with the other
   fields' shape. With no instance (`Cupel.Evals.score_example/3`, a judge called directly,
   a span with only a `:sink`) no message is kept (hardening, #12 review 1).
-- `Cupel.Redactor.DropKeys` replaces a string that starts like a JSON object or array, holds
-  a configured key's text and does not decode (tool-call arguments cut off at
-  `max_tokens`, a trailing comma) with `"[DropKeys: undecodable JSON removed]"` instead of
-  storing it as it was (hardening, #12 review 2).
+- `Cupel.Redactor.DropKeys` replaces a string that starts like a JSON object or array, spells
+  a configured key in quotes (`"ssn"`, `\"ssn\"`, `'ssn'`, or through a `\u` escape) and
+  does not decode (tool-call arguments cut off at `max_tokens`, a trailing comma) with
+  `"[DropKeys: undecodable JSON removed]"` instead of storing it as it was; prose that only
+  starts with a bracket keeps its text (hardening, #12 review 2).
 - The pruner works through a backlog at most 10 batches (50,000 rows) per run and, when rows
   may be left, runs again 5 s later instead of after `prune_interval`; `Cupel.Pruner.prune/2`
   takes `:max_batches` and returns `more: true` when it stopped there (hardening, #11 item 34)
@@ -500,7 +503,8 @@ All notable changes to this project are documented in this file. The format foll
   them the task still exits 0 when examples fail (hardening, #11 item 32).
 - `mix cupel.eval --fail-on-error` and `--min-score` exit 2 when the experiment is still
   unfinished after the run (another run of it held some examples, or examples were added
-  during the run), naming how many examples have no result; a run without either flag
+  during the run), naming how many examples have no result, or saying another run is still
+  finishing when every example already has one; a run without either flag
   still exits 0 (hardening, #12 review 11).
 - Two runs of one experiment at once split the pending examples instead of both running
   each one: a run claims an example with a Postgres advisory lock (on one extra connection
@@ -511,7 +515,9 @@ All notable changes to this project are documented in this file. The format foll
   folds never reaches the app's node whole (hardening, #11 item 28).
 - A batch holding a row Postgres refuses can no longer stall the writer on a slow
   database: the refused chunk is split in halves down to the refused rows (one bad row
-  among n costs about 2 log2(n) round trips instead of n), and an insert that times out is
+  among n costs about 2 log2(n) round trips instead of n; when both halves of a split are
+  refused too, they go row by row, so a refusal in every row costs about n + 3, not 2n),
+  and an insert that times out is
   retried with half as many spans, the size doubling back after each success
   (hardening, #12 review 3).
 - The writer's byte gate adds a span's bytes and then checks the sum, giving them back on

@@ -16,10 +16,12 @@ defmodule Cupel.Redactor.DropKeys do
   decode (below). JSON in other forms
   (embedded in prose, base64, a YAML or form-encoded body) is not recognised.
 
-  A string that starts like a JSON object or array and holds a configured key's text (or a
-  `\\u` escape, which could spell one) but does not decode, such as tool-call arguments cut
-  off at `max_tokens` or JSON with a trailing comma, cannot have the entry removed, so it is
-  replaced as a whole by `"[DropKeys: undecodable JSON removed]"`.
+  A string that starts like a JSON object or array and spells a configured key as a key is
+  written (`"ssn"`, `\\"ssn\\"` when nested, `'ssn'`, or a `\\u` escape, which could spell
+  one) but does not decode, such as tool-call arguments cut off at `max_tokens` or JSON with
+  a trailing comma, cannot have the entry removed, so it is replaced as a whole by
+  `"[DropKeys: undecodable JSON removed]"`. Prose that only starts with a bracket and uses
+  the key as a plain word is kept.
 
   DropKeys does not cover error text: `:error` and the `"exception.stacktrace"` attribute
   are plain strings, so they are never touched. For Cupel's own span capture
@@ -52,7 +54,7 @@ defmodule Cupel.Redactor.DropKeys do
     if names == [] do
       span
     else
-      keys = %{set: MapSet.new(names), hint: hint(names)}
+      keys = %{set: MapSet.new(names), hint: hint(names), quoted: quoted_hint(names)}
 
       span
       |> Map.take(@fields)
@@ -75,19 +77,24 @@ defmodule Cupel.Redactor.DropKeys do
 
   # Only a string that starts like a JSON container and holds a key's text (or a \u escape,
   # which could spell one) is decoded, so ordinary content costs one scan. If such a string
-  # does not decode (arguments cut off at max_tokens, a trailing comma), the key's value
-  # cannot be dropped from it, so the whole string is replaced: fail closed (hardening #12
-  # review 2).
+  # does not decode (arguments cut off at max_tokens, a trailing comma) and spells a key the
+  # way a key is written ("ssn", \"ssn\" nested, 'ssn', or through an escape), the key's
+  # value cannot be dropped from it, so the whole string is replaced: fail closed (hardening
+  # #12 review 2). Prose that only starts with a bracket and mentions the word is kept.
   defp drop_in_json(string, keys) do
     with true <- json_container?(string),
          true <- :binary.match(string, keys.hint) != :nomatch do
       case Jason.decode(string) do
         {:ok, decoded} -> encode_dropped(string, decoded, keys)
-        {:error, _} -> @undecodable
+        {:error, _} -> undecodable(string, keys)
       end
     else
       _ -> string
     end
+  end
+
+  defp undecodable(string, keys) do
+    if :binary.match(string, keys.quoted) == :nomatch, do: string, else: @undecodable
   end
 
   defp encode_dropped(string, decoded, keys) do
@@ -115,6 +122,22 @@ defmodule Cupel.Redactor.DropKeys do
     escape = if escapable?, do: "\\", else: "\\u"
     texts = Enum.map(names, fn name -> if name == "", do: ~s(""), else: name end)
     :binary.compile_pattern([escape | texts])
+  end
+
+  # A key as an object key is written: in double quotes, in escaped double quotes (JSON
+  # nested in a JSON string), or in single quotes (a model's Python-style object). A \u
+  # escape could spell any key, and a key holding an escapable character can be spelled
+  # with any backslash, as in hint/1.
+  defp quoted_hint(names) do
+    escapable? = Enum.any?(names, &(&1 == "" or String.match?(&1, ~r{["\\/\x00-\x1f]})))
+    escape = if escapable?, do: "\\", else: "\\u"
+
+    quoted =
+      Enum.flat_map(names, fn name ->
+        [~s("#{name}"), ~s(\\"#{name}\\"), "'" <> name <> "'"]
+      end)
+
+    :binary.compile_pattern([escape | quoted])
   end
 
   # Keys that have no string form (a tuple, a map) never match.

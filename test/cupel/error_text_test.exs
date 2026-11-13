@@ -231,13 +231,39 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "a host exception raised in the host app keeps its message" do
-      defmodule HostError do
-        @moduledoc false
-        defexception [:message]
-      end
+      assert banner(fn -> HostCode.raise!(HostCode.HostError, "patient lookup failed") end) ==
+               "** (Cupel.Test.HostCode.HostError) patient lookup failed"
+    end
 
-      assert banner(fn -> HostCode.raise!(HostError, "patient lookup failed") end) ==
-               "** (Cupel.ErrorTextTest.HostError) patient lookup failed"
+    # Lean review of #12: host code that raises or re-raises a dependency's exception must
+    # not store the message, which quotes the values the exception was built from.
+    test "a dependency's exception raised or re-raised by host code is withheld" do
+      ssn = @ssn
+
+      detail = %{
+        code: :unique_violation,
+        pg_code: "23505",
+        severity: "ERROR",
+        constraint: "patients_ssn_index",
+        detail: "Key (ssn)=(#{ssn}) already exists.",
+        message: "duplicate key value violates unique constraint"
+      }
+
+      postgrex = banner(fn -> HostCode.reraise!(%Postgrex.Error{postgres: detail}) end)
+      refute postgrex =~ ssn
+      assert postgrex =~ "** (Postgrex.Error) (message withheld, raised in Cupel.Test.HostCode"
+
+      changeset =
+        Ecto.Changeset.change({%{}, %{ssn: :string}}, %{ssn: ssn})
+        |> Map.put(:action, :insert)
+
+      ecto =
+        banner(fn ->
+          HostCode.raise!(Ecto.InvalidChangesetError, action: :insert, changeset: changeset)
+        end)
+
+      refute ecto =~ ssn
+      assert ecto =~ "** (Ecto.InvalidChangesetError) (message withheld"
     end
 
     test "throw and exit show the shape of the value" do
@@ -257,16 +283,9 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "an exception whose message/1 raises is reported by module" do
-      defmodule BadMessageError do
-        @moduledoc false
-        defexception [:secret]
-        @impl Exception
-        def message(_), do: raise("nope")
-      end
-
       ssn = @ssn
-      text = banner(fn -> HostCode.raise!(BadMessageError, secret: ssn) end)
-      assert text == "** (Cupel.ErrorTextTest.BadMessageError) (message/1 failed)"
+      text = banner(fn -> HostCode.raise!(HostCode.BadMessageError, secret: ssn) end)
+      assert text == "** (Cupel.Test.HostCode.BadMessageError) (message/1 failed)"
     end
 
     test "shapes are bounded in depth, length and bytes" do

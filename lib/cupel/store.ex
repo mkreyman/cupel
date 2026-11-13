@@ -84,25 +84,57 @@ defmodule Cupel.Store do
 
   # A chunk refused with a data error is split in halves and each half written again, down
   # to the single rows refused alone, so k bad rows among n cost O(k log n) round trips, not
-  # n, and a refused row fits the writer's insert deadline (hardening #12 review 3). Any
-  # other failure propagates to wrap/1, and the writer retries the whole batch: rows an
-  # earlier half already wrote are skipped then by ON CONFLICT DO NOTHING.
+  # n, and a refused row fits the writer's insert deadline (hardening #12 review 3). When
+  # both halves are refused too, the refusal is likely in most rows (a new CHECK constraint
+  # every span breaks), so those halves go row by row: about n + 3 round trips, not the 2n
+  # of bisecting to the end. Any other failure propagates to wrap/1, and the writer retries
+  # the whole batch: rows an earlier half already wrote are skipped then by ON CONFLICT DO
+  # NOTHING.
   defp insert_chunk(chunk, repo, repo_opts) do
+    case try_insert(chunk, repo, repo_opts) do
+      {:ok, count} -> {count, 0}
+      :refused -> bisect(chunk, repo, repo_opts)
+    end
+  end
+
+  defp try_insert(chunk, repo, repo_opts) do
     {count, _} = repo.insert_all(Span, chunk, repo_opts)
-    {count, 0}
+    {:ok, count}
   rescue
-    e ->
-      if data_error?(e), do: bisect(chunk, repo, repo_opts), else: reraise(e, __STACKTRACE__)
+    e -> if data_error?(e), do: :refused, else: reraise(e, __STACKTRACE__)
   end
 
   defp bisect([_row], _repo, _repo_opts), do: {0, 1}
 
   defp bisect(chunk, repo, repo_opts) do
     {left, right} = Enum.split(chunk, div(length(chunk), 2))
-    {left_inserted, left_refused} = insert_chunk(left, repo, repo_opts)
-    {right_inserted, right_refused} = insert_chunk(right, repo, repo_opts)
-    {left_inserted + right_inserted, left_refused + right_refused}
+
+    case {try_insert(left, repo, repo_opts), try_insert(right, repo, repo_opts)} do
+      {{:ok, l}, {:ok, r}} ->
+        {l + r, 0}
+
+      {{:ok, l}, :refused} ->
+        add({l, 0}, bisect(right, repo, repo_opts))
+
+      {:refused, {:ok, r}} ->
+        add(bisect(left, repo, repo_opts), {r, 0})
+
+      {:refused, :refused} ->
+        add(row_by_row(left, repo, repo_opts), row_by_row(right, repo, repo_opts))
+    end
   end
+
+  defp row_by_row(rows, repo, repo_opts) do
+    Enum.reduce(rows, {0, 0}, fn row, acc ->
+      case try_insert([row], repo, repo_opts) do
+        {:ok, count} -> add(acc, {count, 0})
+        :refused -> add(acc, {0, 1})
+      end
+    end)
+  end
+
+  defp add({inserted_a, refused_a}, {inserted_b, refused_b}),
+    do: {inserted_a + inserted_b, refused_a + refused_b}
 
   # A refusal that depends on the rows, not on the database's health: data exceptions
   # (class 22), integrity violations (23), program limits such as an index row or jsonb

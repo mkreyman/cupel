@@ -99,6 +99,16 @@ defmodule Cupel.EvalsCLITest do
       refute Enum.any?(lines(), &match?({:error, _}, &1))
     end
 
+    # Lean review of #12: in the window where every example has a result but the other run
+    # has not marked the experiment finished, the line must not claim "0 ... have no result".
+    test "the unfinished line names a run still finishing when every example has a result" do
+      assert CLI.unfinished(%{examples: 4, done: 4}) ==
+               "The experiment is unfinished: every example has a result, but another run " <>
+                 "of it is still finishing. Run the command again once it has."
+
+      assert CLI.unfinished(%{examples: 4, done: 3}) =~ "1 of its 4 examples has no result yet"
+    end
+
     # Hardening #12 review 11: an example another run of the same experiment holds is
     # skipped, so the experiment is unfinished and its counts cover only part of the
     # dataset; the flags cannot pass on that.

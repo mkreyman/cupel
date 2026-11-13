@@ -166,11 +166,19 @@ defmodule Cupel.ErrorText do
   end
 
   # Text the host app wrote: raised as an exception, with the top frame in the host app.
+  # The host's own exception keeps message/1; an Elixir exception keeps the :message the host
+  # gave it. A dependency's exception keeps nothing even when host code raises or re-raises
+  # it (`raise e`), because its message quotes the values it was built from (an
+  # Ecto.InvalidChangesetError's changeset, a Postgrex.Error's detail).
   defp host_text(%module{} = exception, reason, [{frame_module, _, _, _} | _], host_app)
        when is_exception(reason) and is_atom(frame_module) and is_atom(host_app) and
               not is_nil(host_app) do
     if :application.get_application(frame_module) == {:ok, host_app} do
-      if in_elixir_app?(module), do: message_field(exception), else: message(exception)
+      cond do
+        :application.get_application(module) == {:ok, host_app} -> message(exception)
+        in_elixir_app?(module) -> message_field(exception)
+        true -> nil
+      end
     end
   end
 

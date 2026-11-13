@@ -89,7 +89,7 @@ defmodule Cupel.Redactor.DropKeysTest do
           output: %{
             "tool_calls" => [%{"function" => %{"name" => "lookup", "arguments" => truncated}}]
           },
-          input: [~s([{"ssn": "1"},]), ~s({"\\u0073sn": "1"), nested],
+          input: [~s([{"ssn": "1"},]), ~s({"\\u0073sn": "1"), nested, "{'ssn': '1'"],
           attributes: %{"p" => ~s({"ssn": 1e400})}
         })
 
@@ -97,8 +97,9 @@ defmodule Cupel.Redactor.DropKeysTest do
 
       [call] = redacted.output["tool_calls"]
       assert call["function"]["arguments"] == marker
-      [trailing, escaped, wrapped] = redacted.input
+      [trailing, escaped, wrapped, single] = redacted.input
       assert trailing == marker
+      assert single == marker
       assert escaped == marker
       assert Jason.decode!(wrapped) == %{"args" => marker, "k" => 1}
       assert redacted.attributes["p"] == marker
@@ -111,7 +112,11 @@ defmodule Cupel.Redactor.DropKeysTest do
         ~s({"other": broken),
         "api_key is a word here",
         ~s("api_key"),
-        ~s([1, 2])
+        ~s([1, 2]),
+        # Lean review of #12: prose that starts with a bracket and mentions the key as a
+        # word is not JSON and is kept.
+        "[Draft] Please send the new api_key to the patient by Friday.",
+        "{note} the api_key rotates monthly"
       ]
 
       span = span(%{input: kept})

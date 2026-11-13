@@ -284,8 +284,22 @@ defmodule Cupel.Evals.CLI do
     end
   end
 
-  defp unfinished(%{examples: examples, done: done}) do
-    missing = max(examples - done, 0)
+  # The line for a summary whose finished_at is nil. Every example may already have a
+  # result while the run that stored the last one has not marked the experiment finished
+  # yet (lean review of #12).
+  @doc false
+  @spec unfinished(%{
+          :examples => non_neg_integer(),
+          :done => non_neg_integer(),
+          optional(atom()) => term()
+        }) :: String.t()
+  def unfinished(%{examples: examples, done: done}) when done >= examples do
+    "The experiment is unfinished: every example has a result, but another run of it is " <>
+      "still finishing. Run the command again once it has."
+  end
+
+  def unfinished(%{examples: examples, done: done}) do
+    missing = examples - done
 
     "The experiment is unfinished: #{missing} of its #{examples} examples " <>
       "#{if missing == 1, do: "has", else: "have"} no result yet (another run of it holds " <>
