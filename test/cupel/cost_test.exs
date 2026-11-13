@@ -1,0 +1,154 @@
+defmodule Cupel.CostTest do
+  use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
+
+  alias Cupel.Config
+  alias Cupel.Cost
+
+  @prices %{"claude-x" => %{input: Decimal.new("3.00"), output: Decimal.new("15.00")}}
+
+  # TC-1.8.1
+  test "compute/2 multiplies exactly per 1M tokens" do
+    result =
+      Cost.compute(%{model: "claude-x", input_tokens: 1234, output_tokens: 567}, @prices)
+
+    assert Decimal.equal?(result, Decimal.new("0.012207"))
+
+    result2 = Cost.compute(%{model: "claude-x", input_tokens: 1000, output_tokens: nil}, @prices)
+    assert Decimal.equal?(result2, Decimal.new("0.003"))
+
+    one_token =
+      Cost.compute(%{model: "m", input_tokens: 1}, %{
+        "m" => %{input: Decimal.new("0.01"), output: Decimal.new(0)}
+      })
+
+    assert Decimal.equal?(one_token, Decimal.new("1.0E-8"))
+  end
+
+  # TC-1.8.2
+  test "compute/2 returns nil for no model, an unknown or differently-cased model, and no tokens" do
+    assert Cost.compute(%{model: nil, input_tokens: 5, output_tokens: 5}, @prices) == nil
+    assert Cost.compute(%{model: "Claude-X", input_tokens: 5, output_tokens: 5}, @prices) == nil
+
+    assert Cost.compute(%{model: "claude-x", input_tokens: nil, output_tokens: nil}, @prices) ==
+             nil
+
+    assert Cost.compute(%{model: "claude-x"}, @prices) == nil
+  end
+
+  test "compute/2 returns nil rather than raising on a malformed span" do
+    assert Cost.compute(%{model: "claude-x", input_tokens: "5"}, @prices) == nil
+    assert Cost.compute(%{model: "claude-x", input_tokens: -5}, @prices) == nil
+    assert Cost.compute(:not_a_span, @prices) == nil
+  end
+
+  # TC-1.8.3
+  test "Config normalizes prices to Decimal and defaults to an empty map" do
+    assert Config.validate!(repo: Cupel.Test.Repo).prices == %{}
+
+    price =
+      Config.validate!(repo: Cupel.Test.Repo, prices: %{"m" => %{input: 3, output: "15.5"}}).prices[
+        "m"
+      ]
+
+    assert price == %{input: Decimal.new(3), output: Decimal.new("15.5")}
+
+    kept =
+      Config.validate!(
+        repo: Cupel.Test.Repo,
+        prices: %{"m" => %{input: Decimal.new("0.25"), output: 0}}
+      )
+
+    assert kept.prices["m"] == %{input: Decimal.new("0.25"), output: Decimal.new(0)}
+  end
+
+  # TC-1.8.4
+  test "Config refuses floats, negatives, junk strings and missing keys with the fixed message" do
+    for entry <- [
+          %{input: 3.0, output: 1},
+          %{input: -1, output: 1},
+          %{input: "abc", output: 1},
+          %{input: "1.5x", output: 1},
+          %{input: "NaN", output: 1},
+          %{input: 1, output: Decimal.new("-2")},
+          %{input: 1},
+          :not_a_map
+        ] do
+      message =
+        "Cupel :prices for \"m\": input and output must be non-negative Decimals, integers " <>
+          "or decimal strings (USD per 1M tokens), got: #{inspect(entry)}"
+
+      assert_raise ArgumentError, message, fn ->
+        Config.validate!(repo: Cupel.Test.Repo, prices: %{"m" => entry})
+      end
+    end
+  end
+
+  test "Config refuses prices that are not a map of model strings" do
+    assert_raise ArgumentError, ~r/:prices/, fn ->
+      Config.validate!(repo: Cupel.Test.Repo, prices: [{"m", %{input: 1, output: 1}}])
+    end
+
+    assert_raise ArgumentError, ~r/:prices/, fn ->
+      Config.validate!(repo: Cupel.Test.Repo, prices: %{m: %{input: 1, output: 1}})
+    end
+  end
+
+  # TC-1.8.5
+  test "apply/3 fills a nil cost and keeps a caller-supplied cost" do
+    {span, warned} =
+      Cost.apply(
+        %{model: "claude-x", input_tokens: 1000, output_tokens: 0, cost: nil},
+        @prices,
+        MapSet.new()
+      )
+
+    assert Decimal.equal?(span.cost, Decimal.new("0.003"))
+    assert warned == MapSet.new()
+
+    given = %{model: "claude-x", input_tokens: 1000, output_tokens: 0, cost: Decimal.new("9")}
+    assert Cost.apply(given, @prices, MapSet.new(["x"])) == {given, MapSet.new(["x"])}
+
+    missing_key = %{model: "claude-x", input_tokens: 1000}
+    {span3, _} = Cost.apply(missing_key, @prices, MapSet.new())
+    assert Decimal.equal?(span3.cost, Decimal.new("0.003"))
+  end
+
+  test "apply/3 passes something that is not a span through" do
+    assert Cost.apply(:junk, @prices, MapSet.new()) == {:junk, MapSet.new()}
+  end
+
+  # TC-1.8.6
+  test "the unpriced-model warning is logged once per model" do
+    model = "unpriced-#{System.unique_integer([:positive])}"
+
+    log =
+      capture_log(fn ->
+        {span, w} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, MapSet.new())
+        assert span.cost == nil
+        assert MapSet.member?(w, model)
+        {_, ^w} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, w)
+      end)
+
+    assert length(String.split(log, "No price for model #{model}: cost is blank.")) == 2
+  end
+
+  test "no warning without tokens or without a model" do
+    model = "quiet-#{System.unique_integer([:positive])}"
+
+    # capture_log sees every process's lines, and async writer tests log "No price for
+    # model" too, so only lines carrying this process's pid count.
+    tag = "pid=#{:erlang.pid_to_list(self())}"
+
+    log =
+      capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+        assert {_, warned} = Cost.apply(%{model: model, cost: nil}, %{}, MapSet.new())
+        assert warned == MapSet.new()
+        assert {_, ^warned} = Cost.apply(%{model: nil, input_tokens: 3, cost: nil}, %{}, warned)
+      end)
+
+    own = log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
+    refute Enum.any?(own, &(&1 =~ "No price for model"))
+  end
+end

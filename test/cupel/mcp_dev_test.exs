@@ -1,0 +1,308 @@
+defmodule Cupel.MCPDevTest do
+  use Cupel.ConnCase, async: true
+
+  alias Cupel.MCP.Result
+  alias Cupel.MCP.Tools.Dev
+  alias Cupel.Store
+  alias Cupel.Web.Load
+
+  @allowed %{"can_view" => true, "scopes" => :all}
+  @dev_only "query_sql and describe_tables exist only on a dev mount."
+
+  defp rpc(conn, path, method, params) do
+    message = %{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params}
+
+    conn
+    |> put_req_header("content-type", "application/json")
+    |> post(path, Jason.encode!(message))
+  end
+
+  # {isError, decoded JSON or the raw text}
+  defp call_tool(conn, path, name, args) do
+    %{"result" => %{"content" => [%{"type" => "text", "text" => text}], "isError" => error?}} =
+      conn
+      |> rpc(path, "tools/call", %{"name" => name, "arguments" => args})
+      |> json_response(200)
+
+    case Jason.decode(text) do
+      {:ok, decoded} -> {error?, decoded}
+      {:error, _} -> {error?, text}
+    end
+  end
+
+  defp names(conn, path) do
+    %{"result" => %{"tools" => tools}} =
+      conn |> rpc(path, "tools/list", %{}) |> json_response(200)
+
+    Enum.map(tools, & &1["name"])
+  end
+
+  # The dev mount reads its config from the session too, and needs no viewer.
+  defp dev(conn, config \\ %{}), do: viewer_conn(conn, %{}, config)
+
+  defp sql(conn, sql, args \\ %{}, config \\ %{}),
+    do: call_tool(dev(conn, config), "/dev-mcp", "query_sql", Map.put(args, "sql", sql))
+
+  defp store!(spans, config \\ config()),
+    do: assert({:ok, %{invalid: 0}} = Store.insert_all(spans, config: config))
+
+  defp count do
+    %{rows: [[n]]} = Repo.query!("SELECT count(*) FROM cupel_spans")
+    n
+  end
+
+  # TC-1.21.1
+  describe "which mount lists which tools" do
+    test "a dev mount adds the SQL tools; a resolver mount refuses them", %{conn: conn} do
+      dev_names = names(dev(conn), "/dev-mcp")
+      assert "describe_tables" in dev_names
+      assert "query_sql" in dev_names
+      assert "load_guide" in dev_names
+
+      mcp_names = names(viewer_conn(conn, @allowed), "/mcp")
+      assert "load_guide" in mcp_names
+      refute "describe_tables" in mcp_names
+      refute "query_sql" in mcp_names
+
+      for tool <- ["query_sql", "describe_tables"] do
+        assert {true, @dev_only} =
+                 call_tool(viewer_conn(conn, @allowed), "/mcp", tool, %{"sql" => "select 1"})
+      end
+    end
+
+    test "load_guide serves the shipped guides; sql only on a dev mount", %{conn: conn} do
+      mcp = viewer_conn(conn, @allowed)
+
+      assert {false, "# Cupel traces" <> _} =
+               call_tool(mcp, "/mcp", "load_guide", %{"topic" => "traces"})
+
+      assert {false, "# Cupel evals" <> _} =
+               call_tool(mcp, "/mcp", "load_guide", %{"topic" => "evals"})
+
+      assert {true, message} = call_tool(mcp, "/mcp", "load_guide", %{"topic" => "sql"})
+      assert message == "Invalid argument topic: must be one of traces, evals."
+
+      assert {false, "# Cupel SQL" <> _} =
+               call_tool(dev(conn), "/dev-mcp", "load_guide", %{"topic" => "sql"})
+
+      assert {false, text} = call_tool(mcp, "/mcp", "load_guide", %{"topic" => "traces"})
+      assert text == File.read!(Application.app_dir(:cupel, "priv/cupel/guides/traces.md"))
+    end
+  end
+
+  # TC-1.21.2
+  describe "describe_tables and query_sql over stored spans" do
+    setup do
+      spans =
+        [spans: 25, kind: :llm, model: "gpt-4o"]
+        |> trace()
+        |> Enum.with_index()
+        |> Enum.map(fn {span, i} ->
+          started = DateTime.add(~U[2026-11-01 00:00:00.000000Z], i, :second)
+          cost = if rem(i, 2) == 0, do: Decimal.new("0.0125")
+          %{span | started_at: started, cost: cost}
+        end)
+
+      store!(spans)
+      :ok
+    end
+
+    test "describe_tables lists cupel_spans with its columns and indexes", %{conn: conn} do
+      assert {false, %{"prefix" => "public", "tables" => tables}} =
+               call_tool(dev(conn), "/dev-mcp", "describe_tables", %{})
+
+      assert [%{"name" => "cupel_spans", "columns" => columns, "indexes" => indexes}] = tables
+      assert %{"name" => "trace_id", "type" => "text", "nullable" => false} in columns
+      assert %{"name" => "cost", "type" => "numeric", "nullable" => true} in columns
+
+      definitions = Enum.map(indexes, & &1["definition"])
+      assert Enum.any?(definitions, &(&1 =~ "UNIQUE INDEX" and &1 =~ "(trace_id, span_id)"))
+      assert Enum.any?(definitions, &(&1 =~ "(scope, started_at)"))
+    end
+
+    test "a SELECT returns at most limit rows with JSON-safe values", %{conn: conn} do
+      assert {false, result} =
+               sql(
+                 conn,
+                 "select span_id, cost, started_at from cupel_spans order by started_at",
+                 %{"limit" => 10}
+               )
+
+      assert %{"columns" => ["span_id", "cost", "started_at"], "rows" => rows} = result
+      assert result["row_count"] == 10
+      assert result["truncated"] == true
+      assert length(rows) == 10
+
+      [[_, cost, started] | _] = rows
+      assert cost == "0.0125"
+      assert {:ok, ~U[2026-11-01 00:00:00.000000Z], 0} = DateTime.from_iso8601(started)
+      assert Enum.at(rows, 1) |> Enum.at(1) == nil
+    end
+
+    # Review #6 finding 10: a JSON null is an absent argument (AC-1.21.5).
+    test "a null limit takes its default; a null sql is missing", %{conn: conn} do
+      assert {false, %{"rows" => [[1]], "row_count" => 1}} =
+               sql(conn, "select 1", %{"limit" => nil})
+
+      assert {true, "Missing argument sql."} =
+               call_tool(dev(conn), "/dev-mcp", "query_sql", %{"sql" => nil})
+    end
+
+    test "a NUL byte in the SQL is a tool error naming it, not the database-down text",
+         %{conn: conn} do
+      assert {true, message} = sql(conn, "select 'a\u0000b'")
+      refute message == Load.unavailable_message()
+      assert {false, %{"rows" => [[1]]}} = sql(conn, "select 1")
+    end
+
+    test "a Postgres error is a tool error with its message", %{conn: conn} do
+      assert {true, message} = sql(conn, "select nope from cupel_spans")
+      assert message =~ ~s(column "nope" does not exist)
+    end
+
+    test "search_path is the instance's prefix; an interval comes back inspected", %{conn: conn} do
+      prefix = "cupel_q_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE TABLE "#{prefix}".cupel_spans (LIKE public.cupel_spans INCLUDING ALL)]
+      )
+
+      store!(trace(spans: 1), config(prefix: prefix))
+
+      assert {false, %{"row_count" => 1, "rows" => [[age]]}} =
+               sql(conn, "select now() - started_at as age from cupel_spans", %{}, %{
+                 prefix: prefix
+               })
+
+      assert age =~ "Postgrex.Interval"
+    end
+
+    test "an unreachable database is the dashboard's text with HTTP 200", %{conn: conn} do
+      assert {true, text} = sql(conn, "select 1", %{}, %{repo: Cupel.Test.FailingRepo})
+      assert text == Load.unavailable_message()
+
+      assert {true, ^text} =
+               call_tool(
+                 dev(conn, %{repo: Cupel.Test.FailingRepo}),
+                 "/dev-mcp",
+                 "describe_tables",
+                 %{}
+               )
+    end
+  end
+
+  # TC-1.21.3
+  describe "writes and second statements are refused" do
+    setup do
+      store!(trace(spans: 1))
+      :ok
+    end
+
+    test "a write is a Postgres error and changes nothing", %{conn: conn} do
+      before = count()
+
+      assert {true, message} = sql(conn, "delete from cupel_spans")
+      assert message =~ "syntax error"
+
+      assert {true, message} =
+               sql(conn, "with d as (delete from cupel_spans returning *) select * from d")
+
+      assert message =~ "data-modifying statement"
+
+      assert {true, message} = sql(conn, "select * from cupel_spans for update")
+      assert message =~ "read-only transaction"
+
+      assert count() == before
+    end
+
+    test "a second statement is refused before the database is touched", %{conn: conn} do
+      # FailingRepo raises on any call, so the refusal proves no query ran.
+      failing = %{repo: Cupel.Test.FailingRepo}
+
+      assert {true, "Send one SQL statement at a time."} =
+               sql(conn, "select 1; select 2", %{}, failing)
+
+      assert {false, %{"rows" => [[";"]], "columns" => ["x"]}} = sql(conn, "select ';' as x;")
+    end
+
+    test "a slow statement is cancelled at dashboard_query_timeout", %{conn: conn} do
+      assert {true, text} =
+               sql(conn, "select pg_sleep(10)", %{}, %{dashboard_query_timeout: 50})
+
+      assert text == Load.timeout_no_range_message()
+    end
+  end
+
+  describe "the statement splitter" do
+    test "a ; inside quotes or comments is not a second statement" do
+      for sql <- [
+            "select ';'",
+            "select 'it''s; fine'",
+            ~S"select E'a\'; b'",
+            ~s(select 1 as ";"),
+            "select $$;$$",
+            "select $tag$ ; $ $tag$",
+            "select 1 -- ; select 2",
+            "select 1 /* ; /* nested ; */ ; */",
+            "select foo$bar from t"
+          ] do
+        assert {:ok, ^sql} = Dev.statement(sql), "expected one statement: #{sql}"
+      end
+    end
+
+    test "one trailing ; and trailing comments are stripped or allowed" do
+      assert {:ok, "select 1"} = Dev.statement("select 1;")
+      assert {:ok, "select 1"} = Dev.statement("select 1; -- done\n  /* end */ ")
+    end
+
+    test "a second statement is found" do
+      for sql <- ["select 1; select 2", "select ';'; delete from t", "select $1; select 2"] do
+        assert :many = Dev.statement(sql), "expected two statements: #{sql}"
+      end
+    end
+
+    # Review #6 finding 11: only a standalone e/E opens an escape string.
+    test "an identifier ending in e before a quote is not an E'' string", %{conn: conn} do
+      for sql <- [~S"select date'x\', ';' as y", ~S"select e'a\'b;c'", ~S"select x.e'a'"] do
+        assert {:ok, ^sql} = Dev.statement(sql), "expected one statement: #{sql}"
+      end
+
+      for sql <- [~S"select date'2024\'; select 2 --'", ~S"select E'x'; select 2"] do
+        assert :many = Dev.statement(sql), "expected two statements: #{sql}"
+      end
+
+      assert {false, %{"rows" => [["x\\", ";"]]}} =
+               sql(conn, ~S"select text'x\' as x, ';' as y")
+
+      assert {true, "Send one SQL statement at a time."} =
+               sql(conn, ~S"select date'2024\'; select 2 --'")
+    end
+
+    test "an empty statement is a tool error", %{conn: conn} do
+      assert {true, "Send one SQL statement; this one is empty."} = sql(conn, " ; ")
+    end
+
+    test "a trailing -- comment does not swallow the wrapper", %{conn: conn} do
+      assert {false, %{"rows" => [[1]]}} = sql(conn, "select 1 as n -- the answer")
+    end
+  end
+
+  describe "values" do
+    test "uuid bytes, other bytes and structs" do
+      uuid =
+        <<0xA0, 0xEE, 0xBC, 0x99, 0x9C, 0x0B, 0x4E, 0xF8, 0xBB, 0x6D, 0x6B, 0xB9, 0xBD, 0x38,
+          0x0A, 0x11>>
+
+      assert Dev.value(uuid) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+      assert Dev.value(<<0xFF, 0xFE>>) == inspect(<<0xFF, 0xFE>>)
+      assert Dev.value(%{"a" => [Decimal.new("1.50")]}) == %{"a" => ["1.5"]}
+      assert Dev.value(~D[2026-11-12]) == "2026-11-12"
+    end
+
+    test "a text payload over the cap becomes the note" do
+      assert Result.encode({:text, "short"}, nil, 100) == "short"
+      assert %{"truncated" => true} = Jason.decode!(Result.encode({:text, "xxxxx"}, nil, 3))
+    end
+  end
+end

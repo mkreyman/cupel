@@ -1,0 +1,293 @@
+defmodule Cupel.Config do
+  @moduledoc false
+
+  # The validated configuration of one Cupel instance. Every setting arrives as an option
+  # on the child spec, the router macro or the function call; Cupel never reads the
+  # application environment. Each story adds its keys to @schema and to the struct.
+
+  @schema [
+    name: [type: :atom, default: Cupel],
+    repo: [type: :module, required: true],
+    prefix: [type: :string, default: "public"],
+    # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
+    dashboard_query_timeout: [type: :pos_integer, default: 5_000],
+    dashboard_store: [type: :module, default: Cupel.Store],
+    redactors: [type: :redactors, default: []],
+    retention: [type: :retention, default: {30, :day}],
+    prune_interval: [type: :pos_integer, default: 3_600_000],
+    prune_initial_delay: [type: :pos_integer, default: 60_000],
+    writer_batch_size: [type: :pos_integer, default: 100],
+    writer_flush_interval_ms: [type: :pos_integer, default: 1_000],
+    writer_buffer_size: [type: :pos_integer, default: 10_000],
+    writer_insert_timeout_ms: [type: :pos_integer, default: 15_000],
+    writer_backoff_min_ms: [type: :pos_integer, default: 1_000],
+    writer_backoff_max_ms: [type: :pos_integer, default: 30_000],
+    prices: [type: :prices, default: %{}],
+    # US-1.18: crash isolation. Each stored field is bounded; the work tree restarts at most
+    # max_restarts times in max_seconds, then the Guardian restarts it with backoff.
+    max_field_bytes: [type: :pos_integer, default: 65_536],
+    # The writer's buffer, by the bytes it counts itself (:erlang.external_size/1 of each
+    # buffered span), so large off-heap binaries count too.
+    max_writer_bytes: [type: :pos_integer, default: 268_435_456],
+    max_restarts: [type: :non_neg_integer, default: 3],
+    max_seconds: [type: :pos_integer, default: 5],
+    restart_backoff_min_ms: [type: :pos_integer, default: 1_000],
+    restart_backoff_max_ms: [type: :pos_integer, default: 300_000],
+    restart_stable_ms: [type: :pos_integer, default: 60_000],
+    restart_send_after: [type: {:fun, 3}, default: &Process.send_after/3],
+    restart_rand: [type: {:fun, 1}, default: &:rand.uniform/1],
+    # US-1.19: the MCP endpoint. Span content stays out of tool results unless enabled,
+    # and every result is capped in bytes.
+    mcp_include_content: [type: :boolean, default: false],
+    mcp_max_result_bytes: [type: :pos_integer, default: 32_768]
+  ]
+
+  @keys Keyword.keys(@schema)
+
+  defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end)
+
+  @type t :: %__MODULE__{
+          name: atom(),
+          repo: module(),
+          prefix: String.t(),
+          dashboard_query_timeout: pos_integer(),
+          dashboard_store: module(),
+          redactors: [{module(), keyword()}],
+          retention: {pos_integer(), :day | :hour | :minute},
+          prune_interval: pos_integer(),
+          prune_initial_delay: pos_integer(),
+          writer_batch_size: pos_integer(),
+          writer_flush_interval_ms: pos_integer(),
+          writer_buffer_size: pos_integer(),
+          writer_insert_timeout_ms: pos_integer(),
+          writer_backoff_min_ms: pos_integer(),
+          writer_backoff_max_ms: pos_integer(),
+          prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}},
+          max_field_bytes: pos_integer(),
+          max_writer_bytes: pos_integer(),
+          max_restarts: non_neg_integer(),
+          max_seconds: pos_integer(),
+          restart_backoff_min_ms: pos_integer(),
+          restart_backoff_max_ms: pos_integer(),
+          restart_stable_ms: pos_integer(),
+          restart_send_after: (pid(), term(), non_neg_integer() -> term()),
+          restart_rand: (pos_integer() -> pos_integer()),
+          mcp_include_content: boolean(),
+          mcp_max_result_bytes: pos_integer()
+        }
+
+  @type type ::
+          :module
+          | :atom
+          | :string
+          | :boolean
+          | :pos_integer
+          | :non_neg_integer
+          | {:list, type()}
+          | {:in, [term()]}
+          | {:fun, non_neg_integer()}
+          | :redactors
+          | :retention
+          | :prices
+
+  @doc "The keys every configuration accepts."
+  @spec keys() :: [atom()]
+  def keys, do: @keys
+
+  @doc """
+  Validates `opts` and returns a `%Cupel.Config{}`, filling every key not given with its
+  default. Raises `ArgumentError` naming the option on an unknown key, a missing required
+  key or a value of the wrong type.
+  """
+  @spec validate!(keyword()) :: t()
+  def validate!(opts) when is_list(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "Cupel options must be a keyword list, got: #{inspect(opts)}"
+    end
+
+    Enum.each(opts, fn {key, _} ->
+      unless Keyword.has_key?(@schema, key) do
+        raise ArgumentError, "unknown Cupel option #{inspect(key)}"
+      end
+    end)
+
+    Enum.each(@schema, fn {key, spec} ->
+      if spec[:required] && !Keyword.has_key?(opts, key), do: raise_missing(key)
+    end)
+
+    Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
+
+    opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
+
+    struct!(__MODULE__, opts)
+  end
+
+  def validate!(opts) do
+    raise ArgumentError, "Cupel options must be a keyword list, got: #{inspect(opts)}"
+  end
+
+  @doc """
+  Stores `config` under `{Cupel.Config, config.name}`. The only `:persistent_term` write in
+  the package, called from `Cupel.init/1` before any child starts.
+  """
+  @spec put(t()) :: :ok
+  def put(%__MODULE__{name: name} = config) do
+    key = {__MODULE__, name}
+
+    # A restart with the same opts writes an equal struct; skip the write so the
+    # persistent_term global GC only runs when the configuration really changed.
+    case :persistent_term.get(key, nil) do
+      ^config -> :ok
+      _ -> :persistent_term.put(key, config)
+    end
+  end
+
+  @doc "Returns the configuration of the instance started as `Cupel`."
+  @spec get() :: t()
+  def get, do: get(Cupel)
+
+  @doc """
+  Returns the configuration of the instance started under `name`. Raises `RuntimeError`
+  when no instance was started under that name.
+  """
+  @spec get(atom()) :: t()
+  def get(name) do
+    case fetch(name) do
+      {:ok, config} ->
+        config
+
+      :error ->
+        raise "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
+    end
+  end
+
+  @doc "Returns `{:ok, config}` for a started instance, `:error` otherwise. Never raises."
+  @spec fetch(atom()) :: {:ok, t()} | :error
+  def fetch(name) do
+    case :persistent_term.get({__MODULE__, name}, nil) do
+      %__MODULE__{} = config -> {:ok, config}
+      _ -> :error
+    end
+  end
+
+  defp raise_missing(:repo) do
+    raise ArgumentError,
+          "Cupel needs :repo, the Ecto repo it writes to, for example {Cupel, repo: MyApp.Repo}"
+  end
+
+  defp raise_missing(key), do: raise(ArgumentError, "Cupel needs #{inspect(key)}")
+
+  defp check_type!(key, value, type) do
+    unless valid?(value, type) do
+      raise ArgumentError,
+            "Cupel option #{inspect(key)} must be #{describe(type)}, got: #{inspect(value)}"
+    end
+  end
+
+  defp valid?(value, :module), do: is_atom(value) and not is_nil(value) and not is_boolean(value)
+  defp valid?(value, :atom), do: is_atom(value) and value not in [nil, true, false]
+  defp valid?(value, :string), do: is_binary(value)
+  defp valid?(value, :boolean), do: is_boolean(value)
+  defp valid?(value, :pos_integer), do: is_integer(value) and value > 0
+  defp valid?(value, :non_neg_integer), do: is_integer(value) and value >= 0
+  defp valid?(value, {:list, t}), do: is_list(value) and Enum.all?(value, &valid?(&1, t))
+  defp valid?(value, {:in, values}), do: value in values
+  defp valid?(value, {:fun, arity}), do: is_function(value, arity)
+
+  defp valid?(value, :prices),
+    do: is_map(value) and not is_struct(value) and Enum.all?(Map.keys(value), &is_binary/1)
+
+  defp valid?(value, :redactors) do
+    is_list(value) and
+      Enum.all?(value, fn
+        {module, opts} -> valid?(module, :module) and is_list(opts) and Keyword.keyword?(opts)
+        module -> valid?(module, :module)
+      end)
+  end
+
+  defp valid?({n, unit}, :retention),
+    do: valid?(n, :pos_integer) and unit in [:day, :hour, :minute]
+
+  defp valid?(_value, :retention), do: false
+
+  # Turns each validated value into the shape the struct holds. A redactor entry becomes
+  # {module, opts} (a bare module gets []), and its module must be loaded and export redact/2,
+  # so a typo fails the boot instead of every span at write time.
+  defp normalize(:redactors, redactors) do
+    Enum.map(redactors, fn entry ->
+      {module, opts} =
+        case entry do
+          {module, opts} -> {module, opts}
+          module -> {module, []}
+        end
+
+      unless Code.ensure_loaded?(module) and function_exported?(module, :redact, 2) do
+        raise ArgumentError, "Cupel redactor #{inspect(module)} does not define redact/2"
+      end
+
+      {module, opts}
+    end)
+  end
+
+  # Each price becomes a Decimal (USD per 1M tokens); anything else names its model.
+  defp normalize(:prices, prices) do
+    Map.new(prices, fn {model, entry} -> {model, normalize_price!(model, entry)} end)
+  end
+
+  defp normalize(_key, value), do: value
+
+  defp normalize_price!(model, %{input: input, output: output} = entry) do
+    with {:ok, input} <- to_price(input), {:ok, output} <- to_price(output) do
+      %{input: input, output: output}
+    else
+      _ -> raise_price!(model, entry)
+    end
+  end
+
+  defp normalize_price!(model, entry), do: raise_price!(model, entry)
+
+  defp to_price(%Decimal{} = d), do: finite_non_negative(d)
+  defp to_price(n) when is_integer(n), do: finite_non_negative(Decimal.new(n))
+
+  defp to_price(s) when is_binary(s) do
+    case Decimal.parse(s) do
+      {d, ""} -> finite_non_negative(d)
+      _ -> :error
+    end
+  end
+
+  defp to_price(_), do: :error
+
+  defp finite_non_negative(d) do
+    if Decimal.inf?(d) or Decimal.nan?(d) or Decimal.negative?(d), do: :error, else: {:ok, d}
+  end
+
+  defp raise_price!(model, entry) do
+    raise ArgumentError,
+          "Cupel :prices for #{inspect(model)}: input and output must be non-negative " <>
+            "Decimals, integers or decimal strings (USD per 1M tokens), got: #{inspect(entry)}"
+  end
+
+  defp describe(:module), do: "a module"
+  defp describe(:atom), do: "an atom other than nil, true or false"
+  defp describe(:string), do: "a string"
+  defp describe(:boolean), do: "a boolean"
+  defp describe(:pos_integer), do: "a positive integer"
+  defp describe(:non_neg_integer), do: "a non-negative integer"
+  defp describe({:list, t}), do: "a list of #{plural(t)}"
+  defp describe({:in, values}), do: "one of #{inspect(values)}"
+  defp describe({:fun, arity}), do: "a function of arity #{arity}"
+  defp describe(:prices), do: "a map of model name strings to %{input: price, output: price}"
+  defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
+
+  defp describe(:retention),
+    do: "{n, unit} with n a positive integer and unit :day, :hour or :minute"
+
+  defp plural(:module), do: "modules"
+  defp plural(:atom), do: "atoms"
+  defp plural(:string), do: "strings"
+  defp plural(:boolean), do: "booleans"
+  defp plural(:pos_integer), do: "positive integers"
+  defp plural(:non_neg_integer), do: "non-negative integers"
+  defp plural(t), do: "values that are #{describe(t)}"
+end

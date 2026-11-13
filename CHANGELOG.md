@@ -1,0 +1,134 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+
+### Added
+
+- `{Cupel, repo: MyApp.Repo}` child spec and `Cupel.Config`, which validates every option at
+  start and names the bad one (US-1.1).
+- `cupel_dashboard "/cupel", resolver: MyApp.CupelResolver` mounts the dashboard in the
+  host router; the `Cupel.Resolver` behaviour decides who may view and which scopes they
+  see, failing closed (`[:cupel, :resolver, :error]`) when it raises or answers outside its
+  contract. Refused viewers get a 403 page. The dashboard ships its own prebuilt CSS and JS,
+  and `mix dev` runs a demo host on port 4040 (US-1.10).
+- `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
+  its own migration, creating `cupel_spans` and its indexes; the installed version is the
+  table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
+  the one check that turns a span map into a row (US-1.2).
+- `Cupel.Redactor` behaviour, the `:redactors` option and the built-in redactors
+  `Cupel.Redactor.DropKeys`, `Cupel.Redactor.Mask` and `Cupel.Redactor.HashContent`; a
+  failing redactor fails the span instead of letting it through unredacted, and an instance
+  started with no redactor logs one warning (US-1.4).
+- `Cupel.Store`: idempotent chunked `insert_all/2`, paginated `list_traces/1` and
+  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`, which
+  returns at most `:max_spans` spans (default 2,000) and says when it truncated; a viewer's
+  `:scopes` restrict every read, and database failures return `{:error, :timeout}` or
+  `{:error, :unavailable}` instead of raising, and a call with no `:config` while no
+  instance is started returns `{:error, :not_started}` (US-1.3).
+- `Cupel.Writer`: one buffered writer per instance that redacts each span once, inserts in
+  batches (100 spans or 1 s), retries with jittered backoff (`Cupel.Backoff`), drops the
+  oldest spans past its 10,000-span bound, and drains on shutdown; `Writer.enqueue/2` never
+  waits and never raises. Options `writer_batch_size`, `writer_flush_interval_ms`,
+  `writer_buffer_size`, `writer_insert_timeout_ms`, `writer_backoff_min_ms` and
+  `writer_backoff_max_ms` (US-1.5).
+- `Cupel.trace/3`, `Cupel.span/3`, `Cupel.annotate/1` and `Cupel.record_llm_call/1`: spans
+  built in the calling process and sent to the instance's writer without waiting; a raise,
+  throw or exit is recorded as an error span and propagates unchanged; scope and instance
+  are inherited from the parent span, and `Cupel.Context.attach/1` carries the trace into
+  a Task (US-1.6).
+- `:prices` option (USD per 1M input and output tokens per model) and `Cupel.Cost`: the
+  writer sets each LLM span's cost after redaction, leaves it blank for an unpriced model,
+  and logs "No price for model X: cost is blank." once per model (US-1.8).
+- Retention: each instance runs a pruner that deletes spans older than `:retention`
+  (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
+  `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
+  `[:cupel, :pruner, :run]` (US-1.9).
+- The trace list at the dashboard's mount root: one row per trace with its models, status,
+  tokens, cost, latency, start time and scope, counted over the viewer's scopes only;
+  filters for scope, model, status, time range and name kept in the URL; 50 per page; empty
+  states that tell "nothing recorded yet" from "nothing matches" from "nothing recent"; the
+  no-redactor banner; and a flash that keeps the last rows when the database is slow or
+  unreachable. At phone width each trace is a card. `Cupel.Store` gains a `:name` filter
+  and `trace_totals/2`; `mix dev` installs Cupel's tables and seeds demo traces (US-1.11).
+- The trace detail screen at `<mount>/traces/:trace_id`: the trace's spans as a tree that
+  collapses on the client, and a panel for the selected span (kept in the URL) with its
+  model, tokens, cost, duration, error, and its input and output as messages or JSON, each
+  field cut at 100 KB with a note. With nothing selected the panel shows the first span
+  that failed, else the root. A trace outside the viewer's scopes looks exactly like one
+  that never existed, and a slow or unreachable database shows a flash instead (US-1.12).
+- `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry traces exporter that stores GenAI and
+  OpenInference spans (ReqLLM, LangChain, agent_obs) as Cupel spans through the instance's
+  writer, with the scope read from a configurable attribute (`"cupel.scope"`). It compiles
+  only when the host has `:opentelemetry`; a record it cannot map is skipped and reported
+  as `[:cupel, :internal_error]` (US-1.7).
+- Crash isolation: `{Cupel, opts}` is a `:transient` supervisor with id `{Cupel, name}`;
+  the writer, task supervisor and pruner run in a work tree (`:max_restarts` 3 in
+  `:max_seconds` 5) that `Cupel.Guardian` restarts with backoff (`:restart_backoff_min_ms`
+  1 s to `:restart_backoff_max_ms` 5 min, reset after `:restart_stable_ms` 60 s up),
+  reporting `[:cupel, :tree, :down]` and `[:cupel, :tree, :up]`, so a fault in Cupel never
+  spends the host's restart intensity. `trace/3`, `span/3`, `annotate/1`,
+  `record_llm_call/1` and `Writer.enqueue/2` never raise from Cupel's own code and report
+  `[:cupel, :internal_error]`; enqueue drops a span over `:max_span_bytes` (1 MiB) as
+  `:too_large` and refuses a writer over `:max_writer_bytes` (256 MiB) as `:overloaded`;
+  the writer truncates input, output and attributes past `:max_field_bytes` (64 KiB) after
+  redaction, and drops its oldest buffered spans as `:buffer_full` while the bytes it
+  counts for them (`:erlang.external_size/1`, so off-heap binaries included) exceed the
+  `:max_writer_bytes` option (US-1.18).
+- `cupel_mcp "/cupel/mcp", resolver: R`: an MCP endpoint (2025-06-18, Streamable HTTP POST,
+  no sessions) with the tools `search_traces`, `get_trace` and `usage_summary`, gated by
+  the dashboard's resolver and scopes. Results are capped at `:mcp_max_result_bytes`
+  (32 KiB), content is left out unless `:mcp_include_content` is true, store errors are
+  tool errors, and each call emits `[:cupel, :mcp, :call]`. `Cupel.Store.usage/1` gives
+  calls, errors, tokens, cost and p95 per model, name or scope (US-1.19).
+- MCP `load_guide` on every mount, serving the markdown guides shipped in
+  `priv/cupel/guides` (`traces`, `evals`; `sql` on a dev mount only). On a mount that
+  admits viewers through `allow_dev: true` in `:dev`, `describe_tables` lists Cupel's
+  tables with their columns and indexes and `query_sql` runs one `SELECT` (at most 500
+  rows, default 100) in a rolled-back `READ ONLY` transaction with the instance's
+  `statement_timeout` and `search_path`; any other mount refuses both.
+  `mix cupel.gen.skill [--force]` writes `.claude/skills/cupel/SKILL.md` with the same
+  guides (US-1.21).
+
+### Fixed
+
+- OpenTelemetry ingest moves every attribute that carries prompt, completion, message,
+  tool or document text (OpenInference and GenAI conventions) out of `attributes` into
+  `input` or `output`, so every redactor sees it; `HashContent` alone no longer leaves
+  such text in clear (review #6 finding 6). A JSON scalar string stays a string.
+- The store's reads never send Postgres text it would refuse: a trace id, `:model`,
+  `:name` or `:scope` filter with a NUL byte or invalid UTF-8 is not found or matches
+  nothing instead of reporting the database unavailable, and such `:scopes` entries are
+  dropped (review #6 finding 5).
+- The trace list's row links and its newest-trace link percent-encode the trace id the
+  same way the detail page does, so an id holding `/`, `?` or `#` opens its own trace
+  (review #6, finding 8).
+- The AC-1.12.8 browser check seeds a trace taller than a phone screen and asserts the
+  panel's top moves into the viewport, so it fails when the scroll-to dispatch or its
+  listener is removed (review #6, finding 9).
+- An MCP tool argument sent as JSON `null` counts as absent, so its default applies and a
+  required one is reported missing; a fault inside a tool handler or while encoding its
+  result is a generic `isError` result plus `[:cupel, :internal_error]`, never an HTTP 500
+  (review #6, finding 10).
+- `query_sql`'s statement check treats `E'...'` as an escape string only when the `E`
+  stands alone, so `date'...'` and `x.e'...'` are read as plain literals (review #6,
+  finding 11).
+- A normal shutdown and `Cupel.Writer.flush/2` during a retry backoff send the buffer at
+  once instead of dropping it, and `stats/1` reports no backoff once it is cancelled
+  (review #6, finding 1).
+- `Cupel.Writer.flush/2` past its deadline returns `{:error, :timeout}` and leaves a healthy
+  insert in flight to finish, and `flush(server, :infinity)` works; each insert is still
+  bounded by `writer_insert_timeout_ms` (review #6, finding 4).
+- A `:scope` given as an integer or an atom is stored as its string; any other non-string
+  value records nothing and emits `[:cupel, :internal_error]` instead of falling back to the
+  parent's scope (review #6, finding 2); every span and LLM call opened inside it is dropped
+  too, so none falls back to the enclosing scope. `Cupel.Context` gains `dropped`.
+- `mix dev` seeds its 120 demo traces on an empty database again: it counts before inserting
+  the two fixed traces.
+- The `:name` option refuses `nil`, `true` and `false`, and a span's `:instance` of `true`
+  or `false` is ignored like `nil` (review #6, finding 3).
+- A truncated struct, tuple or other value that is not plain JSON is stored as a marker
+  without a `"head"`, so content a redactor left unchanged never reaches storage; a plain
+  JSON value's head is the start of its JSON (review #6, finding 7).

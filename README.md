@@ -12,6 +12,85 @@ It reads OpenTelemetry GenAI spans, so it works with ReqLLM, LangChain,
 agent_obs, or a hand-written client. Because it emits and reads standard spans,
 you can still send the same traces to Arize Phoenix or Langfuse.
 
-Status: design. See `docs/DESIGN.md` and `docs/user_stories/`.
+## Installation
+
+```elixir
+def deps do
+  [{:cupel, github: "mkreyman/cupel"}]
+end
+```
+
+Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
+Call `up` and `down` from `up/0` and `down/0`, not from `change/0`; a later Cupel release adds
+a migration that calls `up(version: 2)`:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddCupel do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 1)
+  def down, do: Cupel.Migration.down(version: 1)
+end
+```
+
+Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
+give Cupel the same `prefix:` option.
+
+Then add Cupel to your application's supervision tree, after your repo:
+
+```elixir
+children = [
+  MyApp.Repo,
+  {Cupel, repo: MyApp.Repo}
+]
+```
+
+## Connecting a coding agent (MCP)
+
+Mount the MCP endpoint in your router, behind the pipeline that authenticates your API
+callers. Access is decided by the same resolver as the dashboard, and every tool sees
+only the viewer's scopes:
+
+```elixir
+scope "/" do
+  pipe_through [:api, :require_api_token]
+  cupel_mcp "/cupel/mcp", resolver: MyAppWeb.CupelResolver
+end
+```
+
+The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`, which
+returns a markdown guide (`traces` or `evals`) on which tool answers which question. Span
+input and output stay out of tool results unless you start Cupel with
+`mcp_include_content: true`, and each result is capped at `mcp_max_result_bytes`
+(default 32,768).
+
+On a development host, mount with `allow_dev: true` and connect Claude Code with:
+
+```sh
+claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
+```
+
+A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
+`describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
+(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout), and the
+`sql` guide. Every viewer of such a mount already sees every scope; a router compiled
+in any other environment never lists these tools.
+
+To teach Claude Code about Cupel without an MCP round trip, write a skill holding the
+same guides:
+
+```sh
+mix cupel.gen.skill          # writes .claude/skills/cupel/SKILL.md
+mix cupel.gen.skill --force  # overwrites it
+```
+
+On a production host, send the header your API pipeline expects:
+
+```sh
+claude mcp add --transport http cupel https://myapp.example/cupel/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Status: in development. See `docs/DESIGN.md` and `docs/user_stories/`.
 
 License: Apache-2.0.
