@@ -195,13 +195,8 @@ defmodule Cupel.Web.TraceDetailLive do
 
   defp span_path(socket, span_id),
     do:
-      trace_path(socket.assigns.cupel_path, socket.assigns.trace_id) <>
+      Format.trace_path(socket.assigns.cupel_path, socket.assigns.trace_id) <>
         "?" <> URI.encode_query(span: span_id)
-
-  defp trace_path(base, trace_id),
-    do:
-      String.trim_trailing(base, "/") <>
-        "/traces/" <> URI.encode(trace_id, &URI.char_unreserved?/1)
 
   ## Render
 

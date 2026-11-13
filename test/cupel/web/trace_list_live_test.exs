@@ -74,6 +74,40 @@ defmodule Cupel.Web.TraceListLiveTest do
     assert row_ids(view) == ["trace-#{id}"]
   end
 
+  # Review #6 finding 8: a trace id with reserved URL characters still opens its own trace.
+  describe "links to a trace id with reserved characters" do
+    defp open_link(conn, list, selector) do
+      {:ok, view, _} = list |> element(selector) |> render_click() |> follow_redirect(conn)
+      view
+    end
+
+    defp assert_detail_of(view, name) do
+      assert has_element?(view, "#span-name", name)
+      refute render(view) =~ "This trace has no spans, or they were pruned."
+    end
+
+    test "row links", %{conn: conn} do
+      root!(trace_id: "order/42", name: "order-root")
+      root!(trace_id: "run?1#a", name: "run-root")
+      root!(trace_id: "run", name: "decoy-root")
+      conn = viewer(conn, :all)
+
+      {:ok, list, _} = live(conn, "/cupel")
+      assert_detail_of(open_link(conn, list, ~s(a[id="trace-link-order/42"])), "order-root")
+
+      {:ok, list, _} = live(conn, "/cupel")
+      assert_detail_of(open_link(conn, list, ~s(a[id="trace-link-run?1#a"])), "run-root")
+    end
+
+    test "the newest-trace link of the stale empty state", %{conn: conn} do
+      root!(trace_id: "run?1#a", name: "run-root", started_at: ago(40 * 86_400))
+      conn = viewer(conn, :all)
+
+      {:ok, list, _} = live(conn, "/cupel")
+      assert_detail_of(open_link(conn, list, "#cupel-newest-trace"), "run-root")
+    end
+  end
+
   # TC-1.11.4 (AC-1.11.2)
   test "a globex trace is never listed for an acme viewer, even with ?scope=globex", %{conn: conn} do
     acme = root!(scope: "acme", name: "acme-root")

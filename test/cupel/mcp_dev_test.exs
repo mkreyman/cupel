@@ -139,6 +139,15 @@ defmodule Cupel.MCPDevTest do
       assert Enum.at(rows, 1) |> Enum.at(1) == nil
     end
 
+    # Review #6 finding 10: a JSON null is an absent argument (AC-1.21.5).
+    test "a null limit takes its default; a null sql is missing", %{conn: conn} do
+      assert {false, %{"rows" => [[1]], "row_count" => 1}} =
+               sql(conn, "select 1", %{"limit" => nil})
+
+      assert {true, "Missing argument sql."} =
+               call_tool(dev(conn), "/dev-mcp", "query_sql", %{"sql" => nil})
+    end
+
     test "a Postgres error is a tool error with its message", %{conn: conn} do
       assert {true, message} = sql(conn, "select nope from cupel_spans")
       assert message =~ ~s(column "nope" does not exist)
@@ -244,6 +253,23 @@ defmodule Cupel.MCPDevTest do
       for sql <- ["select 1; select 2", "select ';'; delete from t", "select $1; select 2"] do
         assert :many = Dev.statement(sql), "expected two statements: #{sql}"
       end
+    end
+
+    # Review #6 finding 11: only a standalone e/E opens an escape string.
+    test "an identifier ending in e before a quote is not an E'' string", %{conn: conn} do
+      for sql <- [~S"select date'x\', ';' as y", ~S"select e'a\'b;c'", ~S"select x.e'a'"] do
+        assert {:ok, ^sql} = Dev.statement(sql), "expected one statement: #{sql}"
+      end
+
+      for sql <- [~S"select date'2024\'; select 2 --'", ~S"select E'x'; select 2"] do
+        assert :many = Dev.statement(sql), "expected two statements: #{sql}"
+      end
+
+      assert {false, %{"rows" => [["x\\", ";"]]}} =
+               sql(conn, ~S"select text'x\' as x, ';' as y")
+
+      assert {true, "Send one SQL statement at a time."} =
+               sql(conn, ~S"select date'2024\'; select 2 --'")
     end
 
     test "an empty statement is a tool error", %{conn: conn} do
