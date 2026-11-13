@@ -139,11 +139,27 @@ All notable changes to this project are documented in this file. The format foll
   span into a dataset by id, or by name in the span's own scope, creating it when absent;
   a repeat returns the existing example), `list_experiments`, `experiment_summary` and
   `compare_experiments`, which by default returns only the examples where some scorer's
-  score differs (at most `limit`, 20 by default, 50 at most; `more: true` when further
-  ones exist). Example content follows `mcp_include_content`. Tool arguments may now be
-  booleans. The `evals` guide describes the loop, and `initialize` points to it (US-1.20).
+  score differs (at most `limit`, 20 by default, 50 at most). One call scans at most 995
+  examples; `next_after` is set when the dataset continues past the scan, and passing it
+  back as `after` resumes there. Example content, stored error text and scorer details
+  follow `mcp_include_content`. Tool arguments may now be booleans. The `evals` guide
+  describes the loop, and `initialize` points to it (US-1.20).
 
 ### Fixed
+
+- `Cupel.Datasets.add_example/2` refuses a struct (a date, time or decimal) or an explicit
+  `nil` as `input`, `expected` or `metadata` with `{:error, changeset}`, so a dataset never
+  holds a row it cannot read back; a dataset deleted while a span is copied into it is
+  `{:error, :not_found}` (review #7, findings 1 to 3).
+- An eval run stores a task's or a scorer's error message that holds a NUL byte or invalid
+  UTF-8 with those bytes replaced, instead of failing the insert or raising; the judge's
+  reason gets the same treatment; a score past the float range is that scorer's error,
+  never a raise (review #7, findings 4 and 5).
+- `compare_experiments` pages by example id with a bounded scan per call and does not read
+  input, expected or output when content is off (review #7, findings 6 and 8).
+- Without `mcp_include_content`, `compare_experiments` omits stored error text and scorer
+  details, and `get_trace` omits span error text, since a redactor such as `HashContent`
+  leaves error text in clear (review #7, finding 7).
 
 - OpenTelemetry ingest moves every attribute that carries prompt, completion, message,
   tool or document text (OpenInference and GenAI conventions) out of `attributes` into
