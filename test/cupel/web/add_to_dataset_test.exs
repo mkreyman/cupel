@@ -204,6 +204,37 @@ defmodule Cupel.Web.AddToDatasetTest do
     assert {:ok, 0} = Datasets.count_examples(c.id, config: config())
   end
 
+  # G16 (AC-1.16.8: a failed copy writes nothing): a new dataset is created and the span
+  # copied in one transaction, so a span or root pruned since the page loaded leaves no
+  # empty new dataset behind.
+  test "a new dataset whose copy fails is not kept", %{conn: conn} do
+    [span] = insert!([span(scope: "t1", name: "pruned")])
+    [t2_root, t2_child] = insert!(trace(spans: 2, scope: nil) |> scoped_root("t1"))
+    conn = viewer(conn, :all)
+
+    {:ok, view, _} = live(conn, path(span.trace_id))
+    open_form(view)
+    Repo.delete_all(from(s in Cupel.Span, where: s.span_id == ^span.span_id))
+    view |> form("#add-to-dataset-form", add: %{dataset: "new"}) |> render_change()
+    submit(view, %{dataset: "new", name: "never-span"})
+    assert text(view, "#flash-error") == @span_gone
+
+    assert {:error, :not_found} =
+             Datasets.get_dataset_by_name("t1", "never-span", config: config())
+
+    {:ok, view, _} = live(conn, path(t2_root.trace_id) <> "?span=#{t2_child.span_id}")
+    open_form(view)
+    Repo.delete_all(from(s in Cupel.Span, where: s.span_id == ^t2_root.span_id))
+    view |> form("#add-to-dataset-form", add: %{dataset: "new"}) |> render_change()
+    submit(view, %{dataset: "new", name: "never-root"})
+    assert text(view, "#flash-error") == @trace_changed
+
+    assert {:error, :not_found} =
+             Datasets.get_dataset_by_name("t1", "never-root", config: config())
+
+    refute has_element?(view, "#added-to-dataset-link")
+  end
+
   # TC-1.16.8 (AC-1.16.7): a write that cannot reach the database.
   test "a failing write shows the flash and keeps the trace", %{conn: conn} do
     [span] = insert!([span(scope: "t1", name: "kept")])

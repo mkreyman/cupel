@@ -41,6 +41,10 @@ defmodule Cupel.Test.ScriptedStore do
   def get_trace(trace_id, opts),
     do: script(opts, {:error, :not_found}, fn -> Store.get_trace(trace_id, opts) end)
 
+  # The MCP usage_summary tool reads usage/1 through the dashboard store too.
+  @spec usage(keyword()) :: term()
+  def usage(opts), do: Store.usage(opts)
+
   defp script(opts, empty, delegate) do
     case opts[:model] do
       "__timeout__" -> {:error, :timeout}

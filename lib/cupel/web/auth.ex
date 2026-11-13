@@ -10,14 +10,19 @@ defmodule Cupel.Web.Auth do
 
   alias Cupel.Config
 
+  # :allowed_origins is cupel_mcp's only (G7): the origins a browser may call it from.
   @type access_opts :: %{
-          resolver: module() | nil,
-          allow_dev: boolean(),
-          env: atom(),
-          path: String.t(),
-          config: {module(), atom(), list()},
-          live_socket_path: String.t()
+          optional(:allowed_origins) => [origin()],
+          required(:resolver) => module() | nil,
+          required(:allow_dev) => boolean(),
+          required(:env) => atom(),
+          required(:path) => String.t(),
+          required(:config) => {module(), atom(), list()},
+          required(:live_socket_path) => String.t()
         }
+
+  @typedoc "An origin as `{scheme, host, port}`, lower-cased (`Cupel.Router.origin/1`)."
+  @type origin :: {String.t(), String.t(), :inet.port_number()}
 
   @type reason :: nil | :no_resolver | :refused | :not_started
   @type access :: %{required(String.t()) => boolean() | reason() | :all | [String.t()]}

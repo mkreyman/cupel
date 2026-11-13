@@ -30,6 +30,12 @@ defmodule Cupel.Test.Router do
 
     cupel_mcp "/mcp-locked"
 
+    # G7: a mount that also accepts browser requests from one other origin.
+    cupel_mcp "/mcp-origins",
+      resolver: Cupel.Test.Resolver,
+      config: {Cupel.Test.DashboardConfig, :build, []},
+      allowed_origins: ["https://agent.example"]
+
     # A dev mount (US-1.21). The macro reads Mix.env, :test here, and would make it a
     # locked mount, so the options are built for :dev directly.
     forward "/dev-mcp",

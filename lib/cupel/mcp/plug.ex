@@ -29,22 +29,55 @@ defmodule Cupel.MCP.Plug do
                   "For evals, list_experiments then compare_experiments with only_changed " <>
                   "to see what a change made better or worse."
 
+  @cross_origin "Cross-origin request refused: the Origin header does not match this server."
+
   @impl Plug
   def init(access), do: access
 
+  # G7: MCP 2025-06-18 (Streamable HTTP) says a server MUST validate Origin, so a web page
+  # cannot reach a local endpoint by DNS rebinding. A request with an Origin header is
+  # served only when that origin's host and port are the request's own, or the origin is in
+  # the mount's :allowed_origins; any other (a foreign site, "null", a malformed value) gets
+  # 403 before the body is read or the resolver asked. A request without Origin (an agent,
+  # curl) passes: browsers always send it on a cross-origin POST.
   @impl Plug
-  def call(%Plug.Conn{method: "POST"} = conn, access) do
+  def call(conn, access) do
+    if origin_allowed?(conn, Map.get(access, :allowed_origins, [])),
+      do: serve(conn, access),
+      else: reply(conn, 403, error(nil, -32_001, @cross_origin))
+  end
+
+  defp serve(%Plug.Conn{method: "POST"} = conn, access) do
     case read_message(conn) do
       {:ok, message, conn} -> handle(conn, message, access)
       {:error, status, code, text, conn} -> reply(conn, status, error(nil, code, text))
     end
   end
 
-  def call(conn, _access) do
+  defp serve(conn, _access) do
     conn
     |> put_resp_header("allow", "POST")
     |> send_resp(405, "")
     |> halt()
+  end
+
+  defp origin_allowed?(conn, allowed) do
+    case get_req_header(conn, "origin") do
+      [] ->
+        true
+
+      [value] ->
+        case Cupel.Router.origin(value) do
+          {:ok, {_scheme, host, port} = origin} ->
+            (host == String.downcase(conn.host) and port == conn.port) or origin in allowed
+
+          :error ->
+            false
+        end
+
+      _many ->
+        false
+    end
   end
 
   ## Body
@@ -81,8 +114,7 @@ defmodule Cupel.MCP.Plug do
     if Map.has_key?(message, "id") do
       request(conn, message, access)
     else
-      # A notification (notifications/initialized and the like) needs no answer.
-      conn |> send_resp(202, "") |> halt()
+      notification(conn, access)
     end
   end
 
@@ -99,6 +131,16 @@ defmodule Cupel.MCP.Plug do
       {:refused, status, text, name} ->
         if method == "tools/call", do: emit(name, tool_name(message), :refused, started, 0)
         reply(conn, status, error(id, -32_001, text))
+    end
+  end
+
+  # A notification (notifications/initialized and the like) needs no answer, but the
+  # resolver is asked first like for every request (AC-1.19.3, G13): a refused viewer gets
+  # the refusal, never a 202.
+  defp notification(conn, access) do
+    case authorize(conn, access) do
+      {:ok, _context} -> conn |> send_resp(202, "") |> halt()
+      {:refused, status, text, _name} -> reply(conn, status, error(nil, -32_001, text))
     end
   end
 
@@ -155,7 +197,7 @@ defmodule Cupel.MCP.Plug do
     case Auth.check(conn, access) do
       %{"allowed" => true, "scopes" => scopes} ->
         case Auth.build_config(access.config, session(conn)) do
-          {:ok, config} -> {:ok, %{config: config, scopes: scopes, now: DateTime.utc_now()}}
+          {:ok, config} -> {:ok, %{config: config, scopes: scopes, now: config.now.()}}
           {:error, :not_started} -> refused(conn, access, :not_started)
         end
 

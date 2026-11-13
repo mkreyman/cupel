@@ -93,6 +93,11 @@ scope "/" do
 end
 ```
 
+A request that carries an `Origin` header (a browser sends one) is answered only when that
+origin's host and port are the request's own; any other gets HTTP 403, so a web page cannot
+reach a local endpoint by DNS rebinding. Agents and `curl` send no `Origin` and pass. List
+the browser origins you trust with `allowed_origins: ["https://app.example.com"]`.
+
 The trace tools are `search_traces`, `get_trace` and `usage_summary`. The eval tools are
 `list_datasets`, `add_span_to_dataset` (the only tool that writes: it copies a span into a
 dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, which by
@@ -110,8 +115,9 @@ claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
 
 A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
 `describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
-(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout), and the
-`sql` guide. Every viewer of such a mount already sees every scope; a router compiled
+(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout; it refuses your
+own tables, the system catalogs, non-built-in functions and functions that read files or
+other databases), and the `sql` guide. Every viewer of such a mount already sees every scope; a router compiled
 in any other environment never lists these tools.
 
 To teach Claude Code about Cupel without an MCP round trip, write a skill holding the

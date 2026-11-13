@@ -585,4 +585,95 @@ defmodule Cupel.Datasets do
   end
 
   defp guard(fun), do: Store.guard(fun)
+
+  ## Copying a span into a dataset named by the caller
+
+  # G16: the dashboard's "New dataset" and the MCP tool add_span_to_dataset with
+  # dataset_name. The dataset named `name` in `scope` (created, or the one already there)
+  # and the copy happen in one transaction: a copy that fails (the span or its root pruned
+  # since the caller read the scope, so :span_not_found or :scope_mismatch) rolls back a
+  # dataset it created, so no empty dataset is left behind. The span's content was redacted
+  # when it was stored, so the copy needs no second redaction pass.
+  @doc false
+  @spec copy_span_to_named_dataset(String.t() | nil, String.t(), term(), term(), keyword()) ::
+          {:ok, Dataset.t(), Example.t(), :created | :existing}
+          | {:error, Ecto.Changeset.t()}
+          | {:error, :span_not_found | :not_found | :scope_mismatch}
+          | error()
+  def copy_span_to_named_dataset(scope, name, trace_id, span_id, opts \\ []) do
+    changeset =
+      %Dataset{}
+      |> Dataset.changeset(%{scope: scope, name: name})
+      |> allowed_scope(scopes(opts))
+
+    with :ok <- span_ids(trace_id, span_id),
+         true <- changeset.valid? || {:error, %{changeset | action: :insert}},
+         {:ok, config} <- config(opts) do
+      guard(fn -> named_copy(changeset, trace_id, span_id, opts, config) end)
+    else
+      :no_span -> {:error, :span_not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp named_copy(changeset, trace_id, span_id, opts, config) do
+    result =
+      config.repo.transaction(
+        fn ->
+          with {:ok, dataset} <- named_dataset(changeset, opts, config),
+               {:ok, example, outcome} <- copy(dataset.id, trace_id, span_id, opts, config) do
+            {dataset, example, outcome}
+          else
+            {:error, reason} -> config.repo.rollback(reason)
+          end
+        end,
+        repo_opts(opts, config)
+      )
+
+    case result do
+      {:ok, {dataset, example, outcome}} -> {:ok, dataset, example, outcome}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  # The dataset already named so in the scope, else a new one. ON CONFLICT DO NOTHING keeps
+  # the transaction usable when a racing caller creates the same name first (a unique
+  # violation would abort it); the row that won is then read.
+  defp named_dataset(changeset, opts, config) do
+    scope = Ecto.Changeset.get_field(changeset, :scope)
+    name = Ecto.Changeset.get_field(changeset, :name)
+
+    case read_named(scope, name, opts, config) do
+      {:ok, dataset} ->
+        {:ok, dataset}
+
+      {:error, :not_found} ->
+        insert_opts =
+          repo_opts(opts, config) ++
+            [
+              on_conflict: :nothing,
+              conflict_target: {:unsafe_fragment, "(COALESCE(scope, ''), name)"}
+            ]
+
+        case config.repo.insert(changeset, insert_opts) do
+          {:ok, %Dataset{id: nil}} -> read_named(scope, name, opts, config)
+          {:ok, dataset} -> {:ok, dataset}
+          {:error, changeset} -> {:error, changeset}
+        end
+    end
+  end
+
+  defp read_named(scope, name, opts, config) do
+    case visible_datasets(opts) do
+      :none ->
+        {:error, :not_found}
+
+      {:ok, query} ->
+        query
+        |> where([d], d.name == ^name)
+        |> filter_scope(scope)
+        |> config.repo.one(repo_opts(opts, config))
+        |> found()
+    end
+  end
 end

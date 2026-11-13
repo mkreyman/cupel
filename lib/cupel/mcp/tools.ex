@@ -4,8 +4,9 @@ defmodule Cupel.MCP.Tools do
   # The MCP tools, as data: name, description, inputSchema (JSON Schema with
   # additionalProperties false), the {module, function} handler and the list a too-large
   # result is cut by. `tools/1` builds the list from the mount's options, so a later story
-  # adds its tools by mount type. The trace tools read through Cupel.Store with the viewer's
-  # scopes and the instance's dashboard_query_timeout; the only tool that writes is
+  # adds its tools by mount type. The trace tools read through the instance's
+  # dashboard_store (Cupel.Store by default, as the dashboard does) with the viewer's scopes
+  # and the instance's dashboard_query_timeout; the only tool that writes is
   # add_span_to_dataset (Cupel.MCP.Tools.Evals).
 
   alias Cupel.InternalError
@@ -169,9 +170,11 @@ defmodule Cupel.MCP.Tools do
 
     page = [limit: args["limit"], offset: args["offset"]]
 
-    with {:ok, roots} <- Store.list_traces(opts ++ filters ++ page),
-         {:ok, total} <- Store.count_traces(opts ++ filters),
-         {:ok, totals} <- Store.trace_totals(Enum.map(roots, & &1.trace_id), opts) do
+    store = context.config.dashboard_store
+
+    with {:ok, roots} <- store.list_traces(opts ++ filters ++ page),
+         {:ok, total} <- store.count_traces(opts ++ filters),
+         {:ok, totals} <- store.trace_totals(Enum.map(roots, & &1.trace_id), opts) do
       {:ok,
        %{traces: Enum.map(roots, &trace_row(&1, Map.get(totals, &1.trace_id))), total: total}}
     else
@@ -182,7 +185,7 @@ defmodule Cupel.MCP.Tools do
   @doc false
   @spec get_trace(map(), context()) :: {:ok, map()} | {:tool_error, String.t()}
   def get_trace(%{"trace_id" => trace_id} = args, context) do
-    case Store.get_trace(trace_id, store_opts(context)) do
+    case context.config.dashboard_store.get_trace(trace_id, store_opts(context)) do
       {:ok, %{spans: spans, truncated: truncated}} ->
         one_or_all(spans, truncated, args["span_id"], context.config.mcp_include_content)
 
@@ -218,7 +221,7 @@ defmodule Cupel.MCP.Tools do
       store_opts(context) ++
         [from: since(args, context), group_by: String.to_existing_atom(group_by)]
 
-    case Store.usage(opts) do
+    case context.config.dashboard_store.usage(opts) do
       {:ok, rows} -> {:ok, %{group_by: group_by, rows: Enum.map(rows, &usage_row/1)}}
       error -> store_error(error, :range)
     end

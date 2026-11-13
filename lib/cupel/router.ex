@@ -90,7 +90,7 @@ defmodule Cupel.Router do
     end
   end
 
-  @mcp_known [:resolver, :allow_dev, :config]
+  @mcp_known [:resolver, :allow_dev, :config, :allowed_origins]
 
   @doc """
   Mounts Cupel's MCP endpoint at `path`, so a coding agent (Claude Code, Codex) can search
@@ -108,11 +108,20 @@ defmodule Cupel.Router do
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
 
+  A request with an `Origin` header is answered only when that origin's host and port are
+  the request's own, or it is listed in `:allowed_origins`; any other gets HTTP 403 with
+  JSON-RPC error -32001 before the resolver is asked, so a web page cannot reach the
+  endpoint by DNS rebinding. A request without `Origin` (an agent, `curl`) passes.
+
+    * `:allowed_origins` - origins (`"https://app.example.com"`, scheme, host and an
+      optional port) a browser may also call the endpoint from. Default `[]`.
+
   The tools are `search_traces`, `get_trace`, `usage_summary`, the eval tools
   `list_datasets`, `add_span_to_dataset` (the only one that writes), `list_experiments`,
   `experiment_summary` and `compare_experiments`, and `load_guide`. A mount
   with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
-  `describe_tables` and `query_sql` (read-only SQL over Cupel's tables): every viewer
+  `describe_tables` and `query_sql` (read-only SQL over Cupel's `cupel_*` tables with
+  PostgreSQL's built-in functions; the `sql` guide lists what it refuses): every viewer
   there already sees every scope. No other mount lists them.
   """
   defmacro cupel_mcp(path, opts \\ []) do
@@ -149,9 +158,50 @@ defmodule Cupel.Router do
       end
     end)
 
+    {origins, opts} = Keyword.pop(opts, :allowed_origins, [])
     {_session, _session_opts, _route_opts, access} = __options__(opts, env, path)
-    access
+    Map.put(access, :allowed_origins, allowed_origins!(origins))
   end
+
+  # Each allowed origin as {scheme, host, port}, lower-cased, the port filled from the
+  # scheme, so "https://Agent.example" and "https://agent.example:443" are one origin.
+  defp allowed_origins!(origins) when is_list(origins), do: Enum.map(origins, &origin!/1)
+
+  defp allowed_origins!(other) do
+    raise ArgumentError,
+          "cupel_mcp option :allowed_origins must be a list of origins such as " <>
+            "\"https://app.example.com\", got: #{inspect(other)}"
+  end
+
+  defp origin!(origin) do
+    case origin(origin) do
+      {:ok, parsed} ->
+        parsed
+
+      :error ->
+        raise ArgumentError,
+              "cupel_mcp option :allowed_origins: #{inspect(origin)} is not an origin; " <>
+                "write scheme://host[:port], for example \"https://app.example.com\""
+    end
+  end
+
+  @doc false
+  # An Origin header value (or an :allowed_origins entry) as {scheme, host, port}, or
+  # :error when it is not an http(s) origin with no path, query, fragment or user info.
+  @spec origin(term()) :: {:ok, Auth.origin()} | :error
+  def origin(origin) when is_binary(origin) do
+    with {:ok, %URI{scheme: scheme, host: host} = uri} when is_binary(scheme) <- URI.new(origin),
+         scheme when scheme in ["http", "https"] <- String.downcase(scheme),
+         true <- is_binary(host) and host != "",
+         true <- uri.path in [nil, ""] and is_nil(uri.query) and is_nil(uri.fragment),
+         true <- is_nil(uri.userinfo) do
+      {:ok, {scheme, String.downcase(host), uri.port || URI.default_port(scheme)}}
+    else
+      _ -> :error
+    end
+  end
+
+  def origin(_origin), do: :error
 
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
   # compiling routes at run time). Read at macro expansion, never at run time.

@@ -38,6 +38,13 @@ defmodule Cupel.Test.WriteFailingRepo do
   def aggregate(queryable, aggregate, field, opts),
     do: Repo.aggregate(queryable, aggregate, field, opts)
 
+  # A transaction runs (Cupel.Datasets creates a dataset and copies a span in one); the
+  # write inside it raises.
+  @spec transaction(term(), keyword()) :: term()
+  def transaction(fun, opts \\ []), do: Repo.transaction(fun, opts)
+  @spec rollback(term()) :: no_return()
+  def rollback(value), do: Repo.rollback(value)
+
   @spec insert(term(), keyword()) :: no_return()
   def insert(_struct, _opts \\ []), do: raise(RepoErrors.unavailable())
   @spec insert_all(term(), list(), keyword()) :: no_return()
@@ -76,4 +83,9 @@ defmodule Cupel.Test.DatasetTimeoutRepo do
 
   @spec insert(term(), keyword()) :: term()
   def insert(struct, opts \\ []), do: Repo.insert(struct, opts)
+
+  @spec transaction(term(), keyword()) :: term()
+  def transaction(fun, opts \\ []), do: Repo.transaction(fun, opts)
+  @spec rollback(term()) :: no_return()
+  def rollback(value), do: Repo.rollback(value)
 end

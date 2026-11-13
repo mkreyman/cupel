@@ -10,11 +10,44 @@ defmodule Cupel.MCPEvalsTest do
   @span_gone "This span is no longer stored, so it cannot be added."
   @trace_changed "This span's trace changed since the page loaded. Reload the trace and try again."
   @no_dataset "No dataset with that id is visible to you."
+  @other_scope "That dataset is in another scope than this span, so the span cannot be added to it."
   @no_experiment "No experiment with that id is visible to you."
   @different "These experiments ran on different datasets, so they cannot be compared."
   @omitted "omitted: mcp_include_content is false"
   @unavailable "Cupel could not reach the database. Try again in a moment."
   @eval_tools ~w(list_datasets add_span_to_dataset list_experiments experiment_summary compare_experiments)
+
+  defmodule PruneOnDatasetInsertRepo do
+    @moduledoc false
+    # Cupel.Test.Repo, except that inserting a dataset first deletes the span whose span_id
+    # the calling process put under :prune_on_dataset_insert: a prune that lands between the
+    # tool's read of the span's scope and its copy (G16).
+    import Ecto.Query, only: [from: 2]
+
+    alias Cupel.Test.Repo
+
+    @spec insert(term(), keyword()) :: term()
+    def insert(%Ecto.Changeset{data: %Cupel.Dataset{}} = changeset, opts) do
+      if span_id = Process.get(:prune_on_dataset_insert) do
+        Repo.delete_all(from(s in Cupel.Span, where: s.span_id == ^span_id))
+      end
+
+      Repo.insert(changeset, opts)
+    end
+
+    def insert(struct, opts), do: Repo.insert(struct, opts)
+
+    @spec all(term(), keyword()) :: term()
+    def all(query, opts \\ []), do: Repo.all(query, opts)
+    @spec one(term(), keyword()) :: term()
+    def one(query, opts \\ []), do: Repo.one(query, opts)
+    @spec insert_all(term(), list(), keyword()) :: term()
+    def insert_all(schema, rows, opts \\ []), do: Repo.insert_all(schema, rows, opts)
+    @spec transaction(term(), keyword()) :: term()
+    def transaction(fun, opts \\ []), do: Repo.transaction(fun, opts)
+    @spec rollback(term()) :: no_return()
+    def rollback(value), do: Repo.rollback(value)
+  end
 
   defp rpc(conn, method, params) do
     message = %{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params}
@@ -255,7 +288,8 @@ defmodule Cupel.MCPEvalsTest do
     assert count_examples(acme.id) == 1
   end
 
-  # AC-1.20.4: the root pruned after the span was found reads as a changed trace.
+  # AC-1.20.4: the root pruned after the span was found leaves the span in no scope, so it
+  # is in another scope than the dataset (G14: MCP has no page to reload).
   test "add_span_to_dataset: a pruned root is a scope mismatch and writes nothing",
        %{conn: conn} do
     [root, child] = trace(spans: 2)
@@ -264,8 +298,41 @@ defmodule Cupel.MCPEvalsTest do
     Repo.delete_all(from(s in Cupel.Span, where: s.span_id == ^root.span_id))
 
     args = %{"trace_id" => root.trace_id, "span_id" => child.span_id, "dataset_id" => acme.id}
-    assert {true, @trace_changed} = call_tool(viewer(conn, :all), "add_span_to_dataset", args)
+    assert {true, @other_scope} = call_tool(viewer(conn, :all), "add_span_to_dataset", args)
     assert count_examples(acme.id) == 0
+  end
+
+  # G14: a viewer who sees every scope names a dataset of another scope than the span's. The
+  # dashboard's "trace changed since the page loaded" text means nothing over MCP.
+  test "add_span_to_dataset: a dataset in another scope is refused with MCP's own text",
+       %{conn: conn} do
+    [span] = store!([span(scope: "acme")])
+    globex = dataset!(scope: "globex")
+    args = %{"trace_id" => span.trace_id, "span_id" => span.span_id, "dataset_id" => globex.id}
+
+    assert {true, @other_scope} = call_tool(viewer(conn, :all), "add_span_to_dataset", args)
+    refute @other_scope == @trace_changed
+    assert count_examples(globex.id) == 0
+  end
+
+  # G16 (AC-1.20.4: the copy writes nothing): the span pruned, or its root pruned, after the
+  # tool read its scope and before the copy. The new dataset is rolled back with the copy.
+  test "add_span_to_dataset by name: a copy that fails leaves no new dataset", %{conn: conn} do
+    [span] = store!([span(scope: "acme")])
+    [root, child] = trace(spans: 2)
+    store!([%{root | scope: "acme"}, child])
+
+    conn = viewer(conn, :all, %{repo: PruneOnDatasetInsertRepo})
+
+    Process.put(:prune_on_dataset_insert, span.span_id)
+    args = %{"trace_id" => span.trace_id, "span_id" => span.span_id, "dataset_name" => "gone"}
+    assert {true, @span_gone} = call_tool(conn, "add_span_to_dataset", args)
+    assert {:error, :not_found} = Datasets.get_dataset_by_name("acme", "gone", config: config())
+
+    Process.put(:prune_on_dataset_insert, root.span_id)
+    args = %{"trace_id" => root.trace_id, "span_id" => child.span_id, "dataset_name" => "moved"}
+    assert {true, @other_scope} = call_tool(conn, "add_span_to_dataset", args)
+    assert {:error, :not_found} = Datasets.get_dataset_by_name("acme", "moved", config: config())
   end
 
   # AC-1.20.3: a span with no scope makes one nil-scope dataset by name, never two; a span

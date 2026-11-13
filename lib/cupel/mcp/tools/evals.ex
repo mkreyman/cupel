@@ -13,7 +13,7 @@ defmodule Cupel.MCP.Tools.Evals do
   alias Cupel.Web.Experiments
 
   @span_gone "This span is no longer stored, so it cannot be added."
-  @trace_changed "This span's trace changed since the page loaded. Reload the trace and try again."
+  @other_scope "That dataset is in another scope than this span, so the span cannot be added to it."
   @no_dataset "No dataset with that id is visible to you."
   @no_experiment "No experiment with that id is visible to you."
   @different "These experiments ran on different datasets, so they cannot be compared."
@@ -159,12 +159,24 @@ defmodule Cupel.MCP.Tools.Evals do
   # The dashboard's new-dataset path: the scope is the stored span's effective scope (its
   # own, or its trace root's), never an argument; a name already taken in that scope is
   # that dataset.
-  defp add_by_name(name, %{"trace_id" => trace_id, "span_id" => span_id} = args, context) do
+  #
+  # The dataset is created and the span copied in one transaction (G16), so a span pruned
+  # between the scope read and the copy leaves no empty new dataset.
+  defp add_by_name(name, %{"trace_id" => trace_id, "span_id" => span_id}, context) do
     opts = opts(context)
 
-    with {:ok, scope} <- effective_scope(trace_id, span_id, opts),
-         {:ok, dataset_id} <- dataset_named(scope, name, opts) do
-      copy(dataset_id, args, context)
+    with {:ok, scope} <- effective_scope(trace_id, span_id, opts) do
+      case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, opts) do
+        {:ok, dataset, example, outcome} ->
+          {:ok,
+           %{dataset_id: dataset.id, example_id: example.id, outcome: Atom.to_string(outcome)}}
+
+        {:error, %Ecto.Changeset{}} ->
+          {:tool_error, @bad_name}
+
+        error ->
+          copy_error(error)
+      end
     end
   end
 
@@ -177,53 +189,22 @@ defmodule Cupel.MCP.Tools.Evals do
     end
   end
 
-  defp dataset_named(scope, name, opts) do
-    case Datasets.create_dataset(%{scope: scope, name: name}, opts) do
-      {:ok, dataset} ->
-        {:ok, dataset.id}
-
-      {:error, %Ecto.Changeset{} = changeset} ->
-        if taken?(changeset),
-          do: existing_named(scope, name, opts),
-          else: {:tool_error, @bad_name}
-
-      error ->
-        store_error(error)
-    end
-  end
-
-  defp taken?(changeset) do
-    Enum.any?(changeset.errors, fn {field, {_message, meta}} ->
-      field == :name and meta[:constraint] == :unique
-    end)
-  end
-
-  defp existing_named(scope, name, opts) do
-    case Datasets.get_dataset_by_name(scope, name, opts) do
-      {:ok, dataset} -> {:ok, dataset.id}
-      {:error, :not_found} -> {:tool_error, @no_dataset}
-      error -> store_error(error)
-    end
-  end
-
   defp copy(dataset_id, %{"trace_id" => trace_id, "span_id" => span_id}, context) do
     case Datasets.copy_span_to_dataset(dataset_id, trace_id, span_id, opts(context)) do
       {:ok, example, outcome} ->
         {:ok, %{dataset_id: dataset_id, example_id: example.id, outcome: Atom.to_string(outcome)}}
 
-      {:error, :span_not_found} ->
-        {:tool_error, @span_gone}
-
-      {:error, :scope_mismatch} ->
-        {:tool_error, @trace_changed}
-
-      {:error, :not_found} ->
-        {:tool_error, @no_dataset}
-
       error ->
-        store_error(error)
+        copy_error(error)
     end
   end
+
+  # G14: a scope mismatch over MCP is a dataset in another scope than the span (an agent has
+  # no page to reload), and a pruned root reads the same: the span is left in no scope.
+  defp copy_error({:error, :span_not_found}), do: {:tool_error, @span_gone}
+  defp copy_error({:error, :scope_mismatch}), do: {:tool_error, @other_scope}
+  defp copy_error({:error, :not_found}), do: {:tool_error, @no_dataset}
+  defp copy_error(error), do: store_error(error)
 
   ## list_experiments and experiment_summary
 
