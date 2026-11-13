@@ -306,3 +306,6 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- The trace detail panel shows a value nested deeper than 32 levels as compact JSON instead
+  of pretty JSON, whose size grows with the square of the depth, so a deep value can no
+  longer stall the viewer's node before the 100 KB cut (hardening, #11 item 17)
