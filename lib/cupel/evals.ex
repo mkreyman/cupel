@@ -76,6 +76,10 @@ defmodule Cupel.Evals do
   the repo's settings, outside its pool) before it runs, so two runs of one experiment at
   once split the pending examples and none runs twice. The claims end with the run, also
   when it crashes; a run that cannot take a claim ends with `{:error, :unavailable}`.
+  The claim is a session advisory lock, so the claims connection must reach PostgreSQL
+  itself: when the repo points at PgBouncer in transaction mode, each claim and its
+  release can land on different server sessions and claims silently stop excluding one
+  another. Give such a host's eval runs a repo configured with a direct URL.
 
   `task_fun` gets the example's input (a map; a copied span's non-map input arrives as
   `%{"value" => v}`, see `Cupel.Example.unwrap/1`) and returns `{:ok, output}` or

@@ -155,6 +155,12 @@ defmodule Cupel.MCP.Tools.Dev do
   # The search_path is the prefix alone (pg_catalog stays implicitly first, and pg_temp is
   # never searched for functions or operators), so an unqualified name finds Cupel's table,
   # a built-in, or something in the prefix that check 2 sees.
+  # Not on the list (hardening #11 item 28): repeat, lpad, rpad and array_fill, whose
+  # output size a number sets. The planner folds an immutable call on constants and
+  # EXPLAIN VERBOSE prints the result whole. Functions whose output is bounded by their
+  # inputs stay (replace, regexp_replace and jsonb_pretty can grow it quadratically, and
+  # || alone doubles a constant per nested subquery): the plan's size is bounded in SQL
+  # by cupel_relations/4.
   @allowed [
     aggregates: ~w(count sum avg min max array_agg string_agg json_agg jsonb_agg json_agg_strict
          jsonb_agg_strict json_object_agg jsonb_object_agg json_object_agg_strict
@@ -171,10 +177,10 @@ defmodule Cupel.MCP.Tools.Dev do
          factorial scale min_scale trim_scale),
     string:
       ~w(length char_length character_length octet_length bit_length lower upper initcap left
-         right substr substring position strpos replace translate btrim ltrim rtrim lpad rpad
+         right substr substring position strpos replace translate btrim ltrim rtrim
          concat concat_ws split_part string_to_array array_to_string regexp_replace
          regexp_match regexp_matches regexp_split_to_array regexp_split_to_table regexp_like
-         regexp_count regexp_substr regexp_instr starts_with repeat reverse md5 sha224 sha256
+         regexp_count regexp_substr regexp_instr starts_with reverse md5 sha224 sha256
          sha384 sha512 encode decode format quote_ident quote_literal quote_nullable to_hex
          ascii chr overlay normalize),
     json: ~w(to_json to_jsonb row_to_json array_to_json json_build_object jsonb_build_object
@@ -503,17 +509,47 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  # Hardening #11 item 28, plan-time half: EXPLAIN VERBOSE prints a constant the planner
+  # folds whole, and the statement's text does not bound it (|| through nested subqueries
+  # doubles a constant per level). So the plan is read into a variable inside PostgreSQL
+  # and handed back through a transaction-local setting only when it is at most
+  # @max_plan_bytes; a bigger one comes back empty. The statement reaches the DO block as
+  # that setting's value, never spliced into the block's text.
+  @max_plan_bytes 262_144
+
+  @bounded_explain """
+  DO $cupel_explain$
+  DECLARE plan text;
+  BEGIN
+    EXECUTE 'EXPLAIN (VERBOSE, FORMAT JSON) ' || current_setting('cupel.explain') INTO plan;
+    IF octet_length(plan) > #{@max_plan_bytes} THEN
+      plan := '';
+    END IF;
+    PERFORM set_config('cupel.explain', plan, true);
+  END
+  $cupel_explain$
+  """
+
   defp cupel_relations(repo, wrapped, prefix, ms) do
-    case select(repo, "EXPLAIN (VERBOSE, FORMAT JSON) " <> wrapped, ms) do
-      {:rows, %{rows: [[plan]]}} ->
-        plan = plan_json(plan)
+    with {:rows, _} <- select(repo, "SELECT set_config('cupel.explain', $1, true)", [wrapped], ms),
+         {:rows, _} <- select(repo, @bounded_explain, [], ms),
+         {:rows, %{rows: [[plan]]}} <-
+           select(repo, "SELECT current_setting('cupel.explain')", [], ms) do
+      checked_plan(repo, plan, prefix, ms)
+    end
+  end
 
-        with :ok <- plan_relations(plan, prefix) do
-          plan_checks(repo, plan, prefix, ms)
-        end
+  defp checked_plan(_repo, "", _prefix, _ms) do
+    {:refused,
+     "query_sql refuses a statement whose plan is over 262,144 bytes " <>
+       "(a constant the planner folds is printed whole)."}
+  end
 
-      other ->
-        other
+  defp checked_plan(repo, plan, prefix, ms) do
+    plan = plan_json(plan)
+
+    with :ok <- plan_relations(plan, prefix) do
+      plan_checks(repo, plan, prefix, ms)
     end
   end
 
@@ -568,8 +604,8 @@ defmodule Cupel.MCP.Tools.Dev do
   # A Postgres error in the statement (a write in a read-only transaction, an unknown
   # column) is the agent's to read; a cancelled statement or a lost connection is raised,
   # so Store.guard/1 turns it into :timeout or :unavailable.
-  defp select(repo, sql, ms) do
-    case repo.query(sql, [], timeout: ms + 1_000, log: false) do
+  defp select(repo, sql, params \\ [], ms) do
+    case repo.query(sql, params, timeout: ms + 1_000, log: false) do
       {:ok, result} ->
         {:rows, result}
 

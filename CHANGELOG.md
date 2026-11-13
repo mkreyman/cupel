@@ -337,3 +337,6 @@ All notable changes to this project are documented in this file. The format foll
   each one: a run claims an example with a Postgres advisory lock (on one extra connection
   it opens with the repo's settings) before running it, and the claims end with the run
   (hardening, #11 item 33).
+- `query_sql` no longer allows `repeat`, `lpad`, `rpad` or `array_fill`, and refuses a
+  statement whose plan is over 262,144 bytes inside PostgreSQL, so a constant the planner
+  folds never reaches the app's node whole (hardening, #11 item 28).

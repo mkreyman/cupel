@@ -188,14 +188,14 @@ defmodule Cupel.MCPDevTest do
 
     # Hardening #11 item 28: the LIMIT bounded rows, not bytes, so a 2 MB value per row
     # reached the BEAM whole before the 4,000-character cut.
-    # The value is built from a column: a constant one (repeat('x', 2000000)) is folded by
-    # the planner and printed whole in the EXPLAIN the relation check reads.
+    # The value is built by an aggregate, which the planner never folds into the EXPLAIN.
     test "each row is cut in SQL, so a huge value never reaches the BEAM", %{conn: conn} do
       measuring = %{repo: Cupel.MCPDevTest.MeasuringRepo}
 
       sql =
-        "select repeat(left(span_id, 1), 2000000) as big, 1 as n " <>
-          "from cupel_spans order by started_at limit 3"
+        "select string_agg(left(s.span_id, 1), '') as big, 1 as n " <>
+          "from cupel_spans s cross join generate_series(1, 100000) g " <>
+          "group by s.span_id, s.started_at order by s.started_at limit 3"
 
       assert {false, %{"rows" => rows, "rows_cut" => 3, "row_count" => 3}} =
                sql(conn, sql, %{}, measuring)
@@ -210,6 +210,28 @@ defmodule Cupel.MCPDevTest do
                sql(conn, ~s(select 1 as a, 2 as a, '{"k": [1, "x"]}'::jsonb as b))
 
       refute Map.has_key?(elem(sql(conn, "select 1"), 1), "rows_cut")
+    end
+
+    # Hardening #11 item 28, plan-time half: a constant the planner folds is printed whole
+    # in EXPLAIN VERBOSE. Size-expanding functions are refused by name (above); || through
+    # nested subqueries doubles a constant per level with no function at all, so the plan
+    # itself is bounded in PostgreSQL before it is sent.
+    test "a plan over the bound is refused in SQL and never reaches the BEAM", %{conn: conn} do
+      measuring = %{repo: Cupel.MCPDevTest.MeasuringRepo}
+
+      doubling =
+        Enum.reduce(1..19, "select 'x'::text as v0", fn level, inner ->
+          "select v#{level - 1} || v#{level - 1} as v#{level} from (#{inner}) s#{level}"
+        end)
+
+      assert {true, message} = sql(conn, doubling, %{}, measuring)
+
+      assert message ==
+               "query_sql refuses a statement whose plan is over 262,144 bytes " <>
+                 "(a constant the planner folds is printed whole)."
+
+      largest = largest_rows_bytes(0)
+      assert largest < 300_000, "#{largest} bytes of rows reached the BEAM"
     end
 
     # Review #6 finding 10: a JSON null is an absent argument (AC-1.21.5).
@@ -276,7 +298,8 @@ defmodule Cupel.MCPDevTest do
       assert {true, message} =
                sql(
                  conn,
-                 "select ('x' || repeat(left(span_id, 1), 5000))::int from cupel_spans",
+                 "select ('x' || string_agg(left(s.span_id, 1), '')) ::int " <>
+                   "from cupel_spans s cross join generate_series(1, 5000) g group by s.span_id",
                  %{},
                  %{
                    mcp_include_content: true,
@@ -470,6 +493,11 @@ defmodule Cupel.MCPDevTest do
             {"select * from pg_show_all_file_settings()", "pg_show_all_file_settings"},
             {"select pg_current_logfile()", "pg_current_logfile"},
             {"select pg_switch_wal()", "pg_switch_wal"},
+            # Hardening #11 item 28: output sized by a number, folded whole into the plan.
+            {"select repeat('x', 2000000)", "repeat"},
+            {"select lpad('x', 2000000, 'y')", "lpad"},
+            {"select rpad('x', 2000000)", "rpad"},
+            {"select array_fill(1, array[2000000])", "array_fill"},
             {"select operator(pg_catalog.+)(1, 2)", "operator"}
           ] do
         assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"

@@ -46,11 +46,11 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
     `gcd`, `lcm`, `factorial`, `scale`, `min_scale`, `trim_scale`.
   - Strings: `length`, `char_length`, `character_length`, `octet_length`, `bit_length`,
     `lower`, `upper`, `initcap`, `left`, `right`, `substr`, `substring`, `position`,
-    `strpos`, `replace`, `translate`, `btrim`, `ltrim`, `rtrim`, `lpad`, `rpad`, `concat`,
+    `strpos`, `replace`, `translate`, `btrim`, `ltrim`, `rtrim`, `concat`,
     `concat_ws`, `split_part`, `string_to_array`, `array_to_string`, `regexp_replace`,
     `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`,
     `regexp_like`, `regexp_count`, `regexp_substr`, `regexp_instr`, `starts_with`,
-    `repeat`, `reverse`, `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `encode`,
+    `reverse`, `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `encode`,
     `decode`, `format`, `quote_ident`, `quote_literal`, `quote_nullable`, `to_hex`,
     `ascii`, `chr`, `overlay`, `normalize`.
   - JSON: `to_json`, `to_jsonb`, `row_to_json`, `array_to_json`, `json_build_object`,
@@ -102,6 +102,21 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 - Values come back as PostgreSQL's `to_json` writes them: numbers with a fraction as exact
   strings (`"0.0125"`), whole numbers as numbers, `jsonb` as JSON, timestamps as ISO 8601
   with the session's offset, and an interval, a uuid or bytes as PostgreSQL's text.
+- Functions whose output size is set by a number (`repeat`, `lpad`, `rpad`, `array_fill`)
+  are not on the list: PostgreSQL folds a call on constants while planning, and the plan
+  Cupel reads prints the result whole. A statement whose plan is still over 262,144 bytes
+  (`||` through nested subqueries doubles a constant per level) is refused inside
+  PostgreSQL before the plan is sent.
+
+## Known limits
+
+- A PostgreSQL error message can quote a stored value (a failed cast quotes the text it
+  could not cast). Cupel cannot cut that message inside PostgreSQL; it cuts the tool error
+  to `mcp_max_result_bytes` (default 32,768) before the agent sees it, but the whole
+  message reaches the app's node first.
+- `query_sql` runs as the app's own database user, guarded by the checks above. A
+  dedicated read-only role with access to Cupel's tables alone (issue #10) is the stronger
+  boundary; until then keep these tools to `allow_dev` mounts on a development host.
 
 ## The cupel_spans table
 
