@@ -22,8 +22,13 @@ defmodule Cupel.Router do
     * `:resolver` - the `Cupel.Resolver` module. Without one every viewer is refused,
       except on a dev mount (`:allow_dev`).
     * `:allow_dev` - when `true` and the host router is compiled in the `:dev` Mix
-      environment, a mount with no resolver lets every viewer in with every scope. Ignored
-      in every other environment. Default `false`.
+      environment, a mount with no resolver lets in, with every scope, a request whose
+      `Host` header and peer address (`conn.remote_ip`) are both loopback (`localhost`,
+      `127.0.0.0/8`, `::1`). A request by any other host name or from any other address is
+      refused, so a dev server bound to `0.0.0.0` or a staging box built in `:dev` is not
+      open to other machines or to DNS rebinding. Behind a proxy the peer is the proxy, so
+      a proxied dev setup needs a resolver. Ignored in every other environment. Default
+      `false`.
     * `:as` - the `live_session` name, so one router can mount the dashboard twice.
       Default `:cupel_dashboard`.
     * `:on_mount` - extra `on_mount` hooks run before Cupel's own access check.
@@ -237,6 +242,28 @@ defmodule Cupel.Router do
       {:error, _} -> String.downcase(host)
     end
   end
+
+  @doc false
+  # Whether a host in host/1's canonical form names this machine: "localhost", 127.0.0.0/8,
+  # ::1, or 127.0.0.0/8 mapped into IPv6. Used by the MCP Origin check and by allow_dev
+  # (Cupel.Web.Auth), so both agree on what loopback is.
+  @spec loopback?(String.t()) :: boolean()
+  def loopback?("localhost"), do: true
+
+  def loopback?(host) when is_binary(host) do
+    case :inet.parse_strict_address(String.to_charlist(host)) do
+      {:ok, address} -> loopback_ip?(address)
+      {:error, _} -> false
+    end
+  end
+
+  @doc false
+  # Whether an IP address tuple (a conn's remote_ip) is loopback, as loopback?/1.
+  @spec loopback_ip?(term()) :: boolean()
+  def loopback_ip?({127, _, _, _}), do: true
+  def loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  def loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, high, _low}), do: div(high, 256) == 127
+  def loopback_ip?(_address), do: false
 
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
   # compiling routes at run time). Read at macro expansion, never at run time.

@@ -37,8 +37,10 @@ defmodule Cupel.MCPDevTest do
     Enum.map(tools, & &1["name"])
   end
 
-  # The dev mount reads its config from the session too, and needs no viewer.
-  defp dev(conn, config \\ %{}), do: viewer_conn(conn, %{}, config)
+  # The dev mount reads its config from the session too, and needs no viewer. allow_dev
+  # admits only a loopback Host from a loopback peer (hardening #11 item 19); the test
+  # conn's peer is 127.0.0.1 and its host www.example.com.
+  defp dev(conn, config \\ %{}), do: viewer_conn(%{conn | host: "localhost"}, %{}, config)
 
   defp sql(conn, sql, args \\ %{}, config \\ %{}),
     do: call_tool(dev(conn, config), "/dev-mcp", "query_sql", Map.put(args, "sql", sql))

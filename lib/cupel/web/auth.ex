@@ -106,7 +106,16 @@ defmodule Cupel.Web.Auth do
     end
   end
 
-  defp decide(_conn, %{resolver: nil, allow_dev: true, env: :dev}), do: allowed(:all)
+  # allow_dev lets everyone in with every scope, so it applies only to a request from this
+  # machine to this machine (hardening #11 item 19): the Host header and the peer address
+  # are both loopback. A dev server bound to 0.0.0.0 (Docker) or a staging box built in
+  # :dev is reached by another host name or from another address and is refused; a DNS
+  # rebinding page sends its own name as Host. Behind a proxy the peer is the proxy, so a
+  # proxied dev setup needs a resolver.
+  defp decide(conn, %{resolver: nil, allow_dev: true, env: :dev}) do
+    if local_request?(conn), do: allowed(:all), else: refused(:no_resolver)
+  end
+
   defp decide(_conn, %{resolver: nil}), do: refused(:no_resolver)
 
   defp decide(conn, %{resolver: resolver} = access) do
@@ -123,6 +132,11 @@ defmodule Cupel.Web.Auth do
         refused(:refused)
     end
   end
+
+  defp local_request?(%Plug.Conn{host: host, remote_ip: remote_ip}) when is_binary(host),
+    do: Cupel.Router.loopback?(Cupel.Router.host(host)) and Cupel.Router.loopback_ip?(remote_ip)
+
+  defp local_request?(_conn), do: false
 
   defp allowed(scopes), do: %{"allowed" => true, "reason" => nil, "scopes" => scopes}
   defp refused(reason), do: %{"allowed" => false, "reason" => reason, "scopes" => []}

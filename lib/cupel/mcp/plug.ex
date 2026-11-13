@@ -73,7 +73,8 @@ defmodule Cupel.MCP.Plug do
         case Cupel.Router.origin(value) do
           {:ok, {_scheme, host, port} = origin} ->
             origin in allowed or
-              (loopback?(host) and host == Cupel.Router.host(conn.host) and port == conn.port)
+              (Cupel.Router.loopback?(host) and host == Cupel.Router.host(conn.host) and
+                 port == conn.port)
 
           :error ->
             false
@@ -81,17 +82,6 @@ defmodule Cupel.MCP.Plug do
 
       _many ->
         false
-    end
-  end
-
-  # A host already in Cupel.Router.host/1's canonical form.
-  defp loopback?("localhost"), do: true
-
-  defp loopback?(host) do
-    case :inet.parse_strict_address(String.to_charlist(host)) do
-      {:ok, {127, _, _, _}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-      _ -> false
     end
   end
 

@@ -313,3 +313,7 @@ All notable changes to this project are documented in this file. The format foll
   with `content: false`) and reads only the selected span's content (`get_span/3`), so a
   viewer's LiveView no longer holds the input, output and error of up to 2,000 spans; a
   span pruned since the page loaded says its content is gone (hardening, #11 item 18)
+- `allow_dev: true` lets in only a request whose `Host` header and peer address are both
+  loopback, on the dashboard and the MCP endpoint alike, so a dev server bound to `0.0.0.0`
+  or a staging box built in `:dev` no longer shows every scope and `query_sql` to anyone who
+  reaches it; a proxied dev setup needs a resolver (hardening, #11 item 19)

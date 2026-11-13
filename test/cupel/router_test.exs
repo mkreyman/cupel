@@ -67,6 +67,43 @@ defmodule Cupel.RouterTest do
       assert %{"allowed" => false, "reason" => :no_resolver} = check([], :dev)
     end
 
+    # Hardening #11 item 19: a dev build reachable from elsewhere (a server bound to 0.0.0.0
+    # in Docker, a staging box built in :dev) must not let everyone in. allow_dev applies
+    # only when the request's Host and its peer address are both loopback.
+    test "allow_dev lets in only a request whose host and peer are loopback" do
+      for host <- ["localhost", "LOCALHOST", "127.0.0.1", "127.8.9.10", "::1", "[::1]"],
+          ip <- [{127, 0, 0, 1}, {127, 1, 2, 3}, {0, 0, 0, 0, 0, 0, 0, 1}] do
+        assert %{"allowed" => true, "scopes" => :all} =
+                 check([allow_dev: true], :dev, conn(host, ip)),
+               "#{host} from #{inspect(ip)}"
+      end
+
+      # A loopback peer on a dual-stack socket, as IPv4 mapped into IPv6.
+      assert %{"allowed" => true} =
+               check(
+                 [allow_dev: true],
+                 :dev,
+                 conn("localhost", {0, 0, 0, 0, 0, 65_535, 32_512, 1})
+               )
+
+      for {host, ip} <- [
+            # A server bound to 0.0.0.0, reached by its LAN address or name.
+            {"192.168.1.20", {192, 168, 1, 7}},
+            {"devbox.local", {127, 0, 0, 1}},
+            {"0.0.0.0", {127, 0, 0, 1}},
+            # DNS rebinding: a loopback peer, but the browser sends the attacker's host.
+            {"evil.example", {127, 0, 0, 1}},
+            # A loopback Host header sent from another machine.
+            {"localhost", {10, 0, 0, 5}},
+            {"127.0.0.1", {0, 0, 0, 0, 0, 65_535, 2_560, 5}},
+            {"localhost", {0x2001, 0xDB8, 0, 0, 0, 0, 0, 1}}
+          ] do
+        assert %{"allowed" => false, "reason" => :no_resolver, "scopes" => []} =
+                 check([allow_dev: true], :dev, conn(host, ip)),
+               "#{host} from #{inspect(ip)}"
+      end
+    end
+
     test "the session builder carries the decision, the mount path and the config builder" do
       {_name, session_opts, _route, _access} =
         Router.__options__(
@@ -77,7 +114,7 @@ defmodule Cupel.RouterTest do
 
       {Router, :__session__, args} = session_opts[:session]
 
-      session = apply(Router, :__session__, [Phoenix.ConnTest.build_conn() | args])
+      session = apply(Router, :__session__, [conn("localhost", {127, 0, 0, 1}) | args])
       # G27: the decision carries when it was made, the max age and the clock.
       {issued_at, session} = Map.pop!(session, "cupel_issued_at")
       assert_in_delta issued_at, System.os_time(:second), 5
@@ -179,14 +216,17 @@ defmodule Cupel.RouterTest do
         )
 
       assert %{"allowed" => false, "reason" => :not_started} =
-               Auth.check(Phoenix.ConnTest.build_conn(), access)
+               Auth.check(conn("localhost", {127, 0, 0, 1}), access)
     end
   end
 
-  defp check(opts, env) do
+  defp check(opts, env, conn \\ conn("localhost", {127, 0, 0, 1})) do
     {_name, _session_opts, _route, access} =
       Router.__options__(Keyword.put(opts, :config, @builder), env, "/cupel")
 
-    Auth.check(Phoenix.ConnTest.build_conn(), access)
+    Auth.check(conn, access)
   end
+
+  defp conn(host, remote_ip),
+    do: %{Phoenix.ConnTest.build_conn() | host: host, remote_ip: remote_ip}
 end

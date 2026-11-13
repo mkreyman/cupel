@@ -176,6 +176,8 @@ defmodule Cupel.MCPTest do
     end
 
     test "a body the host's pipeline already parsed is used as is", %{conn: conn} do
+      # allow_dev admits only a loopback Host from a loopback peer (hardening #11 item 19).
+      conn = %{conn | host: "localhost"}
       unstarted = Cupel.Router.__mcp_options__([allow_dev: true], :dev, "/mcp")
 
       not_started =

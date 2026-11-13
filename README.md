@@ -144,7 +144,10 @@ question. Span input and output, and example inputs, expected values and outputs
 of tool results unless you start Cupel with `mcp_include_content: true`, and each result
 is capped at `mcp_max_result_bytes` (default 32,768).
 
-On a development host, mount with `allow_dev: true` and connect Claude Code with:
+On a development host, mount with `allow_dev: true` and connect Claude Code with the
+loopback address (`allow_dev` lets in only a request whose host and peer address are both
+loopback, so a dev server bound to `0.0.0.0` stays closed to other machines; behind a
+proxy, use a resolver):
 
 ```sh
 claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
