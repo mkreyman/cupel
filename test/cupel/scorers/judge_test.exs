@@ -286,8 +286,10 @@ defmodule Cupel.Scorers.JudgeTest do
   # TC-1.15.8
   describe "a judge_fn that raises, throws or exits" do
     test "becomes {:judge_raised, message} and the caller lives on" do
-      assert Judge.score(judged(), "x", opts(fn _ -> raise "client down" end)) ==
-               {:error, {:judge_raised, "client down"}}
+      # The judge has no instance, so no host app: a raise's message is withheld (hardening
+      # #12 review 1). An eval run stores only {:judge_raised, <binary>} anyway.
+      assert {:error, {:judge_raised, "(message withheld, raised in " <> _}} =
+               Judge.score(judged(), "x", opts(fn _ -> raise "client down" end))
 
       assert Judge.score(judged(), "x", opts(fn _ -> throw(:x) end)) ==
                {:error, {:judge_raised, "** (throw) :x"}}
@@ -296,6 +298,16 @@ defmodule Cupel.Scorers.JudgeTest do
                {:error, {:judge_raised, "** (exit) :gone"}}
 
       assert Process.alive?(self())
+    end
+
+    # Hardening #12 review 1: a rescue would turn {:badarg, term} into a message quoting it.
+    test "an Erlang error's term is shaped, not quoted" do
+      record = Enum.random([%{"ssn" => "123-45-6789"}])
+
+      assert Judge.score(judged(), "x", opts(fn _ -> :erlang.error({:badarg, record}) end)) ==
+               {:error,
+                {:judge_raised,
+                 "(message withheld) Erlang error: {:badarg, %{<binary> => <binary>}}"}}
     end
 
     test "in an eval run the result stays ok and the judge entry is an error" do

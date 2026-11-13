@@ -334,6 +334,20 @@ All notable changes to this project are documented in this file. The format foll
   non-JSON output), never its values; a string reason or an exception's own message is
   kept, cut to 1 KB. The judge's raised-error text is built the same way
   (hardening, #11 item 2).
+- The error text of a failed span, eval result, scorer or judge call fails closed: an
+  exception's text is built from its fields (term fields shaped), never from its message,
+  whether Elixir or a dependency defines it, so `Enum.OutOfBoundsError`, the
+  `ArgumentError` Elixir builds from an Erlang `{:badarg, term}`, `File.Error`'s path,
+  `Ecto.InvalidChangesetError`'s changeset, `Ecto.Query.CastError`'s value and
+  `Postgrex.Error`'s `Key (ssn)=(...)` detail no longer store the value. A message is kept
+  only when the top stack frame's module belongs to the host app, the application of the
+  instance's repo; otherwise it reads `(message withheld, raised in M.f/a)` with the other
+  fields' shape. With no instance (`Cupel.Evals.score_example/3`, a judge called directly,
+  a span with only a `:sink`) no message is kept (hardening, #12 review 1).
+- `Cupel.Redactor.DropKeys` replaces a string that starts like a JSON object or array, holds
+  a configured key's text and does not decode (tool-call arguments cut off at
+  `max_tokens`, a trailing comma) with `"[DropKeys: undecodable JSON removed]"` instead of
+  storing it as it was (hardening, #12 review 2).
 - The pruner works through a backlog at most 10 batches (50,000 rows) per run and, when rows
   may be left, runs again 5 s later instead of after `prune_interval`; `Cupel.Pruner.prune/2`
   takes `:max_batches` and returns `more: true` when it stopped there (hardening, #11 item 34)

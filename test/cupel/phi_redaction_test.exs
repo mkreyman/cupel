@@ -3,6 +3,8 @@ defmodule Cupel.PhiRedactionTest do
   # Every storage test reads the stored row back as text and looks for the raw value.
   use Cupel.DataCase, async: true
 
+  require Ecto.Query
+
   import ExUnit.CaptureLog
 
   alias Cupel.Datasets
@@ -10,6 +12,7 @@ defmodule Cupel.PhiRedactionTest do
   alias Cupel.Redactor.HashContent
   alias Cupel.Redactor.Mask
   alias Cupel.Test.FunScorer
+  alias Cupel.Test.HostCode
   alias Cupel.Writer
   alias Ecto.Adapters.SQL.Sandbox
 
@@ -75,20 +78,100 @@ defmodule Cupel.PhiRedactionTest do
       end)
     end
 
+    # Hardening #12 review 1: built-ins whose stdlib message quotes the term.
+    assert_raise Enum.OutOfBoundsError, fn ->
+      Cupel.trace("bounds", [instance: inst], fn -> Enum.fetch!([%{"ssn" => ssn}], 3) end)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Cupel.trace("badarg", [instance: inst], fn -> :erlang.error({:badarg, %{"ssn" => ssn}}) end)
+    end
+
     assert Writer.flush(writer) == :ok
 
     %{rows: rows} =
       Repo.query!(
-        "SELECT row_to_json(s)::text FROM cupel_spans s WHERE name IN ('lookup', 'match')"
+        "SELECT row_to_json(s)::text FROM cupel_spans s " <>
+          "WHERE name IN ('lookup', 'match', 'bounds', 'badarg')"
       )
 
-    assert length(rows) == 2
+    assert length(rows) == 4
     for [row] <- rows, do: refute(row =~ @ssn)
 
     lookup = Repo.get_by!(Cupel.Span, name: "lookup")
     assert lookup.attributes["exception.stacktrace"] =~ "Lookup.by_ssn/1"
     match = Repo.get_by!(Cupel.Span, name: "match")
     assert match.error =~ "** (MatchError) no match of right hand side value: {:error, %{"
+  end
+
+  # Hardening #12 review 1: a dependency's exception quotes the data it failed on as much as
+  # a built-in does; only a message raised in the host app's own code is kept.
+  describe "error text of a dependency's exception, DropKeys only" do
+    setup do
+      {inst, writer} = start_instance(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+      %{inst: inst, writer: writer}
+    end
+
+    defp failed_trace(inst, writer, name, fun) do
+      try do
+        Cupel.trace(name, [instance: inst], fun)
+        flunk("expected a failure")
+      rescue
+        _ -> :ok
+      end
+
+      assert Writer.flush(writer) == :ok
+      span = Repo.get_by!(Cupel.Span, name: name)
+
+      [[row]] =
+        Repo.query!("SELECT row_to_json(s)::text FROM cupel_spans s WHERE id = $1", [span.id]).rows
+
+      refute row =~ @ssn, row
+      span.error
+    end
+
+    test "Repo.insert! of an invalid changeset (Ecto.InvalidChangesetError)", ctx do
+      ssn = Enum.random([@ssn])
+
+      changeset =
+        %Cupel.Example{}
+        |> Ecto.Changeset.change(input: %{"ssn" => ssn})
+        |> Ecto.Changeset.add_error(:input, "is invalid")
+
+      error = failed_trace(ctx.inst, ctx.writer, "invalid", fn -> Repo.insert!(changeset) end)
+      assert error =~ "** (Ecto.InvalidChangesetError) (message withheld, raised in "
+      assert error =~ "changeset: %Ecto.Changeset{…}"
+    end
+
+    test "a unique violation whose Postgres detail carries the value (Postgrex.Error)", ctx do
+      Repo.query!("CREATE TEMP TABLE cupel_phi_unique (ssn text UNIQUE)")
+      Repo.query!("INSERT INTO cupel_phi_unique VALUES ($1)", [@ssn])
+
+      error =
+        failed_trace(ctx.inst, ctx.writer, "unique", fn ->
+          Repo.query!("INSERT INTO cupel_phi_unique VALUES ($1)", [@ssn])
+        end)
+
+      assert error =~ "** (Postgrex.Error) (message withheld, raised in "
+      assert error =~ ":unique_violation"
+    end
+
+    test "a query parameter that does not cast (Ecto.Query.CastError)", ctx do
+      ssn = Enum.random([@ssn])
+      query = Ecto.Query.from(s in Cupel.Span, where: s.id == ^ssn)
+      error = failed_trace(ctx.inst, ctx.writer, "cast", fn -> Repo.all(query) end)
+      assert error =~ "** (Ecto.Query.CastError) (message withheld, raised in "
+      assert error =~ "value: <binary>"
+    end
+
+    test "a message raised in the host app's own code is kept", ctx do
+      error =
+        failed_trace(ctx.inst, ctx.writer, "host", fn ->
+          HostCode.fail!("plain message")
+        end)
+
+      assert error == "** (RuntimeError) plain message"
+    end
   end
 
   describe "G1: HashContent covers error and attributes, end to end" do
@@ -391,7 +474,7 @@ defmodule Cupel.PhiRedactionTest do
       plain = config([])
       {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
 
-      for q <- ["raise", "error", "other", "throw", "exit", "not_json"] do
+      for q <- ["raise", "error", "other", "throw", "exit", "not_json", "bounds", "badarg"] do
         {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => q}}, config: plain)
       end
 
@@ -405,12 +488,15 @@ defmodule Cupel.PhiRedactionTest do
         %{"q" => "throw"} -> throw({:found, record})
         %{"q" => "exit"} -> exit({:found, @ssn})
         %{"q" => "not_json"} -> {:ok, {:tuple, @ssn}}
+        # Hardening #12 review 1: a rescue normalizes {:badarg, term} into a message.
+        %{"q" => "bounds"} -> {:ok, Enum.fetch!([record], 3)}
+        %{"q" => "badarg"} -> :erlang.error({:badarg, record})
       end
 
       assert {:ok, x} = Evals.run(ds.id, task, [], name: "e", config: cfg)
 
       errors = x.id |> from_results(:error) |> Repo.all() |> Enum.map(& &1.error)
-      assert length(errors) == 6
+      assert length(errors) == 8
       for error <- errors, do: refute(error =~ @ssn, error)
 
       assert "no match of right hand side value: {:error, %{<binary> => <binary>}}" in errors
@@ -431,6 +517,10 @@ defmodule Cupel.PhiRedactionTest do
         FunScorer.new(
           name: "raise",
           fun: fn _ex, _out -> Map.fetch!(Enum.random([%{"ssn" => @ssn}]), "x") end
+        ),
+        FunScorer.new(
+          name: "badarg",
+          fun: fn _ex, _out -> :erlang.error({:badarg, %{"ssn" => @ssn}}) end
         )
       ]
 
@@ -440,7 +530,7 @@ defmodule Cupel.PhiRedactionTest do
       [result] = Repo.all(from_results(x.id, :ok))
 
       for {_name, %{"error" => error}} <- result.scores, do: refute(error =~ @ssn, error)
-      assert map_size(result.scores) == 5
+      assert map_size(result.scores) == 6
       assert result.scores["details"]["error"] == "scorer details are not a map: [<binary>]"
       assert result.scores["err"]["error"] == "{:bad, <binary>}"
       assert result.scores["nan"]["error"] =~ "not a number: <binary>"
@@ -493,7 +583,7 @@ defmodule Cupel.PhiRedactionTest do
       long = String.duplicate("é", 2_000)
 
       assert_raise RuntimeError, fn ->
-        Cupel.trace("long-error", [instance: inst], fn -> raise long end)
+        Cupel.trace("long-error", [instance: inst], fn -> HostCode.fail!(long) end)
       end
 
       assert Writer.flush(writer) == :ok

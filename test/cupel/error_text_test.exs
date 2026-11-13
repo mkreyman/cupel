@@ -4,6 +4,7 @@ defmodule Cupel.ErrorTextTest do
   use ExUnit.Case, async: true
 
   alias Cupel.ErrorText
+  alias Cupel.Test.HostCode
 
   @ssn "123-45-6789"
 
@@ -20,9 +21,13 @@ defmodule Cupel.ErrorTextTest do
     kind, reason -> {kind, reason, __STACKTRACE__}
   end
 
+  # The host app is the test repo's, :cupel; Cupel.Test.HostCode is its code. A raise in
+  # this file's anonymous functions is in no application, so its text is never the host's.
+  defp host, do: ErrorText.host_app(Cupel.Test.Repo)
+
   defp banner(fun) do
     {kind, reason, stacktrace} = caught(fun)
-    ErrorText.banner(kind, reason, stacktrace)
+    ErrorText.banner(kind, reason, stacktrace, host())
   end
 
   defp stacktrace(fun) do
@@ -67,7 +72,12 @@ defmodule Cupel.ErrorTextTest do
       assert ErrorText.message(kind, reason, st) ==
                "no match of right hand side value: {:error, <binary>}"
 
-      assert ErrorText.message(:error, %RuntimeError{message: "boom"}, []) == "boom"
+      {kind, reason, st} = caught(fn -> HostCode.fail!("boom") end)
+      assert ErrorText.message(kind, reason, st, host()) == "boom"
+
+      assert ErrorText.message(kind, reason, st) ==
+               "(message withheld, raised in Cupel.Test.HostCode.fail!/1)"
+
       assert ErrorText.message(:throw, {:x, @ssn}, []) == "{:x, <binary>}"
       assert ErrorText.message(:exit, {:x, @ssn}, []) == "{:x, <binary>}"
     end
@@ -81,13 +91,22 @@ defmodule Cupel.ErrorTextTest do
   end
 
   describe "banner/3" do
-    test "an exception with its own message keeps the module and the message" do
-      assert banner(fn -> raise "boom" end) == "** (RuntimeError) boom"
-      assert banner(fn -> raise ArgumentError, "bad" end) == "** (ArgumentError) bad"
+    test "an exception raised in the host app keeps the module and the message" do
+      assert host() == :cupel
+      assert banner(fn -> HostCode.fail!("boom") end) == "** (RuntimeError) boom"
+      assert banner(fn -> HostCode.raise!(ArgumentError, "bad") end) == "** (ArgumentError) bad"
+    end
+
+    test "a message raised outside the host app is withheld" do
+      assert banner(fn -> raise "boom" end) =~ "** (RuntimeError) (message withheld, raised in "
+      {kind, reason, st} = caught(fn -> HostCode.fail!("boom") end)
+      assert ErrorText.banner(kind, reason, st, :some_other_app) =~ "(message withheld"
+      assert ErrorText.host_app(nil) == nil
+      assert ErrorText.host_app(:cupel_no_such_module) == nil
     end
 
     test "a long message is cut to 1 KB" do
-      text = banner(fn -> raise String.duplicate("x", 5_000) end)
+      text = banner(fn -> HostCode.fail!(String.duplicate("x", 5_000)) end)
       assert byte_size(text) < 1_200
       assert text =~ "(truncated, 5000 bytes)"
     end
@@ -137,7 +156,88 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "a KeyError with its own message keeps it" do
-      assert banner(fn -> raise KeyError, message: "custom" end) == "** (KeyError) custom"
+      assert banner(fn -> HostCode.raise!(KeyError, message: "custom") end) ==
+               "** (KeyError) custom"
+    end
+
+    # Hardening #12 review 1: a built-in exception's message is never trusted; only its
+    # fields are, so the rule fails closed for every built-in, listed here or not.
+    test "a built-in exception whose stdlib message quotes the value is shaped" do
+      ssn = Enum.random([@ssn])
+      map = Enum.random([%{"ssn" => ssn}])
+
+      cases = [
+        {"Enum.OutOfBoundsError", fn -> Enum.fetch!([map], 3) end},
+        {"ArgumentError", fn -> :erlang.error({:badarg, map}) end},
+        {"ArgumentError", fn -> Date.from_iso8601!(ssn) end},
+        {"ArgumentError", fn -> String.to_integer(ssn) end},
+        {"ArgumentError", fn -> Keyword.validate!([{ssn, 1}], []) end},
+        {"KeyError", fn -> Keyword.fetch!([a: ssn], :b) end},
+        {"File.Error", fn -> File.read!("/nonexistent/" <> ssn) end},
+        {"Version.InvalidVersionError", fn -> Version.parse!(ssn) end},
+        {"System.EnvError", fn -> System.fetch_env!("CUPEL_NO_" <> ssn) end},
+        {"OptionParser.ParseError", fn -> OptionParser.parse!(["--" <> ssn], strict: []) end},
+        {"UnicodeConversionError", fn -> List.to_string([ssn, 0xD800]) end},
+        {"URI.Error", fn -> URI.new!("http://[" <> ssn) end},
+        {"ErlangError", fn -> :erlang.error({:badarith_custom, map}) end}
+      ]
+
+      for {module, fun} <- cases do
+        text = banner(fun)
+        refute text =~ @ssn, text
+        assert String.starts_with?(text, "** (#{module}) "), text
+      end
+    end
+
+    test "a built-in message from Elixir's own code is withheld, its fields shaped" do
+      ssn = Enum.random([@ssn])
+
+      assert banner(fn -> Date.from_iso8601!(ssn) end) ==
+               "** (ArgumentError) (message withheld, raised in Date.from_iso8601!/2)"
+
+      assert banner(fn -> :erlang.error({:badarg, %{"ssn" => ssn}}) end) ==
+               "** (ArgumentError) (message withheld) Erlang error: {:badarg, %{<binary> => <binary>}}"
+
+      # File.read! is /1 up to Elixir 1.18 and /2 after.
+      assert banner(fn -> File.read!("/nonexistent/" <> ssn) end) =~
+               ~r"^\*\* \(File.Error\) \(message withheld, raised in File.read!/[12]\) %\{action: <binary>, path: <binary>, reason: :enoent\}$"
+    end
+
+    test "a built-in exception carrying only its defaults keeps its fixed message" do
+      assert banner(fn -> :erlang.error(:badarg) end) == "** (ArgumentError) argument error"
+
+      assert banner(fn -> 1 + Enum.random([:a]) end) ==
+               "** (ArithmeticError) bad argument in arithmetic expression"
+
+      assert banner(fn -> cond do: (Enum.random([false]) -> :ok) end) ==
+               "** (CondClauseError) no cond clause evaluated to a truthy value"
+    end
+
+    test "a function clause or undefined function is named from its fields" do
+      ssn = Enum.random([@ssn])
+      module = Enum.random([:cupel_no_such_module])
+
+      assert banner(fn -> Lookup.by_ssn(ssn) end) ==
+               "** (FunctionClauseError) no function clause matching in " <>
+                 "Cupel.ErrorTextTest.Lookup.by_ssn/1"
+
+      assert banner(fn -> module.f(ssn) end) ==
+               "** (UndefinedFunctionError) function :cupel_no_such_module.f/1 is undefined " <>
+                 "(module :cupel_no_such_module is not available)"
+    end
+
+    test "a host message with no stack frame to attribute it to is withheld" do
+      assert ErrorText.message(:error, %RuntimeError{message: @ssn}, []) == "(message withheld)"
+    end
+
+    test "a host exception raised in the host app keeps its message" do
+      defmodule HostError do
+        @moduledoc false
+        defexception [:message]
+      end
+
+      assert banner(fn -> HostCode.raise!(HostError, "patient lookup failed") end) ==
+               "** (Cupel.ErrorTextTest.HostError) patient lookup failed"
     end
 
     test "throw and exit show the shape of the value" do
@@ -157,7 +257,7 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "an exception whose message/1 raises is reported by module" do
-      defmodule BadMessage do
+      defmodule BadMessageError do
         @moduledoc false
         defexception [:secret]
         @impl Exception
@@ -165,8 +265,8 @@ defmodule Cupel.ErrorTextTest do
       end
 
       ssn = @ssn
-      text = banner(fn -> raise BadMessage, secret: ssn end)
-      assert text == "** (Cupel.ErrorTextTest.BadMessage) (message/1 failed)"
+      text = banner(fn -> HostCode.raise!(BadMessageError, secret: ssn) end)
+      assert text == "** (Cupel.ErrorTextTest.BadMessageError) (message/1 failed)"
     end
 
     test "shapes are bounded in depth, length and bytes" do

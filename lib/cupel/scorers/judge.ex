@@ -151,9 +151,9 @@ defmodule Cupel.Scorers.Judge do
 
   defp guarded(judge_fn, prompt) do
     {:returned, judge_fn.(prompt)}
-  rescue
-    e -> {:raised, ErrorText.message(:error, e, __STACKTRACE__)}
   catch
+    # The raw reason, not a rescued exception, whose message may quote an Erlang term.
+    :error, reason -> {:raised, ErrorText.message(:error, reason, __STACKTRACE__)}
     kind, reason -> {:raised, ErrorText.banner(kind, reason, __STACKTRACE__)}
   end
 
