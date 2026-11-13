@@ -12,6 +12,23 @@ It reads OpenTelemetry GenAI spans, so it works with ReqLLM, LangChain,
 agent_obs, or a hand-written client. Because it emits and reads standard spans,
 you can still send the same traces to Arize Phoenix or Langfuse.
 
-Status: design. See `docs/DESIGN.md` and `docs/user_stories/`.
+## Installation
+
+```elixir
+def deps do
+  [{:cupel, github: "mkreyman/cupel"}]
+end
+```
+
+Then add Cupel to your application's supervision tree, after your repo:
+
+```elixir
+children = [
+  MyApp.Repo,
+  {Cupel, repo: MyApp.Repo}
+]
+```
+
+Status: in development. See `docs/DESIGN.md` and `docs/user_stories/`.
 
 License: Apache-2.0.

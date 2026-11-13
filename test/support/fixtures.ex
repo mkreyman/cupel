@@ -1,0 +1,62 @@
+defmodule Cupel.Fixtures do
+  @moduledoc false
+  # Fixtures return plain maps and structs and insert nothing; insertion is Cupel.Store's job.
+
+  alias Cupel.Config
+
+  @doc "A validated config for Cupel.Test.Repo, without writing :persistent_term."
+  @spec config(keyword()) :: Config.t()
+  def config(overrides \\ []) do
+    Config.validate!(Keyword.merge([repo: Cupel.Test.Repo], overrides))
+  end
+
+  @doc "One span map with random ids; `attrs` override any key."
+  @spec span(keyword() | map()) :: Cupel.span_map()
+  def span(attrs \\ []) do
+    base = %{
+      trace_id: hex_id(16),
+      span_id: hex_id(8),
+      parent_span_id: nil,
+      scope: nil,
+      kind: :llm,
+      name: "span",
+      model: nil,
+      provider: nil,
+      input: nil,
+      output: nil,
+      input_tokens: nil,
+      output_tokens: nil,
+      cost: nil,
+      status: :ok,
+      error: nil,
+      started_at: DateTime.utc_now(),
+      duration_us: nil,
+      attributes: %{}
+    }
+
+    Map.merge(base, Map.new(attrs))
+  end
+
+  @doc """
+  The spans of one trace: `opts[:spans]` (default 3) spans sharing one trace id, the first
+  the root and the rest its children. Every other option is applied to every span.
+  """
+  @spec trace(keyword()) :: [Cupel.span_map()]
+  def trace(opts \\ []) do
+    {count, shared} = Keyword.pop(opts, :spans, 3)
+    trace_id = Keyword.get(shared, :trace_id, hex_id(16))
+    shared = Keyword.put(shared, :trace_id, trace_id)
+    root = span(Keyword.merge(shared, parent_span_id: nil, name: "root"))
+
+    children =
+      for i <- 1..(count - 1)//1 do
+        span(Keyword.merge(shared, parent_span_id: root.span_id, name: "child-#{i}"))
+      end
+
+    [root | children]
+  end
+
+  @doc "A random lowercase hex id of `bytes` bytes (16 for a trace id, 8 for a span id)."
+  @spec hex_id(pos_integer()) :: String.t()
+  def hex_id(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
+end

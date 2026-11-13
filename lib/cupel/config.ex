@@ -1,0 +1,150 @@
+defmodule Cupel.Config do
+  @moduledoc false
+
+  # The validated configuration of one Cupel instance. Every setting arrives as an option
+  # on the child spec, the router macro or the function call; Cupel never reads the
+  # application environment. Each story adds its keys to @schema and to the struct.
+
+  @schema [
+    name: [type: :atom, default: Cupel],
+    repo: [type: :module, required: true],
+    prefix: [type: :string, default: "public"]
+  ]
+
+  @keys Keyword.keys(@schema)
+
+  defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end)
+
+  @type t :: %__MODULE__{name: atom(), repo: module(), prefix: String.t()}
+
+  @type type ::
+          :module
+          | :atom
+          | :string
+          | :boolean
+          | :pos_integer
+          | :non_neg_integer
+          | {:list, type()}
+          | {:in, [term()]}
+          | {:fun, non_neg_integer()}
+
+  @doc "The keys every configuration accepts."
+  @spec keys() :: [atom()]
+  def keys, do: @keys
+
+  @doc """
+  Validates `opts` and returns a `%Cupel.Config{}`, filling every key not given with its
+  default. Raises `ArgumentError` naming the option on an unknown key, a missing required
+  key or a value of the wrong type.
+  """
+  @spec validate!(keyword()) :: t()
+  def validate!(opts) when is_list(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "Cupel options must be a keyword list, got: #{inspect(opts)}"
+    end
+
+    Enum.each(opts, fn {key, _} ->
+      unless Keyword.has_key?(@schema, key) do
+        raise ArgumentError, "unknown Cupel option #{inspect(key)}"
+      end
+    end)
+
+    Enum.each(@schema, fn {key, spec} ->
+      if spec[:required] && !Keyword.has_key?(opts, key), do: raise_missing(key)
+    end)
+
+    Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
+
+    struct!(__MODULE__, opts)
+  end
+
+  def validate!(opts) do
+    raise ArgumentError, "Cupel options must be a keyword list, got: #{inspect(opts)}"
+  end
+
+  @doc """
+  Stores `config` under `{Cupel.Config, config.name}`. The only `:persistent_term` write in
+  the package, called from `Cupel.init/1` before any child starts.
+  """
+  @spec put(t()) :: :ok
+  def put(%__MODULE__{name: name} = config) do
+    key = {__MODULE__, name}
+
+    # A restart with the same opts writes an equal struct; skip the write so the
+    # persistent_term global GC only runs when the configuration really changed.
+    case :persistent_term.get(key, nil) do
+      ^config -> :ok
+      _ -> :persistent_term.put(key, config)
+    end
+  end
+
+  @doc "Returns the configuration of the instance started as `Cupel`."
+  @spec get() :: t()
+  def get, do: get(Cupel)
+
+  @doc """
+  Returns the configuration of the instance started under `name`. Raises `RuntimeError`
+  when no instance was started under that name.
+  """
+  @spec get(atom()) :: t()
+  def get(name) do
+    case fetch(name) do
+      {:ok, config} ->
+        config
+
+      :error ->
+        raise "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
+    end
+  end
+
+  @doc "Returns `{:ok, config}` for a started instance, `:error` otherwise. Never raises."
+  @spec fetch(atom()) :: {:ok, t()} | :error
+  def fetch(name) do
+    case :persistent_term.get({__MODULE__, name}, nil) do
+      %__MODULE__{} = config -> {:ok, config}
+      _ -> :error
+    end
+  end
+
+  defp raise_missing(:repo) do
+    raise ArgumentError,
+          "Cupel needs :repo, the Ecto repo it writes to, for example {Cupel, repo: MyApp.Repo}"
+  end
+
+  defp raise_missing(key), do: raise(ArgumentError, "Cupel needs #{inspect(key)}")
+
+  defp check_type!(key, value, type) do
+    unless valid?(value, type) do
+      raise ArgumentError,
+            "Cupel option #{inspect(key)} must be #{describe(type)}, got: #{inspect(value)}"
+    end
+  end
+
+  defp valid?(value, :module), do: is_atom(value) and not is_nil(value) and not is_boolean(value)
+  defp valid?(value, :atom), do: is_atom(value)
+  defp valid?(value, :string), do: is_binary(value)
+  defp valid?(value, :boolean), do: is_boolean(value)
+  defp valid?(value, :pos_integer), do: is_integer(value) and value > 0
+  defp valid?(value, :non_neg_integer), do: is_integer(value) and value >= 0
+  defp valid?(value, {:list, t}), do: is_list(value) and Enum.all?(value, &valid?(&1, t))
+  defp valid?(value, {:in, values}), do: value in values
+  defp valid?(value, {:fun, arity}), do: is_function(value, arity)
+
+  defp describe(:module), do: "a module"
+  defp describe(:atom), do: "an atom"
+  defp describe(:string), do: "a string"
+  defp describe(:boolean), do: "a boolean"
+  defp describe(:pos_integer), do: "a positive integer"
+  defp describe(:non_neg_integer), do: "a non-negative integer"
+  defp describe({:list, t}), do: "a list of #{plural(t)}"
+  defp describe({:in, values}), do: "one of #{inspect(values)}"
+  defp describe({:fun, arity}), do: "a function of arity #{arity}"
+
+  defp plural(:module), do: "modules"
+  defp plural(:atom), do: "atoms"
+  defp plural(:string), do: "strings"
+  defp plural(:boolean), do: "booleans"
+  defp plural(:pos_integer), do: "positive integers"
+  defp plural(:non_neg_integer), do: "non-negative integers"
+  defp plural(t), do: "values that are #{describe(t)}"
+end
