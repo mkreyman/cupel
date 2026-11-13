@@ -269,7 +269,7 @@ defmodule Cupel.MigrationV2Test do
     assert Migration.migrated_version!(Repo, prefix) == 0
   end
 
-  test "the current version is 2" do
-    assert Migration.current_version() == 2
+  test "the current version includes version 2" do
+    assert Migration.current_version() >= 2
   end
 end

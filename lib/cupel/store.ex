@@ -173,7 +173,12 @@ defmodule Cupel.Store do
   At most `:max_spans` spans (default 2,000) are read, so one runaway trace never loads
   unbounded rows; `truncated` is true when the trace has more visible spans than that, and
   `spans` then holds the first `:max_spans` in start order. Options: `:config`, `:scopes`,
-  `:max_spans`, `:timeout`.
+  `:max_spans`, `:timeout`, and `:content` (default `true`): with `false` the content
+  columns (`input`, `output`, `error`, `attributes`) are not read and each span keeps the
+  schema default for them (`nil`, `attributes` `%{}`), so a tree of 2,000 spans never
+  carries their content (hardening #11 item 18); `get_span/3` reads one span whole. With
+  `:errors` the same columns are left out except `error`, which is cut to its first 1,000
+  characters, so a list can still say why each span failed.
   """
   @spec get_trace(String.t(), keyword()) :: {:ok, trace()} | {:error, :not_found} | error()
   def get_trace(trace_id, opts \\ [])
@@ -182,6 +187,8 @@ defmodule Cupel.Store do
     with :ok <- text(trace_id),
          {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
+      {content?, opts} = Keyword.pop(opts, :content, true)
+
       query =
         from(s in Span,
           as: :span,
@@ -189,6 +196,7 @@ defmodule Cupel.Store do
           order_by: [asc: s.started_at, asc: s.id]
         )
         |> visible_spans(scopes)
+        |> span_columns(content?)
         # One row past the cap tells a full trace from a truncated one.
         |> limit(^(max_spans(opts) + 1))
 
@@ -608,4 +616,91 @@ defmodule Cupel.Store do
   catch
     :exit, _ -> {:error, :unavailable}
   end
+
+  ## One span (hardening #11 item 18)
+
+  @doc """
+  Returns the span `span_id` of `trace_id`, with every column, when the viewer can see it
+  (`:scopes`, as `get_trace/2`), else `{:error, :not_found}`; an id that is not valid
+  UTF-8 or holds a NUL byte is not found. Options: `:config`, `:scopes`, `:timeout`.
+  """
+  @spec get_span(String.t(), String.t(), keyword()) ::
+          {:ok, Span.t()} | {:error, :not_found} | error()
+  def get_span(trace_id, span_id, opts \\ [])
+
+  def get_span(trace_id, span_id, opts) when is_binary(trace_id) and is_binary(span_id) do
+    with :ok <- text(trace_id),
+         :ok <- text(span_id),
+         {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(s in Span, as: :span, where: s.trace_id == ^trace_id and s.span_id == ^span_id)
+        |> visible_spans(scopes)
+        |> limit(1)
+
+      wrap(fn -> query |> config.repo.one(repo_opts(opts, config, @read_timeout)) |> one() end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  def get_span(_trace_id, _span_id, _opts), do: {:error, :not_found}
+
+  defp one(nil), do: {:error, :not_found}
+  defp one(span), do: {:ok, span}
+
+  ## Capped trace count (hardening #11 item 20)
+
+  @count_cap 10_000
+
+  @doc """
+  Counts the traces `list_traces/1` matches, as `count_traces/1` does, but stops past
+  `:cap` (default 10,000): the answer is at most `cap + 1`, and `cap + 1` means "more than
+  `cap`". The count reads at most `cap + 1` roots (a `LIMIT` subquery), so a busy day never
+  makes it scan every root. Options: those of `count_traces/1`, and `:cap`.
+  """
+  @spec count_traces_capped(keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_traces_capped(opts \\ []) do
+    with :ok <- text_filters(opts),
+         {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      roots =
+        opts
+        |> traces_query(scopes)
+        |> select([span: s], s.id)
+        |> limit(^(count_cap(opts) + 1))
+
+      query = from(r in subquery(roots), select: count())
+      repo_opts = repo_opts(Keyword.delete(opts, :cap), config, @read_timeout)
+      wrap(fn -> {:ok, config.repo.one(query, repo_opts)} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp count_cap(opts) do
+    case Keyword.get(opts, :cap) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @count_cap
+    end
+  end
+
+  @content_columns [:input, :output, :error, :attributes]
+
+  defp span_columns(query, false) do
+    columns = Span.__schema__(:fields) -- @content_columns
+    select(query, [span: s], struct(s, ^columns))
+  end
+
+  defp span_columns(query, :errors) do
+    columns = Span.__schema__(:fields) -- @content_columns
+
+    query
+    |> select([span: s], struct(s, ^columns))
+    |> select_merge([span: s], %{error: fragment("left(?, 1000)", s.error)})
+  end
+
+  defp span_columns(query, _content?), do: query
 end

@@ -14,6 +14,10 @@ defmodule Cupel.Dataset do
 
   alias Cupel.Span
 
+  @max_name 200
+  @max_description 2_000
+  @max_scope_bytes 1_024
+
   @type t :: %__MODULE__{
           id: pos_integer() | nil,
           scope: String.t() | nil,
@@ -44,6 +48,11 @@ defmodule Cupel.Dataset do
     |> cast(attrs, [:scope], empty_values: [])
     |> validate_required([:name])
     |> validate_text([:scope, :name, :description])
+    # Bounded so a name and scope always fit the unique index (a row of at most about
+    # 2.7 KB) and a caller cannot store unbounded text per dataset (hardening #11 item 23).
+    |> validate_length(:name, max: @max_name)
+    |> validate_length(:description, max: @max_description)
+    |> validate_length(:scope, max: @max_scope_bytes, count: :bytes)
     |> validate_change(:scope, fn :scope, scope ->
       if scope == "", do: [scope: "can't be blank"], else: []
     end)

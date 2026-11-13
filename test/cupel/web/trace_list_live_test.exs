@@ -29,6 +29,16 @@ defmodule Cupel.Web.TraceListLiveTest do
   defp viewer(conn, scopes, config \\ %{}),
     do: viewer_conn(conn, %{"can_view" => true, "scopes" => scopes}, config)
 
+  defp text(view, selector) do
+    view
+    |> render()
+    |> LazyHTML.from_fragment()
+    |> LazyHTML.query(selector)
+    |> LazyHTML.text()
+    |> String.split()
+    |> Enum.join(" ")
+  end
+
   defp row_ids(view) do
     view
     |> render()
@@ -365,6 +375,42 @@ defmodule Cupel.Web.TraceListLiveTest do
       assert has_element?(view, "#flash-error", @timeout_no_range)
       refute has_element?(view, "#cupel-traces-empty")
       refute render(view) =~ @no_match
+    end
+
+    # Hardening #11 item 20: the page's rows come first, so a slow count never hides them,
+    # and the count is capped (count_traces_capped/1), never a full count of every root.
+    test "the list loads before the count, and the count is capped", %{conn: conn} do
+      root!(name: "x")
+      {:ok, view, _} = live(viewer(conn, :all, @scripted), "/cupel?model=__order__")
+
+      assert_receive {:store_call, first}
+      assert_receive {:store_call, second}
+      assert {first, second} == {:list_traces, :count_traces_capped}
+      refute_received {:store_call, :count_traces}
+      assert length(row_ids(view)) == 1
+    end
+
+    test "past the cap the pager says more than 10,000 and pages on", %{conn: conn} do
+      for i <- 1..51, do: root!(name: "r#{i}", started_at: ago(i))
+      {:ok, view, _} = live(viewer(conn, :all, @scripted), "/cupel?model=__many__")
+
+      assert text(view, "#cupel-page-info") == "Showing 1-50 of more than 10,000"
+      refute has_element?(view, "#cupel-page-next[disabled]")
+
+      view |> element("#cupel-page-next") |> render_click()
+      assert_patch(view, "/cupel?model=__many__&page=2")
+      assert text(view, "#cupel-page-info") == "Showing 51-51 of more than 10,000"
+    end
+
+    test "a failed count leaves the rows on screen with the flash", %{conn: conn} do
+      for i <- 1..50, do: root!(name: "r#{i}", started_at: ago(i))
+      {:ok, view, _} = live(viewer(conn, :all, @scripted), "/cupel?model=__count_down__")
+
+      assert has_element?(view, "#flash-error", @unavailable)
+      assert length(row_ids(view)) == 50
+      assert text(view, "#cupel-page-info") == "Showing 1-50"
+      # A full page may have a next one.
+      refute has_element?(view, "#cupel-page-next[disabled]")
     end
 
     test "every store call carries the configured timeout", %{conn: conn} do

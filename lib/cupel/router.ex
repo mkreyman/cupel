@@ -22,8 +22,13 @@ defmodule Cupel.Router do
     * `:resolver` - the `Cupel.Resolver` module. Without one every viewer is refused,
       except on a dev mount (`:allow_dev`).
     * `:allow_dev` - when `true` and the host router is compiled in the `:dev` Mix
-      environment, a mount with no resolver lets every viewer in with every scope. Ignored
-      in every other environment. Default `false`.
+      environment, a mount with no resolver lets in, with every scope, a request whose
+      `Host` header and peer address (`conn.remote_ip`) are both loopback (`localhost`,
+      `127.0.0.0/8`, `::1`). A request by any other host name or from any other address is
+      refused, so a dev server bound to `0.0.0.0` or a staging box built in `:dev` is not
+      open to other machines or to DNS rebinding. Behind a proxy the peer is the proxy, so
+      a proxied dev setup needs a resolver. Ignored in every other environment. Default
+      `false`.
     * `:as` - the `live_session` name, so one router can mount the dashboard twice.
       Default `:cupel_dashboard`.
     * `:on_mount` - extra `on_mount` hooks run before Cupel's own access check.
@@ -43,6 +48,15 @@ defmodule Cupel.Router do
     * `:now` - `{module, function, args}` returning the current `DateTime`, called as
       `apply(module, function, [session | args])`; the clock `:session_max_age` is measured
       with. Default `{Cupel.Web.Auth, :now, []}`, which is `DateTime.utc_now/0`.
+    * `:dashboard_repo` - an Ecto repo the dashboard reads through, such as a read replica
+      of the database Cupel writes to, so the dashboard's queries never take connections
+      from the host's primary pool. Deleting an example and adding a span to a dataset still
+      write through the instance's own `:repo`, and the page reloaded after such a write
+      reads the replica, so it can lag by the replica's delay. The host starts the repo.
+      Default: the instance's `:repo`.
+
+  A page reads the database once per page view, in the connected mount; the first (HTTP)
+  render shows the page without data.
 
   Options are validated when the router compiles; a bad one fails the compile with an
   error naming it.
@@ -61,7 +75,8 @@ defmodule Cupel.Router do
     :config,
     :live_socket_path,
     :session_max_age,
-    :now
+    :now,
+    :dashboard_repo
   ]
 
   @doc """
@@ -238,6 +253,28 @@ defmodule Cupel.Router do
     end
   end
 
+  @doc false
+  # Whether a host in host/1's canonical form names this machine: "localhost", 127.0.0.0/8,
+  # ::1, or 127.0.0.0/8 mapped into IPv6. Used by the MCP Origin check and by allow_dev
+  # (Cupel.Web.Auth), so both agree on what loopback is.
+  @spec loopback?(String.t()) :: boolean()
+  def loopback?("localhost"), do: true
+
+  def loopback?(host) when is_binary(host) do
+    case :inet.parse_strict_address(String.to_charlist(host)) do
+      {:ok, address} -> loopback_ip?(address)
+      {:error, _} -> false
+    end
+  end
+
+  @doc false
+  # Whether an IP address tuple (a conn's remote_ip) is loopback, as loopback?/1.
+  @spec loopback_ip?(term()) :: boolean()
+  def loopback_ip?({127, _, _, _}), do: true
+  def loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  def loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, high, _low}), do: div(high, 256) == 127
+  def loopback_ip?(_address), do: false
+
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
   # compiling routes at run time). Read at macro expansion, never at run time.
   defp mix_env do
@@ -274,6 +311,7 @@ defmodule Cupel.Router do
     config = fetch!(opts, :config, @default_config, &mfa?/1, "a {module, function, args} tuple")
     socket = fetch!(opts, :live_socket_path, "/live", &is_binary/1, "a string")
     now = fetch!(opts, :now, @default_now, &mfa?/1, "a {module, function, args} tuple")
+    dashboard_repo = fetch!(opts, :dashboard_repo, nil, &is_atom/1, "a module")
 
     max_age =
       fetch!(
@@ -297,7 +335,8 @@ defmodule Cupel.Router do
       config: config,
       live_socket_path: socket,
       session_max_age: max_age,
-      now: now
+      now: now,
+      dashboard_repo: dashboard_repo
     }
 
     session_opts = [
@@ -339,7 +378,8 @@ defmodule Cupel.Router do
       "cupel_live_socket_path" => access.live_socket_path,
       "cupel_issued_at" => Auth.issued_at(conn, access),
       "cupel_session_max_age" => access.session_max_age,
-      "cupel_now" => access.now
+      "cupel_now" => access.now,
+      "cupel_dashboard_repo" => Map.get(access, :dashboard_repo)
     }
   end
 end

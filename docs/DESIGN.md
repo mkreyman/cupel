@@ -43,7 +43,9 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    The calling process runs the redactors and sends a message; it never waits on the
    database. The redactors have no time limit (see Failure design).
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
-   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
+   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated; the
+   trace list reads its page first and counts at most 10,001 roots, over partial
+   indexes on root spans that version 3 builds `CONCURRENTLY`.
    PostgreSQL 12 is the floor: the pruner's delete uses a `MATERIALIZED` CTE, which 12
    introduced. CI runs the suite on 12 and 16.
 5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
@@ -182,7 +184,11 @@ root span is the one with no parent.
   `(example_id)` on results (the cascade when an example is deleted). An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
 - **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
-  node. The dashboard reads the database, so any node serves any trace. An experiment
+  node. The dashboard reads the database, so any node serves any trace. It reads once per
+  page view, in the connected mount (the HTTP render reads nothing), through the mount's
+  `dashboard_repo` when the host gives one (a read replica), so the dashboard can be kept
+  off the primary pool; its two writes (delete an example, add a span to a dataset) go to
+  the instance's repo. An experiment
   runs in the process that started it (a mix task or an IEx call); its results are in
   the database, so the screen shows progress from any node.
 
@@ -192,8 +198,12 @@ root span is the one with no parent.
   authentication pipeline, and only when a resolver is configured. Without one, or when the resolver refuses
   the viewer, a request is redirected to `<mount>/forbidden`, which answers 403 (a LiveView
   cannot answer 403 on its first render). The one exception is a dev host that sets
-  `allow_dev: true`.
-- The resolver decides who may view, and which scopes a viewer sees.
+  `allow_dev: true`, and only for a request whose Host header and peer address are both
+  loopback, so a dev server bound to `0.0.0.0` or a staging box built in `:dev` stays closed
+  to other machines and to DNS rebinding; a dev setup behind a proxy needs a resolver.
+- The resolver decides who may view, and which scopes a viewer sees. Its optional
+  `can_edit?/1` decides who may change datasets (delete an example, add a span, on the
+  dashboard and over MCP); without it every viewer may.
 - Redaction runs before storage, so redacted content never reaches the database.
 
 ## Releases

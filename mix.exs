@@ -44,7 +44,9 @@ defmodule Cupel.MixProject do
     [
       {:ecto_sql, dep_floor("~> 3.12", "3.12.0")},
       {:postgrex, dep_floor("~> 0.19", "0.19.0")},
-      {:phoenix_live_view, "~> 1.2"},
+      # The bundled client (priv/static/cupel.js) is LiveView 1.2.13, so the server stays on
+      # the 1.2 minor (hardening #11 item 25).
+      {:phoenix_live_view, "~> 1.2.0"},
       # Cupel.MCP.Plug is a Plug; phoenix already brings plug, so this fetches nothing new.
       {:plug, dep_floor("~> 1.15", "1.15.0")},
       {:jason, dep_floor("~> 1.4", "1.4.0")},

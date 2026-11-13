@@ -4,6 +4,7 @@
 #
 #   /cupel         allow_dev: true, so every viewer sees every scope (dev only)
 #   /cupel-locked  no resolver, so every viewer gets the 403 page
+#   /cupel-readonly  a resolver whose can_edit?/1 is false: every scope, no edits
 #
 # On boot it installs Cupel's tables and seeds traces (US-1.11): 120 traces over the last
 # 7 days in scopes "acme" and "globex", unless some trace already started in that window,
@@ -54,6 +55,16 @@ defmodule Demo.MigrationV2 do
 
   def up, do: Cupel.Migration.up(version: 2)
   def down, do: Cupel.Migration.down(version: 2)
+end
+
+# The third: the trace list's root indexes, built CONCURRENTLY (hardening #11 item 39).
+defmodule Demo.MigrationV3 do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up, do: Cupel.Migration.up(version: 3)
+  def down, do: Cupel.Migration.down(version: 3)
 end
 
 # The demo eval (US-1.14): dataset "support-tickets" in scope "acme", five examples, the
@@ -225,6 +236,7 @@ defmodule Demo.Seed do
     # idempotent, so a reboot keeps the first copy.
     insert(agent_trace(DateTime.add(now, -120, :second)))
     insert(long_trace(DateTime.add(now, -180, :second)))
+    insert(deep_trace(DateTime.add(now, -240, :second)))
     datasets()
 
     case seeded do
@@ -426,6 +438,37 @@ defmodule Demo.Seed do
     [root | steps]
   end
 
+  @deep_trace_id "d0000000000000000000000000000001"
+
+  # One llm span whose input nests 60 lists deep (hardening #11 item 17): past the span
+  # panel's depth of 32, so it shows compact JSON with the note, never a pretty-print.
+  defp deep_trace(t0) do
+    nested = Enum.reduce(1..60, "bottom", fn _, acc -> [acc] end)
+
+    [
+      %{
+        trace_id: @deep_trace_id,
+        parent_span_id: nil,
+        span_id: "d000000000000000",
+        scope: "acme",
+        kind: :llm,
+        name: "deeply-nested-input",
+        started_at: t0,
+        duration_us: 120_000,
+        model: "gpt-4o-mini",
+        provider: "openai",
+        input: %{"messages" => nested},
+        output: %{"role" => "assistant", "content" => "ok"},
+        input_tokens: 12,
+        output_tokens: 1,
+        cost: nil,
+        status: :ok,
+        error: nil,
+        attributes: %{}
+      }
+    ]
+  end
+
   defp insert(spans) do
     {:ok, %{inserted: n}} = Cupel.Store.insert_all(spans)
     IO.puts("Cupel demo: seeded #{n} spans")
@@ -519,6 +562,24 @@ defmodule DemoWeb.Redirect do
   end
 end
 
+# A resolver for /cupel-readonly (hardening #11 item 22): every viewer sees every scope
+# and may change nothing, so the dashboard shows its read-only state.
+defmodule DemoWeb.ReadOnlyResolver do
+  @behaviour Cupel.Resolver
+
+  @impl true
+  def user(_conn), do: :demo_viewer
+
+  @impl true
+  def can_view?(_user), do: true
+
+  @impl true
+  def scopes(_user), do: :all
+
+  @impl true
+  def can_edit?(_user), do: false
+end
+
 defmodule DemoWeb.Router do
   use Phoenix.Router
 
@@ -542,6 +603,7 @@ defmodule DemoWeb.Router do
 
     cupel_dashboard "/cupel", allow_dev: true
     cupel_dashboard "/cupel-locked", as: :cupel_locked
+    cupel_dashboard "/cupel-readonly", resolver: DemoWeb.ReadOnlyResolver, as: :cupel_readonly
   end
 
   get "/", DemoWeb.Redirect, to: "/cupel"
@@ -581,6 +643,7 @@ Task.async(fn ->
   # Install Cupel's tables (idempotent), then seed.
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
+  Ecto.Migrator.up(Demo.Repo, 20_261_112_000_002, Demo.MigrationV3, log: false)
   seed = System.get_env("CUPEL_DEMO_SEED", "week")
   Demo.Seed.run(seed)
   # CUPEL_DEMO_SEED=none seeds nothing, the eval dataset included, so a fresh database

@@ -165,15 +165,67 @@ defmodule Cupel.Web.TraceDetailLiveTest do
     refute has_element?(view, "#span-name", child.name)
   end
 
-  # TC-1.12.4 (AC-1.12.3): selecting re-reads nothing.
-  test "selecting a span does not read the trace again", %{conn: conn} do
-    %{trace_id: id, b: b} = agent_trace()
+  # TC-1.12.4 (AC-1.12.3), hardening #11 item 18: selecting reads that one span, never the
+  # trace again; the tree's summary still names a span pruned since the page loaded.
+  test "selecting a span reads only that span", %{conn: conn} do
+    %{trace_id: id, b: b, c: c} = agent_trace()
     {:ok, view, _} = live(viewer(conn, :all), path(id))
 
-    Repo.delete_all(from(s in Cupel.Span, where: s.trace_id == ^id))
+    Repo.delete_all(from(s in Cupel.Span, where: s.trace_id == ^id and s.span_id != ^c.span_id))
     select_span(view, b.span_id)
 
     assert has_element?(view, "#span-name", "chat claude")
+    assert text(view, "#span-gone") == "This span is no longer stored, so its content is gone."
+    refute has_element?(view, "#span-input-message-0")
+
+    # The span still stored loads in full.
+    select_span(view, c.span_id)
+    refute has_element?(view, "#span-gone")
+    assert text(view, "#span-error") == "timeout calling create_ticket"
+  end
+
+  # Hardening #11 item 18: the tree is built from summary columns, so the LiveView keeps no
+  # span's content but the selected one's, cut to 100 KB.
+  test "the loaded tree holds no span content", %{conn: conn} do
+    %{trace_id: id, b: b} = agent_trace()
+    {:ok, view, _} = live(viewer(conn, :all), path(id) <> "?span=#{b.span_id}")
+
+    %{spans: spans, panel: panel} = :sys.get_state(view.pid).socket.assigns
+
+    assert map_size(spans) == 4
+
+    for span <- Map.values(spans) do
+      assert {span.input, span.output, span.error} == {nil, nil, nil}
+      assert span.attributes == %{}
+    end
+
+    assert has_element?(view, "#span-input-message-1", "<script>alert(1)</script>")
+    assert panel.id == b.span_id
+  end
+
+  # Hardening #11 item 18: a failed read of the selected span shows the error flash and the
+  # panel's summary, never the gone note.
+  test "a failed span read shows the flash", %{conn: conn} do
+    for {id, message} <- [
+          {"__span_timeout__", @timeout_no_range},
+          {"__span_down__", @unavailable}
+        ] do
+      {:ok, view, _} = live(viewer(conn, :all, @scripted), path(id))
+
+      assert text(view, "#flash-error") == message
+      assert has_element?(view, "#span-name", "scripted")
+      refute has_element?(view, "#span-gone")
+    end
+  end
+
+  # Hardening #11 item 18: the span read gets the viewer's scopes and the timeout too.
+  test "get_span gets the viewer's scopes and the configured timeout", %{conn: conn} do
+    config = Map.put(@scripted, :dashboard_query_timeout, 1_234)
+    {:ok, _view, _} = live(viewer(conn, ["globex"], config), path("__span_record__"))
+
+    assert_receive {:get_span_opts, opts}
+    assert opts[:scopes] == ["globex"]
+    assert opts[:timeout] == 1_234
   end
 
   # TC-1.12.5 (AC-1.12.4)

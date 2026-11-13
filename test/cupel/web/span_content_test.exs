@@ -75,6 +75,44 @@ defmodule Cupel.Web.SpanContentTest do
     assert SpanContent.build(marker) == %{blocks: [], note: %{size_kb: 68}}
   end
 
+  # Hardening #11 item 17: pretty JSON of a deep value grows with the square of its depth
+  # (each line is indented by its depth), so 4,000 levels of list made 32 MB before the cut.
+  # Past @max_depth the value shows as compact JSON, which grows linearly.
+  test "a value nested past the depth limit shows as compact JSON" do
+    deep = Enum.reduce(1..4_000, [], fn _, acc -> [acc] end)
+
+    assert %{blocks: [{:pre, pre}], note: nil} = SpanContent.build(deep)
+    assert pre == Jason.encode!(deep)
+
+    message = %{"role" => "tool", "content" => deep}
+    assert %{blocks: [{:message, "tool", [{:json, json}]}]} = SpanContent.build(message)
+    assert json == Jason.encode!(deep)
+
+    part = %{"role" => "user", "parts" => [%{"type" => "data", "data" => deep}]}
+    assert %{blocks: [{:message, "user", [{:json, json}]}]} = SpanContent.build(part)
+    assert json == Jason.encode!(%{"type" => "data", "data" => deep})
+
+    # A term JSON cannot hold falls back to inspect, by the same depth rule.
+    tuples = Enum.reduce(1..4_000, {}, fn _, acc -> {acc} end)
+    assert %{blocks: [{:pre, pre}], note: nil} = SpanContent.build(tuples)
+    refute pre =~ "\n"
+
+    # An improper list is walked by hand, never raised on.
+    assert %{blocks: [{:pre, _}]} = SpanContent.build(["a" | "b"])
+  end
+
+  test "a value at the depth limit is still pretty" do
+    limit = SpanContent.max_depth()
+    at_limit = Enum.reduce(1..(limit - 1), [1], fn _, acc -> [acc] end)
+    over = %{"a" => at_limit}
+
+    assert %{blocks: [{:pre, pre}]} = SpanContent.build(at_limit)
+    assert pre == Jason.encode!(at_limit, pretty: true)
+
+    assert %{blocks: [{:pre, pre}]} = SpanContent.build(over)
+    assert pre == Jason.encode!(over)
+  end
+
   # G28: a map that merely looks like a marker but has no integer size is a plain value.
   test "a marker without a size is shown as a value" do
     value = %{"cupel.truncated" => true, "bytes" => "many"}

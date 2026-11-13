@@ -26,7 +26,9 @@ once with every dependency at the lowest version `mix.exs` allows.
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
-version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration:
+version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
+version 3 adds the trace list's indexes, built `CONCURRENTLY` so a large table keeps taking
+inserts, which needs a migration without a DDL transaction or migration lock:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -42,10 +44,20 @@ defmodule MyApp.Repo.Migrations.AddCupelEvals do
   def up, do: Cupel.Migration.up(version: 2)
   def down, do: Cupel.Migration.down(version: 2)
 end
+
+defmodule MyApp.Repo.Migrations.AddCupelTraceIndexes do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up, do: Cupel.Migration.up(version: 3)
+  def down, do: Cupel.Migration.down(version: 3)
+end
 ```
 
 `up(version: 2)` also applies version 1 when it is missing, and `down(version: 2)` removes
-only the eval tables.
+only the eval tables. Without the two attributes, version 3 still builds on an empty
+`cupel_spans` and raises naming them when the table holds rows.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
 give Cupel the same `prefix:` option. A prefix is a plain schema name: a letter or `_`, then
@@ -136,7 +148,8 @@ the experiment and runs only the examples without a result. Change `task_version
 
 Mount the MCP endpoint in your router, behind the pipeline that authenticates your API
 callers. Access is decided by the same resolver as the dashboard, and every tool sees
-only the viewer's scopes:
+only the viewer's scopes. `add_span_to_dataset`, the one tool that writes, also needs the
+resolver's optional `can_edit?/1` to answer `true` when the resolver defines it:
 
 ```elixir
 scope "/" do
@@ -161,7 +174,10 @@ question. Span input and output, and example inputs, expected values and outputs
 of tool results unless you start Cupel with `mcp_include_content: true`, and each result
 is capped at `mcp_max_result_bytes` (default 32,768).
 
-On a development host, mount with `allow_dev: true` and connect Claude Code with:
+On a development host, mount with `allow_dev: true` and connect Claude Code with the
+loopback address (`allow_dev` lets in only a request whose host and peer address are both
+loopback, so a dev server bound to `0.0.0.0` stays closed to other machines; behind a
+proxy, use a resolver):
 
 ```sh
 claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp

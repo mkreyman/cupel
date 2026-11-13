@@ -13,12 +13,14 @@ defmodule Cupel.Web.SpanContent do
   #   * the writer's headless marker (%{"cupel.truncated" => true, "bytes"}, kept for a
   #     struct, a tuple or another term that is not plain JSON, US-1.18 AC-1.18.6) shows no
   #     blocks, only a note with the size the writer recorded
-  #   * a string shows as itself; any other value as pretty JSON
+  #   * a string shows as itself; any other value as pretty JSON, or compact JSON when it
+  #     nests deeper than @max_depth (pretty JSON of a deep value is quadratic in its depth)
   #
   # Text is cut on a UTF-8 boundary. A cut, or a marker, adds a note with the KB shown and
   # the KB the value had.
 
   @max_bytes 102_400
+  @max_depth 32
 
   @typedoc "A piece of a block: plain text, or pretty-printed JSON."
   @type piece :: {:text, String.t()} | {:json, String.t()}
@@ -40,6 +42,10 @@ defmodule Cupel.Web.SpanContent do
   @doc "The byte limit on one field's rendered text."
   @spec max_bytes() :: pos_integer()
   def max_bytes, do: @max_bytes
+
+  @doc "The nesting depth past which a value shows as compact JSON instead of pretty JSON."
+  @spec max_depth() :: pos_integer()
+  def max_depth, do: @max_depth
 
   @doc "The panel content of `value`, or nil when there is nothing to show."
   @spec build(term()) :: t() | nil
@@ -110,11 +116,42 @@ defmodule Cupel.Web.SpanContent do
   defp role_text(role) when is_binary(role), do: role
   defp role_text(role), do: json(role)
 
+  # Pretty JSON indents each line by its depth, so its size grows with the square of the
+  # depth: a 4,000-deep list of 8 KB became 32 MB before the cut (hardening #11 item 17). A
+  # value nested deeper than @max_depth shows as compact JSON, whose size is linear.
   defp json(value) do
-    Jason.encode!(value, pretty: true)
+    pretty? = not deeper_than?(value, @max_depth)
+    Jason.encode!(value, pretty: pretty?)
   rescue
-    _ -> inspect(value, pretty: true, limit: :infinity, printable_limit: :infinity)
+    _ ->
+      pretty? = not deeper_than?(value, @max_depth)
+      inspect(value, pretty: pretty?, limit: :infinity, printable_limit: :infinity)
   end
+
+  # Whether `value` nests more than `limit` non-empty lists, maps or tuples. A path stops as
+  # soon as it passes the limit, so no value is read deeper than `limit` + 1 levels.
+  defp deeper_than?(_value, limit) when limit < 0, do: true
+
+  defp deeper_than?(value, limit) when is_map(value) do
+    value
+    |> Map.drop([:__struct__])
+    |> Enum.any?(fn {_key, v} -> deeper_than?(v, limit - 1) end)
+  end
+
+  defp deeper_than?(value, limit) when is_list(value), do: elements_deeper_than?(value, limit - 1)
+
+  defp deeper_than?(value, limit) when is_tuple(value),
+    do: elements_deeper_than?(Tuple.to_list(value), limit - 1)
+
+  defp deeper_than?(_value, _limit), do: false
+
+  # Walks a list by hand, so an improper tail counts as one more element instead of raising.
+  defp elements_deeper_than?([], _limit), do: false
+
+  defp elements_deeper_than?([head | tail], limit),
+    do: deeper_than?(head, limit) or elements_deeper_than?(tail, limit)
+
+  defp elements_deeper_than?(tail, limit), do: deeper_than?(tail, limit)
 
   defp pieces({:message, _role, pieces}), do: pieces
   defp pieces({:pre, pieces}), do: pieces

@@ -18,6 +18,8 @@ defmodule Cupel.MCP.Tools do
 
   @not_visible "No trace with that id is visible to you."
   @omitted "omitted: mcp_include_content is false"
+  # search_traces counts at most this many traces (hardening #11 item 20).
+  @count_cap 10_000
   @since %{"1h" => 3_600, "24h" => 86_400, "7d" => 604_800, "30d" => 2_592_000}
 
   @type tool :: %{
@@ -33,7 +35,8 @@ defmodule Cupel.MCP.Tools do
           required(:config) => Cupel.Config.t(),
           required(:scopes) => Store.scopes(),
           required(:now) => DateTime.t(),
-          optional(:mount) => map()
+          optional(:mount) => map(),
+          optional(:can_edit) => boolean()
         }
 
   @typedoc "A payload is a map encoded as JSON, or `{:text, markdown}` returned as is."
@@ -68,7 +71,8 @@ defmodule Cupel.MCP.Tools do
         name: "search_traces",
         description:
           "Find traces, newest first. Each trace has its models, status, total tokens, " <>
-            "cost (a decimal string) and latency. Page with limit and offset.",
+            "cost (a decimal string) and latency. Page with limit and offset. total counts " <>
+            "at most 10,000 traces; total_capped is true when more match.",
         inputSchema:
           object(%{
             "since" => since_schema(),
@@ -173,10 +177,14 @@ defmodule Cupel.MCP.Tools do
     store = context.config.dashboard_store
 
     with {:ok, roots} <- store.list_traces(opts ++ filters ++ page),
-         {:ok, total} <- store.count_traces(opts ++ filters),
+         {:ok, count} <- store.count_traces_capped(opts ++ filters ++ [cap: @count_cap]),
          {:ok, totals} <- store.trace_totals(Enum.map(roots, & &1.trace_id), opts) do
       {:ok,
-       %{traces: Enum.map(roots, &trace_row(&1, Map.get(totals, &1.trace_id))), total: total}}
+       %{
+         traces: Enum.map(roots, &trace_row(&1, Map.get(totals, &1.trace_id))),
+         total: min(count, @count_cap),
+         total_capped: count > @count_cap
+       }}
     else
       error -> store_error(error, :range)
     end
@@ -184,26 +192,32 @@ defmodule Cupel.MCP.Tools do
 
   @doc false
   @spec get_trace(map(), context()) :: {:ok, map()} | {:tool_error, String.t()}
+  # The span list reads no input, output or attributes and each error only cut to 1,000
+  # characters (content: :errors), and one span is read whole on its own with
+  # get_span/3 (hardening #11 item 18), so a call never loads up to 2,000 spans' input,
+  # output and attributes, and a span past the list's cap can still be read.
   def get_trace(%{"trace_id" => trace_id} = args, context) do
-    case context.config.dashboard_store.get_trace(trace_id, store_opts(context)) do
+    store = context.config.dashboard_store
+    content? = context.config.mcp_include_content
+
+    result =
+      case args["span_id"] do
+        nil -> store.get_trace(trace_id, store_opts(context) ++ [content: :errors])
+        span_id -> store.get_span(trace_id, span_id, store_opts(context))
+      end
+
+    case result do
       {:ok, %{spans: spans, truncated: truncated}} ->
-        one_or_all(spans, truncated, args["span_id"], context.config.mcp_include_content)
+        {:ok, %{spans: Enum.map(spans, &span_row(&1, content?)), truncated: truncated}}
+
+      {:ok, %Cupel.Span{} = span} ->
+        {:ok, %{span: Map.merge(span_row(span, content?), content(span, content?))}}
 
       {:error, :not_found} ->
         {:tool_error, @not_visible}
 
       error ->
         store_error(error, :no_range)
-    end
-  end
-
-  defp one_or_all(spans, truncated, nil, content?),
-    do: {:ok, %{spans: Enum.map(spans, &span_row(&1, content?)), truncated: truncated}}
-
-  defp one_or_all(spans, _truncated, span_id, content?) do
-    case Enum.find(spans, &(&1.span_id == span_id)) do
-      nil -> {:tool_error, @not_visible}
-      span -> {:ok, %{span: Map.merge(span_row(span, content?), content(span, content?))}}
     end
   end
 

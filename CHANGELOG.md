@@ -401,3 +401,46 @@ All notable changes to this project are documented in this file. The format foll
   a public endpoint should not extract it from untrusted requests (hardening, #11 item 13).
 - `Cupel.flush(instance \\ Cupel, timeout \\ 5_000)` writes the buffered spans now, for a
   script, release task or short-lived machine about to exit (hardening, #11 item 14).
+- The trace detail panel shows a value nested deeper than 32 levels as compact JSON instead
+  of pretty JSON, whose size grows with the square of the depth, so a deep value can no
+  longer stall the viewer's node before the 100 KB cut (hardening, #11 item 17)
+- The trace detail screen builds its tree from summary columns (`Cupel.Store.get_trace/2`
+  with `content: false`) and reads only the selected span's content (`get_span/3`), so a
+  viewer's LiveView no longer holds the input, output and error of up to 2,000 spans; a
+  span pruned since the page loaded says its content is gone (hardening, #11 item 18)
+- `allow_dev: true` lets in only a request whose `Host` header and peer address are both
+  loopback, on the dashboard and the MCP endpoint alike, so a dev server bound to `0.0.0.0`
+  or a staging box built in `:dev` no longer shows every scope and `query_sql` to anyone who
+  reaches it; a proxied dev setup needs a resolver (hardening, #11 item 19)
+- `Cupel.Migration` version 3 adds partial indexes on root spans (`started_at, id` and
+  `scope, started_at, id`, `WHERE parent_span_id IS NULL`), and the trace list loads its
+  page first, then counts with `Cupel.Store.count_traces_capped/1`, which stops past 10,000
+  traces ("of more than 10,000"); a failed count leaves the rows on screen with the error
+  flash (hardening, #11 item 20)
+- Version 3 builds its indexes `CONCURRENTLY`, so a large `cupel_spans` keeps taking the
+  writer's inserts; the migration that applies it sets `@disable_ddl_transaction true` and
+  `@disable_migration_lock true`. Without them it builds on an empty table and raises
+  naming the attributes when the table holds rows; an index a failed concurrent build left
+  invalid is rebuilt (hardening, #11 item 39)
+- A dashboard session whose access decision was made more than 300 s in this node's future
+  is no longer fresh, so a node with a fast clock cannot mint a session that outlives the
+  max age by its skew (hardening, #11 item 24)
+- A dataset name is at most 200 characters, its description at most 2,000 and its scope at
+  most 1,024 bytes, refused in the changeset before any query; a name that overflowed the
+  unique index used to read as "unavailable". The dashboard's name field and the MCP
+  `dataset_name` argument state the limit (hardening, #11 item 23)
+- `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
+  the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
+  (hardening, #11 item 25)
+- `Cupel.Resolver` gains the optional `can_edit?/1`. A viewer it answers `false` for reads
+  datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
+  tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as
+  before. A failing `can_edit?/1` keeps read access and denies edit (hardening, #11 item 22)
+- Dashboard pages read the database once per page view, in the connected mount; the HTTP
+  render no longer runs the same queries first. `cupel_dashboard` takes `dashboard_repo:`,
+  an Ecto repo (a read replica) for every dashboard read; deleting an example and adding a
+  span to a dataset still write through the instance's repo (hardening, #11 item 21)
+- MCP `get_trace` lists spans without their input, output or attributes (each error cut to
+  1,000 characters) and reads one span's content on its own, so a span past the
+  2,000-span list cap is found; `search_traces` counts at most 10,000 traces and adds
+  `total_capped` (hardening, #11 items 18, 20)

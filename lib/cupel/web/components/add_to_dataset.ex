@@ -76,6 +76,7 @@ defmodule Cupel.Web.AddToDataset do
             type="text"
             name="add[name]"
             value={@form.name}
+            maxlength="200"
             autocomplete="off"
             aria-invalid={if @form.error, do: "true"}
             aria-describedby={if @form.error, do: "add-to-dataset-name-error"}
