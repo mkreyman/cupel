@@ -9,6 +9,9 @@ defmodule Cupel.Config do
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
     prefix: [type: :string, default: "public"],
+    # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
+    dashboard_query_timeout: [type: :pos_integer, default: 5_000],
+    dashboard_store: [type: :module, default: Cupel.Store],
     redactors: [type: :redactors, default: []],
     retention: [type: :retention, default: {30, :day}],
     prune_interval: [type: :pos_integer, default: 3_600_000],
@@ -23,6 +26,8 @@ defmodule Cupel.Config do
           name: atom(),
           repo: module(),
           prefix: String.t(),
+          dashboard_query_timeout: pos_integer(),
+          dashboard_store: module(),
           redactors: [{module(), keyword()}],
           retention: {pos_integer(), :day | :hour | :minute},
           prune_interval: pos_integer(),

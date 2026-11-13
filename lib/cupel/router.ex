@@ -1,0 +1,166 @@
+defmodule Cupel.Router do
+  @moduledoc """
+  Mounts the Cupel dashboard in the host's Phoenix router.
+
+      defmodule MyAppWeb.Router do
+        use Phoenix.Router
+        import Cupel.Router
+
+        scope "/" do
+          pipe_through [:browser, :require_admin]
+          cupel_dashboard "/cupel", resolver: MyAppWeb.CupelResolver
+        end
+      end
+
+  The dashboard runs inside the host's own pipeline, so the host's authentication applies
+  first; the resolver (`Cupel.Resolver`) then decides who may view and which scopes they
+  see. A viewer it refuses is redirected to `<path>/forbidden`, which answers 403.
+
+  ## Options
+
+    * `:resolver` - the `Cupel.Resolver` module. Without one every viewer is refused,
+      except on a dev mount (`:allow_dev`).
+    * `:allow_dev` - when `true` and the host router is compiled in the `:dev` Mix
+      environment, a mount with no resolver lets every viewer in with every scope. Ignored
+      in every other environment. Default `false`.
+    * `:as` - the `live_session` name, so one router can mount the dashboard twice.
+      Default `:cupel_dashboard`.
+    * `:on_mount` - extra `on_mount` hooks run before Cupel's own access check.
+    * `:config` - `{module, function, args}` returning the `%Cupel.Config{}` the dashboard
+      reads, called as `apply(module, function, [session | args])` on every mount. Default
+      `{Cupel.Web.Auth, :default_config, []}`, the instance started as `Cupel`.
+    * `:live_socket_path` - the path of the host endpoint's LiveView socket. Default
+      `"/live"`.
+
+  Options are validated when the router compiles; a bad one fails the compile with an
+  error naming it.
+  """
+
+  alias Cupel.Web.Auth
+
+  @default_config {Auth, :default_config, []}
+  @known [:resolver, :allow_dev, :as, :on_mount, :config, :live_socket_path]
+
+  @doc """
+  Defines the dashboard routes under `path`: the trace list at `path`, the
+  `path/forbidden` page and the asset routes, all in one `live_session`. See the module
+  documentation for the options.
+  """
+  defmacro cupel_dashboard(path, opts \\ []) do
+    opts =
+      if Macro.quoted_literal?(opts) do
+        Macro.prewalk(opts, &expand_alias(&1, __CALLER__))
+      else
+        opts
+      end
+
+    env = mix_env()
+
+    quote bind_quoted: [path: path, opts: opts, env: env] do
+      full_path = Phoenix.Router.scoped_path(__MODULE__, path)
+
+      {session_name, session_opts, route_opts, access} =
+        Cupel.Router.__options__(opts, env, full_path)
+
+      scope path, alias: false, as: false do
+        import Phoenix.Router, only: [get: 4]
+        import Phoenix.LiveView.Router, only: [live: 4, live_session: 3]
+
+        live_session session_name, session_opts do
+          get "/css-:md5", Cupel.Web.Assets, :css, as: :"#{session_name}_css"
+          get "/js-:md5", Cupel.Web.Assets, :js, as: :"#{session_name}_js"
+          get "/forbidden", Cupel.Web.Forbidden, access, as: :"#{session_name}_forbidden"
+          live "/", Cupel.Web.TraceListLive, :index, route_opts
+        end
+      end
+    end
+  end
+
+  # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
+  # compiling routes at run time). Read at macro expansion, never at run time.
+  defp mix_env do
+    if Code.ensure_loaded?(Mix) and function_exported?(Mix, :env, 0) do
+      Mix.env()
+    else
+      :prod
+    end
+  end
+
+  defp expand_alias({:__aliases__, _, _} = alias, env),
+    do: Macro.expand(alias, %{env | function: {:cupel_dashboard, 2}})
+
+  defp expand_alias(other, _env), do: other
+
+  @doc false
+  @spec __options__(keyword(), atom(), String.t()) ::
+          {atom(), keyword(), keyword(), Auth.access_opts()}
+  def __options__(opts, env, path \\ "/") do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "cupel_dashboard options must be a keyword list, got: #{inspect(opts)}"
+    end
+
+    Enum.each(opts, fn {key, _} ->
+      unless key in @known do
+        raise ArgumentError,
+              "unknown cupel_dashboard option #{inspect(key)}; known options: #{inspect(@known)}"
+      end
+    end)
+
+    session_name = fetch!(opts, :as, :cupel_dashboard, &is_atom/1, "an atom")
+    resolver = fetch!(opts, :resolver, nil, &is_atom/1, "a module")
+    allow_dev = fetch!(opts, :allow_dev, false, &is_boolean/1, "a boolean")
+    config = fetch!(opts, :config, @default_config, &mfa?/1, "a {module, function, args} tuple")
+    socket = fetch!(opts, :live_socket_path, "/live", &is_binary/1, "a string")
+
+    on_mount =
+      opts
+      |> Keyword.get(:on_mount, [])
+      |> List.wrap()
+
+    access = %{
+      resolver: resolver,
+      allow_dev: allow_dev,
+      env: env,
+      path: path,
+      config: config,
+      live_socket_path: socket
+    }
+
+    session_opts = [
+      session: {__MODULE__, :__session__, [access]},
+      root_layout: {Cupel.Web.Layout, :root},
+      layout: {Cupel.Web.Layout, :app},
+      on_mount: on_mount ++ [Auth]
+    ]
+
+    {session_name, session_opts, [as: session_name], access}
+  end
+
+  defp fetch!(opts, key, default, valid?, expected) do
+    value = Keyword.get(opts, key, default)
+
+    if value == default or valid?.(value) do
+      value
+    else
+      raise ArgumentError,
+            "cupel_dashboard option #{inspect(key)} must be #{expected}, got: #{inspect(value)}"
+    end
+  end
+
+  defp mfa?({m, f, a}) when is_atom(m) and is_atom(f) and is_list(a), do: true
+  defp mfa?(_), do: false
+
+  @doc false
+  # The live_session session builder, called by LiveView once per HTTP page load. It asks
+  # the resolver and keeps only the decision: the LiveView session is signed, not
+  # encrypted, so the user term never goes into it.
+  @spec __session__(Plug.Conn.t(), Auth.access_opts()) :: map()
+  def __session__(conn, access) do
+    %{
+      "cupel_access" => Auth.check(conn, access),
+      "cupel_path" => access.path,
+      "cupel_config" => access.config,
+      "cupel_live_socket_path" => access.live_socket_path
+    }
+  end
+end
