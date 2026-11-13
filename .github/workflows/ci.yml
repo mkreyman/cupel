@@ -32,7 +32,7 @@ jobs:
 
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.19"
+          elixir-version: "1.20"
           otp-version: "28"
 
       - name: Cache deps and build
@@ -75,7 +75,7 @@ jobs:
 
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.19"
+          elixir-version: "1.20"
           otp-version: "28"
 
       - run: mix deps.get
@@ -94,7 +94,7 @@ jobs:
 
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.19"
+          elixir-version: "1.20"
           otp-version: "28"
 
       - name: Cache deps and build
@@ -135,7 +135,7 @@ jobs:
 
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.19"
+          elixir-version: "1.20"
           otp-version: "28"
 
       - uses: actions/setup-node@v4
