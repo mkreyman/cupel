@@ -23,7 +23,9 @@ the README's `## Design principles`, names table and hub-file table are binding.
    `Cupel.Backoff` (jittered).
 5. **Functional core, processes only at the edge** (writer, pruner, Guardian, eval run).
 6. **Small public API.** Everything outside the modules listed in the README's design principle 5
-   is `@moduledoc false`. Every public function has `@spec` and `@doc`.
+   is `@moduledoc false`. That list includes `Cupel.Context`, because a host calls
+   `Cupel.Context.attach/1` to carry a trace into another process. Every public function has
+   `@spec` and `@doc`.
 7. **Telemetry, not Logger,** for runtime signals; Logger only for the two config warnings.
 8. **Dependencies:** only those in `docs/DESIGN.md` § Dependencies. A new one needs the check
    written there (active, widely used, not writable in under a day).
