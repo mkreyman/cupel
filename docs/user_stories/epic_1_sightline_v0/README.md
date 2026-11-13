@@ -21,7 +21,7 @@ external APIs name the package and version (e.g. `opentelemetry 1.7.0, :otel_exp
 | 1.6 | Instrumentation API: `Sightline.trace/3`, `span/3`, `record_llm_call/1`, context across processes | 1.5 |
 | 1.7 | `Sightline.OpenTelemetry.Exporter`: GenAI and OpenInference spans into the store | 1.5 |
 | 1.8 | `Sightline.Cost`: price table and cost on each LLM span | 1.5 |
-| 1.9 | `Sightline.Pruner`: retention in bounded batches | 1.2 |
+| 1.9 | `Sightline.Pruner`: retention in bounded batches | 1.2, 1.3 |
 | 1.10 | Dashboard mount: `sightline_dashboard/2`, the resolver, shipped assets, the layout | 1.1 |
 | 1.11 | Trace list screen | 1.3, 1.10 |
 | 1.12 | Trace detail screen | 1.11 |
@@ -30,7 +30,7 @@ external APIs name the package and version (e.g. `opentelemetry 1.7.0, :otel_exp
 | 1.15 | `Sightline.Scorers.Judge`: an LLM-judge scorer over a host-supplied function | 1.14 |
 | 1.16 | Datasets screen and "Add to dataset" on the trace detail screen | 1.12, 1.13 |
 | 1.17 | Experiments screen: list, results, two experiments side by side | 1.14, 1.10 |
-| 1.18 | Crash isolation: a fault in Sightline stops recording, never the host (release 1) | 1.1, 1.5, 1.6, 1.7 |
+| 1.18 | Crash isolation: a fault in Sightline stops recording, never the host (release 1) | 1.1, 1.5, 1.6, 1.8, 1.9 |
 
 Each story's `dependencies` field is the authority; this table mirrors it. No story waits on an
 event outside this epic.
@@ -42,7 +42,7 @@ event outside this epic.
 
 | hub file | owner story | other stories that edit it |
 |---|---|---|
-| `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`) |
+| `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`, test-only `lazy_html`) |
 | `lib/sightline/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18 (each adds its keys) |
 | `lib/sightline.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the Guardian tree, the rescue boundary) |
 | `lib/sightline/migration.ex` | 1.2 | 1.13 (version 2) |
@@ -65,8 +65,8 @@ merges, so the lanes are planned per release:
 | release | lane | stories, in order | waits on another lane for |
 |---|---|---|---|
 | 1 | A: store | 1.1, 1.2, 1.3, 1.5, 1.6, 1.8 | 1.5 on 1.4 |
-| 1 | B: redaction, retention, screens | 1.4, 1.9, 1.11, 1.12 | 1.4 on 1.1; 1.9 on 1.2; 1.11 on 1.3 and 1.10 |
-| 1 | C: dashboard, OpenTelemetry, crash isolation | 1.10, 1.7, 1.18 | 1.10 on 1.1; 1.7 on 1.5; 1.18 on 1.6 |
+| 1 | B: redaction, retention, screens | 1.4, 1.9, 1.11, 1.12 | 1.4 on 1.1; 1.9 on 1.2 and 1.3; 1.11 on 1.3 and 1.10 |
+| 1 | C: dashboard, OpenTelemetry, crash isolation | 1.10, 1.7, 1.18 | 1.10 on 1.1; 1.7 on 1.5; 1.18 on 1.6, 1.8 and 1.9 |
 | 2 | A: evals | 1.13, 1.14, 1.15 | none |
 | 2 | B: eval screens | 1.16, 1.17 | 1.16 on 1.13; 1.17 on 1.14 |
 
@@ -101,7 +101,7 @@ How the lanes share one branch:
 | store | `Sightline.Store` (`lib/sightline/store.ex`): `insert_all/1,2`, `list_traces/1`, `count_traces/1`, `get_trace/2`, `trace_totals/2` (1.11); every function takes `opts[:config]` (default `Config.get/0`); database failures return `{:error, :timeout \| :unavailable}` |
 | redaction | `Sightline.Redactor` behaviour (`redact(span_map, opts) :: span_map`); `Redactor.run/2` returns `{:ok, map} \| {:error, {module, reason}}`, and a span whose redaction fails is dropped, never stored unredacted; built-ins `Sightline.Redactor.DropKeys`, `.Mask`, `.HashContent`; config key `:redactors` |
 | writer | `Sightline.Writer` (`lib/sightline/writer.ex`), one per node, registered under `Sightline.Writer`; entry point `Writer.enqueue(span_map, opts \\ [])`, which never raises when no writer runs |
-| instrumentation | `Sightline.trace/3`, `Sightline.span/3`, `Sightline.record_llm_call/1`, `Sightline.annotate/1` (sets model, tokens and output on the current span), `Sightline.Context` (`current/0`, `attach/1`); a `:sink` option on 1.6 and 1.7 lets a test capture spans without a writer |
+| instrumentation | `Sightline.trace/3`, `Sightline.span/3`, `Sightline.record_llm_call/1`, `Sightline.annotate/1` (sets model, tokens and output on the current span), `Sightline.Context` (`current/0`, `attach/1`); a `:sink` option on 1.6 and 1.7 lets a test capture spans without a writer, and their `:instance` option (default `Sightline`) picks the named instance's writer for the default sink |
 | OpenTelemetry | `Sightline.OpenTelemetry.Exporter` (`lib/sightline/open_telemetry/exporter.ex`), compiled only with `:opentelemetry` loaded |
 | cost | `Sightline.Cost` (`lib/sightline/cost.ex`): `compute(span_map, prices) :: Decimal.t() \| nil`, `apply/3` (the writer step); config key `:prices` |
 | pruner | `Sightline.Pruner` (`lib/sightline/pruner.ex`), `prune/2`; deletes by `started_at` only |
@@ -114,8 +114,8 @@ How the lanes share one branch:
 | resolver | `Sightline.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Sightline.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/sightline/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
-| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]`, `[:sightline, :internal_error]`, `[:sightline, :tree, :down]`, `[:sightline, :tree, :up]` (1.18) |
-| test helpers | `Sightline.Test.Repo`, `Sightline.Test.FailingRepo` (1.3), `Sightline.DataCase`, `Sightline.ConnCase`, `Sightline.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
+| telemetry events | `[:sightline, :writer, :flush]`, `[:sightline, :writer, :dropped]`, `[:sightline, :pruner, :run]`, `[:sightline, :eval, :example]`, `[:sightline, :internal_error]`, `[:sightline, :tree, :down]`, `[:sightline, :tree, :up]` (1.18), `[:sightline, :resolver, :error]` (1.10) |
+| test helpers | `Sightline.Test.Repo`, `Sightline.Test.FailingRepo`, `TimeoutRepo`, `PagedFailingRepo` (1.3), `Sightline.DataCase`, `Sightline.ConnCase` (1.10), `Sightline.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
 | demo host | `dev.exs`, run with `mix dev`: a Phoenix endpoint on port 4040 with the dashboard at `/sightline` and seeded traces |
 | fixed strings | "No traces yet. Sightline records a trace the first time your app calls `Sightline.trace/3` or an instrumented LLM client." (1.11); "This trace has no spans, or they were pruned." (1.12); "Sightline needs a resolver before it can show this page." (1.10); "You do not have access to Sightline. Ask whoever runs this app to grant it." (1.10); "Sightline could not reach the database. Try again in a moment." (1.11) |
 
