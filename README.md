@@ -55,6 +55,31 @@ children = [
 ]
 ```
 
+## Evals
+
+Keep examples in a dataset (`Cupel.Datasets`, often copied from real spans), then declare
+an eval and run it:
+
+```elixir
+defmodule MyApp.TicketEval do
+  use Cupel.Eval,
+    dataset: {"acme", "support-tickets"},
+    scorers: [Cupel.Scorers.ExactMatch, {Cupel.Scorers.Contains, case_sensitive: true}],
+    task_version: "prompt-v2"
+
+  @impl Cupel.Eval
+  def task(%{"q" => q}), do: MyApp.Assistant.answer(q)
+end
+```
+
+```sh
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000]
+```
+
+Each example's result is stored as it finishes, so running the same command again resumes
+the experiment and runs only the examples without a result. Change `task_version` (or pass
+`--name`) to start a new experiment.
+
 ## Connecting a coding agent (MCP)
 
 Mount the MCP endpoint in your router, behind the pipeline that authenticates your API

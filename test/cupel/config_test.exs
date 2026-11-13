@@ -10,6 +10,23 @@ defmodule Cupel.ConfigTest do
                Config.validate!(repo: Cupel.Test.Repo)
     end
 
+    # US-1.14 config keys
+    test "eval_concurrency and eval_timeout_ms default to 4 and 60,000 and must be positive" do
+      assert %Config{eval_concurrency: 4, eval_timeout_ms: 60_000} =
+               Config.validate!(repo: Cupel.Test.Repo)
+
+      assert %Config{eval_concurrency: 2, eval_timeout_ms: 10} =
+               Config.validate!(repo: Cupel.Test.Repo, eval_concurrency: 2, eval_timeout_ms: 10)
+
+      assert_raise ArgumentError, ~r/:eval_concurrency must be/, fn ->
+        Config.validate!(repo: Cupel.Test.Repo, eval_concurrency: 0)
+      end
+
+      assert_raise ArgumentError, ~r/:eval_timeout_ms must be/, fn ->
+        Config.validate!(repo: Cupel.Test.Repo, eval_timeout_ms: -1)
+      end
+    end
+
     test "refuses a missing :repo" do
       assert_raise ArgumentError,
                    "Cupel needs :repo, the Ecto repo it writes to, for example {Cupel, repo: MyApp.Repo}",

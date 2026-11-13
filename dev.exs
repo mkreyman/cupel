@@ -54,6 +54,74 @@ defmodule Demo.MigrationV2 do
   def down, do: Cupel.Migration.down(version: 2)
 end
 
+# The demo eval (US-1.14): dataset "support-tickets" in scope "acme", five examples, the
+# last designed to fail (its task returns an error). Run it with
+# CUPEL_DEMO_EVAL=Cupel.Dev.DemoEval mix dev, which runs the eval as mix cupel.eval does
+# and exits with its code instead of serving.
+defmodule Cupel.Dev.DemoEval do
+  use Cupel.Eval,
+    dataset: {"acme", "support-tickets"},
+    scorers: [Cupel.Scorers.ExactMatch, Cupel.Scorers.Contains],
+    task_version: "rules-v1"
+
+  @answers %{
+    "printer offline" => "Ticket created: printer",
+    "password reset" => "Ticket created: password",
+    "vpn drops" => "Ticket created: vpn",
+    "invoice question" => "Routed to billing"
+  }
+
+  @impl Cupel.Eval
+  def task(%{"q" => q}) do
+    case Map.fetch(@answers, q) do
+      {:ok, answer} -> {:ok, answer}
+      :error -> {:error, :model_refused}
+    end
+  end
+end
+
+defmodule Demo.EvalSeed do
+  @examples [
+    {"printer offline", "Ticket created: printer"},
+    {"password reset", "Ticket created: password"},
+    {"vpn drops", "Ticket created: vpn"},
+    {"invoice question", "Routed to billing"},
+    {"angry customer", "Escalated to a human"}
+  ]
+
+  # Idempotent: the dataset and its examples are created once.
+  def run do
+    dataset =
+      case Cupel.Datasets.get_dataset_by_name("acme", "support-tickets") do
+        {:ok, dataset} ->
+          dataset
+
+        {:error, :not_found} ->
+          {:ok, dataset} =
+            Cupel.Datasets.create_dataset(%{
+              scope: "acme",
+              name: "support-tickets",
+              description: "Support requests and the action the assistant should take."
+            })
+
+          dataset
+      end
+
+    if dataset.example_count == 0 do
+      for {q, expected} <- @examples do
+        {:ok, _} =
+          Cupel.Datasets.add_example(dataset, %{
+            input: %{"q" => q},
+            expected: %{"value" => expected},
+            metadata: %{}
+          })
+      end
+    end
+
+    :ok
+  end
+end
+
 defmodule Demo.Seed do
   # Demo traces: an agent root, an LLM call and a tool call, about one in ten with a failed
   # tool call. Deterministic per index, so the screens look the same on every machine.
@@ -409,6 +477,14 @@ Task.async(fn ->
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
   Demo.Seed.run(System.get_env("CUPEL_DEMO_SEED", "week"))
+  Demo.EvalSeed.run()
+
+  # CUPEL_DEMO_EVAL=<module>: run that eval as mix cupel.eval would, then exit (US-1.14).
+  if eval = System.get_env("CUPEL_DEMO_EVAL") do
+    code = Cupel.Evals.CLI.run([eval], config: Cupel.Config.get(), shell: Mix.shell())
+    System.stop(code)
+    Process.sleep(:infinity)
+  end
 
   IO.puts("Cupel demo: http://localhost:#{port}/cupel")
   Process.sleep(:infinity)
