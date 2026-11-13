@@ -186,7 +186,7 @@ Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while t
 9. **Phone width.** At 390 px the trace list and detail are readable (one column, span tree
    collapses to a list); comparing experiments is desktop only and says so.
 
-There is no API or MCP layer in this package, so no API parity table.
+MCP parity (1.19-1.21): trace list and detail → `search_traces`, `get_trace`; usage by model → `usage_summary`; datasets → `list_datasets`; Add to dataset → `add_span_to_dataset`; experiments and results → `list_experiments`, `experiment_summary`; compare → `compare_experiments`. Deleting an example stays on the dashboard only (1.20 non-goals). There is no REST API.
 
 ## Design principles
 
