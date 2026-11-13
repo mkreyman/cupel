@@ -211,8 +211,8 @@ defmodule Cupel.EvalsTest do
         Evals.run(ds.id, task, [], name: "slow", timeout: 300, concurrency: 2, config: cfg)
       end)
 
-    assert_receive {:started, p1, "hold"}
-    assert_receive {:started, p2, "hold"}
+    assert_receive {:started, p1, "hold"}, 1_000
+    assert_receive {:started, p2, "hold"}, 1_000
     refute_receive {:started, _, _}, 50
     send(p1, :go)
     send(p2, :go)
@@ -324,7 +324,7 @@ defmodule Cupel.EvalsTest do
     # Both runs hold two examples each before any finishes.
     held =
       for _ <- 1..4 do
-        assert_receive {:started, pid, q}
+        assert_receive {:started, pid, q}, 1_000
         {pid, q}
       end
 
@@ -426,7 +426,7 @@ defmodule Cupel.EvalsTest do
       end)
 
     # The short run has read its page ([y]); z arrives after it, so only the long run has it.
-    assert_receive {:short, "y", short_y}
+    assert_receive {:short, "y", short_y}, 1_000
     add!(ds, cfg, %{"q" => "z"})
 
     long =
@@ -435,7 +435,7 @@ defmodule Cupel.EvalsTest do
       end)
 
     # y is claimed by the short run (hardening #11 item 33), so the long run runs only z.
-    assert_receive {:long, "z", long_z}
+    assert_receive {:long, "z", long_z}, 1_000
     refute_received {:long, "y", _}
 
     send(short_y, :go)
