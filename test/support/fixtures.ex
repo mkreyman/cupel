@@ -10,6 +10,17 @@ defmodule Cupel.Fixtures do
     Config.validate!(Keyword.merge([repo: Cupel.Test.Repo], overrides))
   end
 
+  @doc """
+  Waits, without sleeping, until the Guardian of instance `name` has started its work tree:
+  `:sys.get_state/1` on the Guardian returns only after its handle_continue ran.
+  Returns the writer's pid.
+  """
+  @spec await_work_tree(atom()) :: pid() | nil
+  def await_work_tree(name) do
+    _ = :sys.get_state(Module.concat(name, Guardian))
+    Process.whereis(Module.concat(name, Writer))
+  end
+
   @doc "One span map with random ids; `attrs` override any key."
   @spec span(keyword() | map()) :: Cupel.span_map()
   def span(attrs \\ []) do

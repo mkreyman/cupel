@@ -8,7 +8,7 @@ defmodule Cupel.InstrumentationWriterTest do
     inst = unique_name()
     start_supervised!({Cupel, name: inst, repo: Repo, writer_buffer_size: 1})
     writer = Module.concat(inst, Writer)
-    Sandbox.allow(Repo, self(), Process.whereis(writer))
+    Sandbox.allow(Repo, self(), await_work_tree(inst))
 
     test = self()
     id = {__MODULE__, inst}
@@ -35,7 +35,7 @@ defmodule Cupel.InstrumentationWriterTest do
     inst = unique_name()
     start_supervised!({Cupel, name: inst, repo: Repo})
     writer = Module.concat(inst, Writer)
-    Sandbox.allow(Repo, self(), Process.whereis(writer))
+    Sandbox.allow(Repo, self(), await_work_tree(inst))
 
     Cupel.trace("demo", [scope: "t1", instance: inst], fn ->
       Cupel.span("llm", [kind: :llm], fn -> Cupel.annotate(model: "m", input_tokens: 3) end)

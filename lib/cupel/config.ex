@@ -22,7 +22,17 @@ defmodule Cupel.Config do
     writer_insert_timeout_ms: [type: :pos_integer, default: 15_000],
     writer_backoff_min_ms: [type: :pos_integer, default: 1_000],
     writer_backoff_max_ms: [type: :pos_integer, default: 30_000],
-    prices: [type: :prices, default: %{}]
+    prices: [type: :prices, default: %{}],
+    # US-1.18: crash isolation. Each stored field is bounded; the work tree restarts at most
+    # max_restarts times in max_seconds, then the Guardian restarts it with backoff.
+    max_field_bytes: [type: :pos_integer, default: 65_536],
+    max_restarts: [type: :non_neg_integer, default: 3],
+    max_seconds: [type: :pos_integer, default: 5],
+    restart_backoff_min_ms: [type: :pos_integer, default: 1_000],
+    restart_backoff_max_ms: [type: :pos_integer, default: 300_000],
+    restart_stable_ms: [type: :pos_integer, default: 60_000],
+    restart_send_after: [type: {:fun, 3}, default: &Process.send_after/3],
+    restart_rand: [type: {:fun, 1}, default: &:rand.uniform/1]
   ]
 
   @keys Keyword.keys(@schema)
@@ -45,7 +55,15 @@ defmodule Cupel.Config do
           writer_insert_timeout_ms: pos_integer(),
           writer_backoff_min_ms: pos_integer(),
           writer_backoff_max_ms: pos_integer(),
-          prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}}
+          prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}},
+          max_field_bytes: pos_integer(),
+          max_restarts: non_neg_integer(),
+          max_seconds: pos_integer(),
+          restart_backoff_min_ms: pos_integer(),
+          restart_backoff_max_ms: pos_integer(),
+          restart_stable_ms: pos_integer(),
+          restart_send_after: (pid(), term(), non_neg_integer() -> term()),
+          restart_rand: (pos_integer() -> pos_integer())
         }
 
   @type type ::

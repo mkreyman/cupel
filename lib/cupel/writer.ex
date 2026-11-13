@@ -22,9 +22,12 @@ defmodule Cupel.Writer do
   alias Cupel.Backoff
   alias Cupel.Config
   alias Cupel.Cost
+  alias Cupel.InternalError
   alias Cupel.Redactor
 
   @default_max_queue 10_000
+  @default_max_span_bytes 1_048_576
+  @default_max_writer_bytes 268_435_456
 
   @type stats :: %{
           buffered: non_neg_integer(),
@@ -60,28 +63,52 @@ defmodule Cupel.Writer do
 
   @doc """
   Hands `span_map` to the writer and returns `:ok` at once. Options: `:server` (default
-  `Cupel.Writer`), `:max_queue` (default 10,000) and `:instance` (default `Cupel`, for the
-  telemetry metadata). When the writer is not running or its mailbox holds more than
-  `:max_queue` messages the span is dropped and `[:cupel, :writer, :dropped]` is emitted
-  with reason `:not_running` or `:overloaded`. Never raises.
+  `Cupel.Writer`), `:instance` (default `Cupel`, for the telemetry metadata), `:max_queue`
+  (default 10,000 messages), `:max_span_bytes` (default 1 MiB, by
+  `:erlang.external_size/1`) and `:max_writer_bytes` (default 256 MiB, the writer
+  process's `:memory`).
+
+  The span is dropped before it is sent, emitting `[:cupel, :writer, :dropped]` with
+  `%{count: 1}`, with reason `:not_running` when no writer runs, `:too_large` when the
+  span is over `:max_span_bytes`, and `:overloaded` when the writer's mailbox is over
+  `:max_queue` or its memory over `:max_writer_bytes`. A fault inside enqueue emits
+  `[:cupel, :internal_error]`. Never raises.
   """
   @spec enqueue(term(), keyword()) :: :ok
   def enqueue(span_map, opts \\ []) do
-    server = Keyword.get(opts, :server, __MODULE__)
-    instance = Keyword.get(opts, :instance, Cupel)
-    max_queue = Keyword.get(opts, :max_queue, @default_max_queue)
+    instance =
+      case opts do
+        [_ | _] -> Keyword.get(opts, :instance, Cupel)
+        _ -> Cupel
+      end
 
-    case queue_len(server) do
-      nil -> dropped(server, instance, 1, :not_running)
-      len when len > max_queue -> dropped(server, instance, 1, :overloaded)
-      _ -> GenServer.cast(server, {:span, span_map})
+    InternalError.safely(instance, :enqueue, :ok, fn -> do_enqueue(span_map, instance, opts) end)
+  end
+
+  defp do_enqueue(span_map, instance, opts) do
+    server = Keyword.get(opts, :server, __MODULE__)
+    max_queue = Keyword.get(opts, :max_queue, @default_max_queue)
+    max_span_bytes = Keyword.get(opts, :max_span_bytes, @default_max_span_bytes)
+    max_writer_bytes = Keyword.get(opts, :max_writer_bytes, @default_max_writer_bytes)
+
+    case writer_load(server) do
+      nil ->
+        dropped(server, instance, 1, :not_running)
+
+      {len, memory} ->
+        cond do
+          :erlang.external_size(span_map) > max_span_bytes ->
+            dropped(server, instance, 1, :too_large)
+
+          len > max_queue or memory > max_writer_bytes ->
+            dropped(server, instance, 1, :overloaded)
+
+          true ->
+            GenServer.cast(server, {:span, span_map})
+        end
     end
 
     :ok
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
   end
 
   @doc """
@@ -134,8 +161,10 @@ defmodule Cupel.Writer do
   def handle_cast({:span, span}, state) do
     case Redactor.run(span, state.config.redactors) do
       {:ok, redacted} ->
-        # Priced once, after redaction and before buffering, so a retry never reprices.
-        {priced, warned} = Cost.apply(redacted, state.config.prices, state.warned)
+        # Truncated after redaction, so a redactor always sees the whole value; priced once,
+        # after that and before buffering, so a retry never reprices.
+        bounded = truncate_fields(redacted, state.config.max_field_bytes)
+        {priced, warned} = Cost.apply(bounded, state.config.prices, state.warned)
         was_empty = state.len == 0
 
         state =
@@ -388,16 +417,56 @@ defmodule Cupel.Writer do
     })
   end
 
-  defp queue_len(server) do
+  # The writer's mailbox length and memory, read in one Process.info/2 call; nil when no
+  # writer runs under `server` on this node.
+  defp writer_load(server) do
     case GenServer.whereis(server) do
       pid when is_pid(pid) and node(pid) == node() ->
-        case Process.info(pid, :message_queue_len) do
-          {:message_queue_len, len} -> len
+        case Process.info(pid, [:message_queue_len, :memory]) do
+          [message_queue_len: len, memory: memory] -> {len, memory}
           nil -> nil
         end
 
       _ ->
         nil
     end
+  end
+
+  ## Field bounds
+
+  # Each of input, output and attributes larger than max_field_bytes is replaced with a
+  # marker holding its size and a head, so one huge prompt never fills the buffer or a row.
+  defp truncate_fields(span, max) do
+    Enum.reduce([:input, :output, :attributes], span, fn key, acc ->
+      case acc do
+        %{^key => value} when not is_nil(value) -> %{acc | key => truncate(value, max)}
+        _ -> acc
+      end
+    end)
+  end
+
+  defp truncate(value, max) when is_binary(value) do
+    if byte_size(value) > max, do: marker(value, max), else: value
+  end
+
+  defp truncate(value, max) do
+    text = inspect(value, limit: :infinity, printable_limit: :infinity)
+    if byte_size(text) > max, do: marker(text, max), else: value
+  end
+
+  # The head is copied, so the marker does not keep the whole original binary alive.
+  defp marker(binary, max) do
+    head = binary |> binary_part(0, max) |> utf8_prefix(3) |> :binary.copy()
+    %{"cupel.truncated" => true, "bytes" => byte_size(binary), "head" => head}
+  end
+
+  # Drops the bytes of a character cut at the end (at most 3), so the head is valid UTF-8
+  # whenever the original was.
+  defp utf8_prefix(head, 0), do: head
+
+  defp utf8_prefix(head, tries) do
+    if String.valid?(head) or head == "",
+      do: head,
+      else: utf8_prefix(binary_part(head, 0, byte_size(head) - 1), tries - 1)
   end
 end

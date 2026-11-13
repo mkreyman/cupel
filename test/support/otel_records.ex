@@ -59,8 +59,7 @@ if Code.ensure_loaded?(:otel_exporter) do
     defp status_record({:error, message}), do: status(code: :error, message: message)
 
     defp random_id(bits) do
-      <<id::size(bits)>> = :crypto.strong_rand_bytes(div(bits, 8))
-      id
+      bits |> div(8) |> :crypto.strong_rand_bytes() |> :binary.decode_unsigned()
     end
   end
 end

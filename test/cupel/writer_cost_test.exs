@@ -86,10 +86,20 @@ defmodule Cupel.WriterCostTest do
     )
 
     assert_receive {:attempt, [first]}
+    # A :retry sent while the failed insert is still in flight is a no-op; wait for it to settle.
+    wait_settled(writer)
     send(writer, :retry)
     assert_receive {:attempt, [second]}
     assert Decimal.equal?(first.cost, Decimal.new(1))
     assert first.cost == second.cost
     assert first.input == %{}
+  end
+
+  # A stats call is handled after every message already in the writer's mailbox.
+  defp wait_settled(writer) do
+    case Writer.stats(writer) do
+      %{in_flight: 0} -> :ok
+      _ -> wait_settled(writer)
+    end
   end
 end

@@ -1,0 +1,406 @@
+defmodule Cupel.CrashIsolationTest do
+  use Cupel.DataCase, async: true
+
+  import ExUnit.CaptureLog
+
+  alias Cupel.Guardian
+  alias Cupel.Writer
+  alias Ecto.Adapters.SQL.Sandbox
+
+  @tree_events [[:cupel, :tree, :down], [:cupel, :tree, :up], [:cupel, :writer, :dropped]]
+
+  # Forwards `events` whose metadata name is `name` to the test.
+  defp forward(events, name) do
+    test = self()
+    id = {__MODULE__, make_ref()}
+
+    :telemetry.attach_many(
+      id,
+      events,
+      fn event, measurements, metadata, _ ->
+        if metadata[:name] == name, do: send(test, {:event, event, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  # The Guardian's :send_after seam: tells the test instead of starting a timer.
+  defp capture_send_after do
+    test = self()
+
+    fn _pid, msg, delay ->
+      send(test, {:scheduled, msg, delay})
+      make_ref()
+    end
+  end
+
+  # Spins (no sleep) until `name` is registered to a pid other than `old`.
+  defp await_registered(name, old) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != old ->
+        pid
+
+      _ ->
+        :erlang.yield()
+        await_registered(name, old)
+    end
+  end
+
+  # Kills the instance's writer until its work tree passes its intensity (3 in 5 s), waiting
+  # for each re-registration so every kill hits a running writer.
+  defp storm(name) do
+    writer = Module.concat(name, "Writer")
+
+    Enum.reduce(1..4, await_work_tree(name), fn i, pid ->
+      Process.exit(pid, :kill)
+      if i < 4, do: await_registered(writer, pid), else: nil
+    end)
+  end
+
+  # The last {:scheduled, {:stable, ref}, _} the test has received.
+  defp last_stable(last \\ nil) do
+    receive do
+      {:scheduled, {:stable, _} = msg, _} -> last_stable(msg)
+    after
+      0 -> last
+    end
+  end
+
+  defp boom_spec,
+    do: %{
+      id: :boom,
+      start: {Kernel, :apply, [fn -> {:error, :boom} end, []]},
+      restart: :temporary
+    }
+
+  # TC-1.18.1
+  test "child_spec is a transient supervisor keyed by instance name; a Guardian crash leaves one work tree" do
+    name = unique_name()
+    opts = [repo: Repo, name: name, redactors: [Cupel.Redactor.DropKeys]]
+
+    assert %{id: {Cupel, ^name}, type: :supervisor, restart: :transient} = Cupel.child_spec(opts)
+
+    start_supervised!({Cupel, opts})
+    await_work_tree(name)
+
+    # which_children lists the last started first.
+    work_sup = Module.concat(name, "WorkSupervisor")
+
+    assert [{Guardian, _, :worker, _}, {^work_sup, _, :supervisor, [DynamicSupervisor]}] =
+             Supervisor.which_children(name)
+
+    guardian_name = Module.concat(name, "Guardian")
+    old_guardian = Process.whereis(guardian_name)
+    old_writer = Process.whereis(Module.concat(name, "Writer"))
+
+    Process.exit(old_guardian, :kill)
+    guardian = await_registered(guardian_name, old_guardian)
+    writer = await_work_tree(name)
+
+    assert %{active: 1, supervisors: 1} = DynamicSupervisor.count_children(work_sup)
+    assert is_pid(writer) and writer != old_writer
+    tree = Process.whereis(Module.concat(name, "WorkTree"))
+
+    # Stale refs are ignored.
+    send(guardian, {:restart, make_ref()})
+    send(guardian, {:stable, make_ref()})
+    _ = :sys.get_state(guardian)
+
+    assert Process.whereis(guardian_name) == guardian
+    assert %{active: 1} = DynamicSupervisor.count_children(work_sup)
+    assert Process.whereis(Module.concat(name, "WorkTree")) == tree
+  end
+
+  # TC-1.18.2
+  test "a restart storm takes the work tree down, the host keeps running, the Guardian brings it back on schedule" do
+    name = unique_name()
+    writer = Module.concat(name, "Writer")
+
+    cupel =
+      {Cupel,
+       repo: Repo,
+       name: name,
+       redactors: [Cupel.Redactor.DropKeys],
+       restart_send_after: capture_send_after(),
+       restart_rand: fn n -> n end}
+
+    host =
+      start_supervised!(%{
+        id: :host,
+        type: :supervisor,
+        start:
+          {Supervisor, :start_link,
+           [[cupel, {Agent, fn -> :host end}], [strategy: :rest_for_one, max_restarts: 3]]}
+      })
+
+    host_children = Supervisor.which_children(host)
+    agent = Enum.find_value(host_children, fn {id, pid, _, _} -> id == Agent && pid end)
+    guardian = Process.whereis(Module.concat(name, "Guardian"))
+    forward(@tree_events, name)
+
+    log =
+      capture_log(fn ->
+        storm(name)
+        assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1, delay_ms: 1_000}, _}
+      end)
+
+    # Logs from other async tests can land in the capture; none may name this instance.
+    refute log =~ ~r/\b#{name}\b/
+
+    assert Supervisor.which_children(host) == host_children
+    assert Process.alive?(agent)
+
+    sink = &Writer.enqueue(&1, server: writer, instance: name)
+    assert Cupel.trace("t", [sink: sink], fn -> :ok end) == :ok
+    assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1}, %{reason: :not_running}}
+
+    assert_receive {:scheduled, {:restart, _} = restart, 1_000}
+    send(guardian, restart)
+    await_work_tree(name)
+
+    capture_log(fn -> storm(name) end)
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2, delay_ms: 2_000}, _}
+    assert_receive {:scheduled, {:restart, _} = restart2, 2_000}
+    send(guardian, restart2)
+    pid = await_work_tree(name)
+
+    send(guardian, last_stable())
+    _ = :sys.get_state(guardian)
+    assert_receive {:event, [:cupel, :tree, :up], %{after_attempts: 2}, %{name: ^name}}
+
+    Sandbox.allow(Repo, self(), pid)
+    span = span(%{})
+    assert Writer.enqueue(span, server: writer, instance: name) == :ok
+    assert Writer.flush(writer) == :ok
+    assert {:ok, [stored]} = Cupel.Store.get_trace(span.trace_id, config: config(name: name))
+    assert stored.span_id == span.span_id
+
+    assert Supervisor.which_children(host) == host_children
+  end
+
+  # TC-1.18.3
+  test "a work tree that fails to start counts as a give-up" do
+    name = unique_name()
+    cfg = config(name: name)
+    start_supervised!({DynamicSupervisor, name: Module.concat(name, "WorkSupervisor")})
+    forward(@tree_events, name)
+
+    guardian =
+      start_supervised!(
+        {Guardian, config: cfg, work_tree_spec: boom_spec(), send_after: capture_send_after()}
+      )
+
+    assert_receive {:scheduled, {:restart, _} = restart, _}
+    send(guardian, restart)
+    assert_receive {:scheduled, {:restart, _}, _}
+
+    assert Process.alive?(guardian)
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1}, %{reason: :boom}}
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2}, %{reason: :boom}}
+  end
+
+  # TC-1.18.5
+  test "a :rand seam that raises is rescued: one internal_error, the same Guardian, a restart still scheduled" do
+    name = unique_name()
+    cfg = config(name: name)
+    start_supervised!({DynamicSupervisor, name: Module.concat(name, "WorkSupervisor")})
+    forward([[:cupel, :internal_error]], name)
+
+    start_supervised!(
+      {Guardian,
+       config: cfg,
+       work_tree_spec: boom_spec(),
+       send_after: capture_send_after(),
+       rand: fn _ -> raise "rand bug" end}
+    )
+
+    g = Process.whereis(Module.concat(name, "Guardian"))
+    assert_receive {:scheduled, {:restart, _}, delay}
+
+    assert_receive {:event, [:cupel, :internal_error], %{count: 1},
+                    %{function: :restart_delay, kind: :error, reason: reason}}
+
+    assert reason =~ "rand bug"
+    refute_received {:event, [:cupel, :internal_error], _, _}
+    assert Process.whereis(Module.concat(name, "Guardian")) == g
+    assert Process.alive?(g)
+    assert delay == 300_000
+  end
+
+  test "a :send_after seam that raises still leaves a restart pending" do
+    name = unique_name()
+    start_supervised!({DynamicSupervisor, name: Module.concat(name, "WorkSupervisor")})
+    forward([[:cupel, :internal_error]], name)
+
+    g =
+      start_supervised!(
+        {Guardian,
+         config: config(name: name, restart_backoff_max_ms: 600_000),
+         work_tree_spec: boom_spec(),
+         send_after: fn _, _, _ -> raise "send_after bug" end}
+      )
+
+    assert_receive {:event, [:cupel, :internal_error], _, %{function: :send_after}}
+    state = :sys.get_state(g)
+    assert is_reference(state.ref)
+    assert state.attempt == 1
+  end
+
+  describe "the rescue boundary (TC-1.18.4)" do
+    setup do
+      test = self()
+      id = {__MODULE__, make_ref()}
+
+      # Telemetry runs the handler in the emitting process: this test's own calls only.
+      :telemetry.attach(
+        id,
+        [:cupel, :internal_error],
+        fn _, measurements, metadata, _ ->
+          if self() == test, do: send(test, {:internal_error, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+    end
+
+    test "a fault in Cupel's bookkeeping is swallowed; the host's own raise is not" do
+      sink = fn _ -> raise "sink bug" end
+      assert Cupel.span("s", [sink: sink], fn -> 42 end) == 42
+
+      assert_receive {:internal_error, %{count: 1},
+                      %{function: :span, name: Cupel, kind: :error, reason: reason}}
+
+      assert reason =~ "sink bug"
+
+      Cupel.span("s", [sink: fn _ -> :ok end], fn ->
+        assert Cupel.annotate(:not_a_map) == :ok
+      end)
+
+      assert_receive {:internal_error, %{count: 1}, %{function: :annotate, name: Cupel}}
+
+      {exception, stacktrace} =
+        try do
+          Cupel.span("s", [sink: fn _ -> :ok end], fn -> raise ArgumentError, "host" end)
+        rescue
+          e -> {e, __STACKTRACE__}
+        end
+
+      assert %ArgumentError{message: "host"} = exception
+      assert [{__MODULE__, fun, 0, _} | _] = stacktrace
+      assert Atom.to_string(fun) =~ "-test the rescue boundary"
+      refute_received {:internal_error, _, _}
+    end
+
+    test "trace/3, record_llm_call/1 and Writer.enqueue/2 report their own faults" do
+      throwing = fn _ -> throw(:sink_bug) end
+
+      assert Cupel.trace("t", [sink: throwing, instance: :inst_a], fn -> :v end) == :v
+      assert_receive {:internal_error, _, %{function: :trace, name: :inst_a, kind: :throw}}
+
+      assert Cupel.record_llm_call(model: "m", sink: throwing) == :ok
+      assert_receive {:internal_error, _, %{function: :record_llm_call, name: Cupel}}
+
+      assert Writer.enqueue(span(%{}), server: {:via, :no_such_registry, :x}, instance: :inst_b) ==
+               :ok
+
+      assert_receive {:internal_error, _, %{function: :enqueue, name: :inst_b}}
+    end
+  end
+
+  # Starts a writer under a unique name with an insert_fun that reports to the test and
+  # timers captured, so nothing is flushed unless the test asks.
+  defp start_writer(config_opts) do
+    name = unique_name()
+    writer = Module.concat(name, "Writer")
+    task_sup = Module.concat(name, "TaskSupervisor")
+    test = self()
+    start_supervised!({Task.Supervisor, name: task_sup})
+
+    start_supervised!(
+      {Writer,
+       config: config([name: name] ++ config_opts),
+       name: writer,
+       task_supervisor: task_sup,
+       insert_fun: fn spans, _ ->
+         send(test, {:inserted, spans})
+         {:ok, %{inserted: length(spans), invalid: 0}}
+       end,
+       send_after: fn _, _, _ -> make_ref() end}
+    )
+
+    forward([[:cupel, :writer, :dropped]], name)
+    {name, writer}
+  end
+
+  # TC-1.18.6
+  test "enqueue refuses an oversized span and a writer over its memory bound" do
+    {name, writer} = start_writer(max_field_bytes: 10_000_000)
+    pid = Process.whereis(writer)
+
+    :ok = :sys.suspend(pid)
+    big = span(%{input: String.duplicate("a", 2_000_000)})
+    assert Writer.enqueue(big, server: writer, instance: name, max_span_bytes: 1_048_576) == :ok
+    assert_receive {:event, _, %{count: 1}, %{reason: :too_large}}
+    assert {:message_queue_len, 0} = Process.info(pid, :message_queue_len)
+    :ok = :sys.resume(pid)
+
+    # About 100 KB each on the writer's heap (a list, not an off-heap binary).
+    for _ <- 1..3 do
+      assert Writer.enqueue(span(%{input: Enum.to_list(1..6_400)}),
+               server: writer,
+               instance: name
+             ) ==
+               :ok
+    end
+
+    assert %{buffered: 3} = Writer.stats(writer)
+    refute_received {:event, _, _, %{reason: :overloaded}}
+
+    assert Writer.enqueue(span(%{}), server: writer, instance: name, max_writer_bytes: 200_000) ==
+             :ok
+
+    assert_receive {:event, _, %{count: 1}, %{reason: :overloaded}}
+  end
+
+  # TC-1.18.7
+  test "truncation runs after redaction" do
+    {_name, writer} =
+      start_writer(max_field_bytes: 1_024, redactors: [{Cupel.Redactor.DropKeys, keys: ["ssn"]}])
+
+    notes = String.duplicate("n", 5_000)
+    a = span(%{input: %{"ssn" => "123-45-6789", "notes" => notes}})
+    # A two-byte character at bytes 1_023..1_024 straddles the cut.
+    text = String.duplicate("a", 1_023) <> "é" <> String.duplicate("b", 3_975)
+    b = span(%{input: text})
+
+    Writer.enqueue(a, server: writer)
+    Writer.enqueue(b, server: writer)
+    assert Writer.flush(writer) == :ok
+    assert_receive {:inserted, [stored_a, stored_b]}
+
+    redacted = inspect(%{"notes" => notes}, limit: :infinity, printable_limit: :infinity)
+
+    assert %{"cupel.truncated" => true, "bytes" => bytes, "head" => head_a} = stored_a.input
+    # Measured on the redacted value: the ssn was gone before the size was taken.
+    assert bytes == byte_size(redacted)
+    refute head_a =~ "123-45-6789"
+    assert byte_size(head_a) == 1_024
+
+    assert %{"cupel.truncated" => true, "bytes" => 5_000, "head" => head_b} = stored_b.input
+    assert byte_size(text) == 5_000
+    assert String.valid?(head_b)
+    assert byte_size(head_b) == 1_023
+  end
+
+  test "values within max_field_bytes and nil fields are stored as given" do
+    {_name, writer} = start_writer(max_field_bytes: 1_024)
+    s = span(%{input: "short", output: nil, attributes: %{"k" => "v"}})
+    Writer.enqueue(s, server: writer)
+    assert Writer.flush(writer) == :ok
+    assert_receive {:inserted, [stored]}
+    assert {stored.input, stored.output, stored.attributes} == {"short", nil, %{"k" => "v"}}
+  end
+end

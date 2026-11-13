@@ -36,6 +36,7 @@ defmodule Cupel do
 
   alias Cupel.Config
   alias Cupel.Context
+  alias Cupel.InternalError
 
   @span_fields [:model, :provider, :input, :output, :input_tokens, :output_tokens, :cost]
   @kinds [:llm, :tool, :agent, :chain, :retriever, :embedding, :other]
@@ -65,15 +66,22 @@ defmodule Cupel do
         }
 
   @doc """
-  Returns a child spec for a Cupel instance. `opts[:name]` (default `Cupel`) names the
-  instance, so one node may run several.
+  Returns a child spec for a Cupel instance, with id `{Cupel, name}`. `opts[:name]`
+  (default `Cupel`) names the instance, so one node may run several.
+
+  The spec is `:transient`: a fault inside Cupel never spends the host supervisor's restart
+  intensity. Cupel's work runs in a work tree that restarts itself with backoff (options
+  `:max_restarts`, `:max_seconds`, `:restart_backoff_min_ms`, `:restart_backoff_max_ms`,
+  `:restart_stable_ms`), and while it is down every span is dropped and the host keeps
+  running.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
     %{
-      id: Keyword.get(opts, :name, __MODULE__),
+      id: {__MODULE__, Keyword.get(opts, :name, __MODULE__)},
       start: {__MODULE__, :start_link, [opts]},
-      type: :supervisor
+      type: :supervisor,
+      restart: :transient
     }
   end
 
@@ -95,13 +103,16 @@ defmodule Cupel do
       Logger.warning(Cupel.Redactor.no_redactor_warning(), cupel: config.name)
     end
 
+    # one_for_all: a crashed Guardian is restarted together with the work supervisor, so it
+    # never finds an old work tree running beside the one it starts. The Guardian starts
+    # second, so an orderly stop terminates it before the work tree goes down.
     children = [
-      {Task.Supervisor, name: Module.concat(config.name, TaskSupervisor)},
-      {Cupel.Writer, config: config, name: Module.concat(config.name, Writer)},
-      {Cupel.Pruner, config: config}
+      {DynamicSupervisor,
+       name: Module.concat(config.name, WorkSupervisor), strategy: :one_for_one},
+      {Cupel.Guardian, config: config}
     ]
 
-    Supervisor.init(children, strategy: :one_for_one)
+    Supervisor.init(children, strategy: :one_for_all)
   end
 
   ## Instrumentation
@@ -122,7 +133,7 @@ defmodule Cupel do
       Cupel.trace("agent.run", [kind: :agent, scope: account_id], fn -> run_agent(input) end)
   """
   @spec trace(String.t(), span_opts(), (-> result)) :: result when result: term()
-  def trace(name, opts, fun) when is_function(fun, 0), do: run_span(name, opts, nil, fun)
+  def trace(name, opts, fun) when is_function(fun, 0), do: run_span(:trace, name, opts, fun)
 
   @doc """
   Runs `fun` as a child of the current span (`Cupel.Context.current/0`) and returns its
@@ -133,8 +144,7 @@ defmodule Cupel do
       end)
   """
   @spec span(String.t(), span_opts(), (-> result)) :: result when result: term()
-  def span(name, opts, fun) when is_function(fun, 0),
-    do: run_span(name, opts, Context.current(), fun)
+  def span(name, opts, fun) when is_function(fun, 0), do: run_span(:span, name, opts, fun)
 
   @doc """
   Merges `fields` into the innermost span this process has open: `:model`, `:provider`,
@@ -146,18 +156,19 @@ defmodule Cupel do
   """
   @spec annotate(keyword() | map()) :: :ok
   def annotate(fields) when is_list(fields) or is_map(fields) do
-    case Context.stack() do
-      [%{fields: %{} = current} = entry | rest] ->
-        Context.put_stack([%{entry | fields: merge_fields(current, fields)} | rest])
+    InternalError.safely(instance_hint(nil), :annotate, :ok, fn ->
+      case Context.stack() do
+        [%{fields: %{} = current} = entry | rest] ->
+          Context.put_stack([%{entry | fields: merge_fields(current, fields)} | rest])
 
-      _ ->
-        :ok
-    end
-  rescue
-    _ -> :ok
+        _ ->
+          :ok
+      end
+    end)
   end
 
-  def annotate(_fields), do: :ok
+  def annotate(fields),
+    do: InternalError.emit(instance_hint(nil), :annotate, :error, {:badarg, fields})
 
   @doc """
   Records an LLM call that already finished, as one span of kind `:llm`, parented on the
@@ -171,15 +182,23 @@ defmodule Cupel do
       Cupel.record_llm_call(%{model: "gpt-5", input_tokens: 120, output_tokens: 40, duration_us: 950_000})
   """
   @spec record_llm_call(map() | keyword()) :: :ok | {:error, {:missing, :model}}
-  def record_llm_call(fields) when is_list(fields) or is_map(fields) do
-    fields = Map.new(fields)
+  def record_llm_call(fields) when is_map(fields) or is_list(fields) do
+    fields =
+      cond do
+        is_map(fields) -> fields
+        Keyword.keyword?(fields) -> Map.new(fields)
+        true -> %{}
+      end
 
     case Map.get(fields, :model) do
-      nil -> {:error, {:missing, :model}}
-      _model -> send_llm_call(fields)
+      nil ->
+        {:error, {:missing, :model}}
+
+      _model ->
+        InternalError.safely(instance_hint(fields), :record_llm_call, :ok, fn ->
+          send_llm_call(fields)
+        end)
     end
-  rescue
-    _ -> {:error, {:missing, :model}}
   end
 
   def record_llm_call(_fields), do: {:error, {:missing, :model}}
@@ -224,46 +243,59 @@ defmodule Cupel do
     deliver(span, Map.get(fields, :sink), instance)
   end
 
-  defp run_span(name, opts, parent, fun) do
-    {scope, instance} = inherit(Map.new(opts), parent)
-    trace_id = if parent, do: parent.trace_id, else: Context.new_id(16)
+  # The host's fun runs outside the rescue boundary, so its raise, throw or exit leaves with
+  # its own stacktrace; opening and closing the span run inside it, so a fault in Cupel's
+  # bookkeeping drops the span, emits [:cupel, :internal_error] and never reaches the host.
+  defp run_span(function, name, opts, fun) do
+    case open_span(function, name, opts) do
+      {:ok, run} ->
+        try do
+          result = fun.()
+          close_span(run, :ok)
+          result
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            close_span(run, {:error, kind, reason, stacktrace})
+            :erlang.raise(kind, reason, stacktrace)
+        end
 
-    ctx = %Context{
-      trace_id: trace_id,
-      span_id: Context.new_id(8),
-      scope: scope,
-      instance: instance
-    }
-
-    previous = Context.stack()
-    :ok = Context.put_stack([%{ctx: ctx, fields: %{}} | previous])
-
-    run = %{
-      name: name,
-      opts: opts,
-      parent: parent,
-      ctx: ctx,
-      previous: previous,
-      started_at: now(),
-      started: System.monotonic_time()
-    }
-
-    try do
-      result = fun.()
-      finish(run, :ok, nil)
-      result
-    catch
-      kind, reason ->
-        stacktrace = __STACKTRACE__
-        finish(run, :error, {Exception.format_banner(kind, reason), stacktrace})
-        :erlang.raise(kind, reason, stacktrace)
+      :error ->
+        fun.()
     end
   end
 
-  defp finish(run, status, error) do
-    %{name: name, opts: opts, parent: parent, ctx: ctx, previous: previous} = run
-    %{started_at: started_at, started: started} = run
+  defp open_span(function, name, opts) do
+    InternalError.safely(instance_hint(opts), function, :error, fn ->
+      parent = if function == :span, do: Context.current()
+      {scope, instance} = inherit(Map.new(opts), parent)
+      trace_id = if parent, do: parent.trace_id, else: Context.new_id(16)
 
+      ctx = %Context{
+        trace_id: trace_id,
+        span_id: Context.new_id(8),
+        scope: scope,
+        instance: instance
+      }
+
+      previous = Context.stack()
+      :ok = Context.put_stack([%{ctx: ctx, fields: %{}} | previous])
+
+      {:ok,
+       %{
+         function: function,
+         name: name,
+         opts: opts,
+         parent: parent,
+         ctx: ctx,
+         previous: previous,
+         started_at: now(),
+         started: System.monotonic_time()
+       }}
+    end)
+  end
+
+  defp close_span(%{ctx: ctx, previous: previous} = run, outcome) do
     annotated =
       case Context.stack() do
         [%{ctx: ^ctx, fields: %{} = fields} | _] -> fields
@@ -272,16 +304,26 @@ defmodule Cupel do
 
     :ok = Context.put_stack(previous)
 
+    InternalError.safely(ctx.instance, run.function, :ok, fn ->
+      run |> build_span(outcome, annotated) |> deliver(Keyword.get(run.opts, :sink), ctx.instance)
+    end)
+  end
+
+  defp build_span(run, outcome, annotated) do
+    %{name: name, opts: opts, parent: parent, ctx: ctx} = run
+    %{started_at: started_at, started: started} = run
+
     duration_us =
       System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
 
-    {error_text, error_attrs} =
-      case error do
-        nil ->
-          {nil, %{}}
+    {status, error_text, error_attrs} =
+      case outcome do
+        :ok ->
+          {:ok, nil, %{}}
 
-        {banner, stacktrace} ->
-          {banner, %{"exception.stacktrace" => format_stacktrace(stacktrace)}}
+        {:error, kind, reason, stacktrace} ->
+          {:error, Exception.format_banner(kind, reason, stacktrace),
+           %{"exception.stacktrace" => format_stacktrace(stacktrace)}}
       end
 
     base = %{
@@ -305,15 +347,30 @@ defmodule Cupel do
       attributes: opts |> Keyword.get(:attributes, %{}) |> string_keys()
     }
 
-    span =
-      base
-      |> Map.merge(Map.new(Keyword.take(opts, [:input, :model, :provider])))
-      |> merge_fields(annotated)
-      |> Map.update!(:attributes, &Map.merge(&1, error_attrs))
+    base
+    |> Map.merge(Map.new(Keyword.take(opts, [:input, :model, :provider])))
+    |> merge_fields(annotated)
+    |> Map.update!(:attributes, &Map.merge(&1, error_attrs))
+  end
 
-    deliver(span, Keyword.get(opts, :sink), ctx.instance)
-  rescue
-    _ -> :ok
+  # The instance a fault is reported under before the options are validated: opts[:instance]
+  # when it is a name, else the current span's, else Cupel. Never raises.
+  defp instance_hint(%{} = fields), do: hint(Map.get(fields, :instance))
+
+  defp instance_hint(opts) when is_list(opts) do
+    if Keyword.keyword?(opts), do: hint(Keyword.get(opts, :instance)), else: hint(nil)
+  end
+
+  defp instance_hint(_), do: hint(nil)
+
+  defp hint(instance) when is_atom(instance) and instance not in [nil, true, false],
+    do: instance
+
+  defp hint(_) do
+    case Context.current() do
+      %Context{instance: instance} when is_atom(instance) -> instance
+      _ -> __MODULE__
+    end
   end
 
   # :scope and :instance come from the options when given, else from the parent context.
@@ -353,14 +410,11 @@ defmodule Cupel do
     end)
   end
 
+  # Runs inside the caller's InternalError.safely/4, which reports a failing sink.
   defp deliver(span, sink, instance) do
     sink = if is_function(sink, 1), do: sink, else: default_sink(instance)
     sink.(span)
     :ok
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
   end
 
   # The writer of the span's instance, its mailbox bounded by that instance's buffer size.

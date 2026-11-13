@@ -243,6 +243,9 @@ defmodule Cupel.WriterTest do
 
       Writer.enqueue(span(%{output: "hello"}), server: writer)
       assert_receive {:attempt, [first]}
+      # The failure has settled once its retry is scheduled; a :retry sent before that finds
+      # the insert still in flight and is a no-op.
+      assert_receive {:scheduled, {:retry, _}, _}
       send(writer, :retry)
       assert_receive {:attempt, [second]}
       assert first.output == second.output
@@ -466,13 +469,20 @@ defmodule Cupel.WriterTest do
     start_supervised!({Cupel, name: name, repo: Cupel.Test.Repo})
 
     writer = Module.concat(name, "Writer")
-    assert is_pid(Process.whereis(writer))
+    assert is_pid(await_work_tree(name))
     assert is_pid(Process.whereis(Module.concat(name, "TaskSupervisor")))
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
 
-    # which_children lists the last started first; the task supervisor starts before the writer.
+    # The writer runs in the work tree (US-1.18). which_children lists the last started
+    # first; the task supervisor starts before the writer.
     task_sup = Module.concat(name, "TaskSupervisor")
-    ids = name |> Supervisor.which_children() |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+
+    ids =
+      Module.concat(name, "WorkTree")
+      |> Supervisor.which_children()
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.reverse()
+
     assert [^task_sup, ^writer | _] = ids
   end
 
