@@ -351,6 +351,20 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select 'pg_read_file(''/etc/passwd'')' -- lo_import(1)")
     end
 
+    # PostgreSQL allows bytes 0x80-0xFF in a dollar-quote tag. A lexer that did not saw
+    # $é$ as code, took the ' inside it for a string, and so hid the query_to_xml call
+    # from the name checks; the plan showed no relation, so all three checks passed and
+    # the statement returned pg_catalog's rows (security review of PR #8).
+    test "a non-ASCII dollar-quote tag does not hide a denied call", %{conn: conn} do
+      leak =
+        "SELECT $é$ ' $é$ AS a, query_to_xml('select usename from pg_catalog.pg_user', " <>
+          "true, false, '') AS leak -- '"
+
+      assert {true, "query_sql does not allow the function query_to_xml."} = sql(conn, leak)
+
+      assert {false, %{"rows" => [["hello"]]}} = sql(conn, "select $é$hello$é$")
+    end
+
     test "a function outside the built-in pg_catalog ones is refused", %{conn: conn} do
       schema = "host_fn_#{System.unique_integer([:positive])}"
       Repo.query!(~s(CREATE SCHEMA "#{schema}"))

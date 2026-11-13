@@ -259,20 +259,46 @@ defmodule Cupel.MCP.Tools.Dev do
   defp cupel_relations(repo, wrapped, prefix, ms) do
     case select(repo, "EXPLAIN (VERBOSE, FORMAT JSON) " <> wrapped, ms) do
       {:rows, %{rows: [[plan]]}} ->
-        case Enum.find(relations(plan_json(plan)), &(not cupel_table?(&1, prefix))) do
-          nil ->
-            :ok
+        plan = plan_json(plan)
 
-          {schema, name} ->
-            {:refused,
-             "query_sql reads only Cupel's tables (cupel_*) in schema #{prefix}; " <>
-               "this statement reads #{schema}.#{name}."}
+        with :ok <- plan_relations(plan, prefix) do
+          plan_functions(repo, plan, ms)
         end
 
       other ->
         other
     end
   end
+
+  defp plan_relations(plan, prefix) do
+    case Enum.find(relations(plan), &(not cupel_table?(&1, prefix))) do
+      nil ->
+        :ok
+
+      {schema, name} ->
+        {:refused,
+         "query_sql reads only Cupel's tables (cupel_*) in schema #{prefix}; " <>
+           "this statement reads #{schema}.#{name}."}
+    end
+  end
+
+  # The name checks again, over the expressions PostgreSQL itself parsed (the plan's
+  # Output, Filter, Function Call and the like), so a statement that our lexer reads
+  # differently from the server's still has every call it makes checked: the deny list,
+  # then pg_catalog-only.
+  defp plan_functions(repo, plan, ms) do
+    masked = plan |> plan_strings() |> Enum.map_join("\n", &mask/1)
+
+    case Enum.find(identifiers(masked), &denied?/1) do
+      nil -> built_in_functions(repo, calls(masked), ms)
+      name -> {:refused, "query_sql does not allow the function #{name}."}
+    end
+  end
+
+  defp plan_strings(text) when is_binary(text), do: [text]
+  defp plan_strings(node) when is_map(node), do: node |> Map.values() |> plan_strings()
+  defp plan_strings(list) when is_list(list), do: Enum.flat_map(list, &plan_strings/1)
+  defp plan_strings(_value), do: []
 
   defp plan_json(plan) when is_binary(plan), do: Jason.decode!(plan)
   defp plan_json(plan), do: plan
@@ -494,12 +520,13 @@ defmodule Cupel.MCP.Tools.Dev do
   end
 
   # $tag$ or $$ opens a dollar quote, unless the $ continues an identifier (foo$bar) or is
-  # a parameter ($1).
+  # a parameter ($1). The tag follows PostgreSQL's scanner (dolq_start, dolq_cont), which
+  # accepts bytes 0x80-0xFF, so the match is on bytes: $é$ is a tag.
   defp dollar_tag(rest, prev) do
     if identifier_char?(prev) do
       nil
     else
-      case Regex.run(~r/\A\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/, rest) do
+      case Regex.run(~r/\A\$(?:[A-Za-z_\x80-\xFF][A-Za-z0-9_\x80-\xFF]*)?\$/, rest) do
         [tag] -> tag
         nil -> nil
       end

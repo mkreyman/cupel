@@ -1,0 +1,38 @@
+# Review depth by path for Cupel (claude-config#922): /lean-review reads this table from
+# the BASE branch (claude-config bin/review-bundle.py). A round with no level typed runs at
+# `medium`, so the map can only RAISE a round: a PR touching any path below runs at `high`,
+# and review-round-counter requires a /security-review before merge. No tier goes past
+# `high`. Globs are repo-root anchored: `*` stays in one segment, `**` crosses `/`.
+#
+# Why these paths: Cupel stores LLM prompts and outputs in the host's database, and its
+# first host (HomeCareBilling) holds PHI (issue #5: redaction before storage is a hard
+# requirement). Mark, 2026-11-12, after PR #8 merged without a /security-review: "it should
+# have". Overturned by Mark asking for a different set of paths or depth.
+[review]
+high = [
+  # PHI: everything that captures, redacts, bounds or stores span content.
+  "lib/cupel.ex",
+  "lib/cupel/span.ex",
+  "lib/cupel/context.ex",
+  "lib/cupel/writer.ex",
+  "lib/cupel/redactor.ex",
+  "lib/cupel/redactor/**",
+  "lib/cupel/internal_error.ex",
+  "lib/cupel/open_telemetry/**",
+  # PHI: datasets, examples and eval results copy span content and outlive retention.
+  "lib/cupel/datasets.ex",
+  "lib/cupel/evals.ex",
+  "lib/cupel/scorers/judge.ex",
+  # Auth and scope isolation: who may read which scope, in the dashboard and over MCP.
+  "lib/cupel/store.ex",
+  "lib/cupel/resolver.ex",
+  "lib/cupel/router.ex",
+  "lib/cupel/web/auth.ex",
+  "lib/cupel/web/span_content.ex",
+  "lib/cupel/mcp/**",
+  # Schema: tables and indexes created in the host's database.
+  "lib/cupel/migration.ex",
+  "lib/cupel/migration/**",
+  # Config: the instance options that switch redaction, content and the clock.
+  "lib/cupel/config.ex",
+]
