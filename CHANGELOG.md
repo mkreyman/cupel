@@ -53,6 +53,12 @@ All notable changes to this project are documented in this file. The format foll
   no-redactor banner; and a flash that keeps the last rows when the database is slow or
   unreachable. At phone width each trace is a card. `Cupel.Store` gains a `:name` filter
   and `trace_totals/2`; `mix dev` installs Cupel's tables and seeds demo traces (US-1.11).
+- The trace detail screen at `<mount>/traces/:trace_id`: the trace's spans as a tree that
+  collapses on the client, and a panel for the selected span (kept in the URL) with its
+  model, tokens, cost, duration, error, and its input and output as messages or JSON, each
+  field cut at 100 KB with a note. With nothing selected the panel shows the first span
+  that failed, else the root. A trace outside the viewer's scopes looks exactly like one
+  that never existed, and a slow or unreachable database shows a flash instead (US-1.12).
 - `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry traces exporter that stores GenAI and
   OpenInference spans (ReqLLM, LangChain, agent_obs) as Cupel spans through the instance's
   writer, with the scope read from a configurable attribute (`"cupel.scope"`). It compiles

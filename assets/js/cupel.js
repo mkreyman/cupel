@@ -13,5 +13,11 @@ const liveSocket = new LiveSocket(socketPath, Socket, {
   params: { _csrf_token: csrfToken },
 });
 
+// The trace detail screen dispatches this on the span panel when a span is selected, so
+// at phone width, where the panel sits below the tree, it scrolls into view.
+window.addEventListener("cupel:scroll-to", (event) => {
+  event.target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
+
 liveSocket.connect();
 window.cupelLiveSocket = liveSocket;
