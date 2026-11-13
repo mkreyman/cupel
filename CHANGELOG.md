@@ -91,6 +91,16 @@ All notable changes to this project are documented in this file. The format foll
   `statement_timeout` and `search_path`; any other mount refuses both.
   `mix cupel.gen.skill [--force]` writes `.claude/skills/cupel/SKILL.md` with the same
   guides (US-1.21).
+- Migration version 2 (`Cupel.Migration.up(version: 2)` in a second host migration):
+  `cupel_datasets`, `cupel_examples`, `cupel_experiments` and `cupel_results`, idempotent,
+  with `down(version: 2)` removing only those tables. `Cupel.Datasets`: datasets with a
+  name unique per scope, paginated `list_datasets/1` (with example counts) and
+  `count_datasets/1`, `get_dataset/2`, `get_dataset_by_name/3`, `add_example/3`,
+  paginated `list_examples/2` and `count_examples/2`, `delete_example/2`, and
+  `copy_span_to_dataset/4`, which copies a stored span's input and output into a dataset
+  once (a repeat or a racing copy returns the existing example) and only into a dataset of
+  the span's scope. Every function honours the viewer's `:scopes` and returns
+  `{:error, :timeout}` or `{:error, :unavailable}` instead of raising (US-1.13).
 
 ### Fixed
 

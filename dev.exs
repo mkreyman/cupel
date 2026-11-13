@@ -46,6 +46,14 @@ defmodule Demo.Migration do
   def down, do: Cupel.Migration.down(version: 1)
 end
 
+# The second host migration a host adds for release 2: the eval tables (US-1.13).
+defmodule Demo.MigrationV2 do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 2)
+  def down, do: Cupel.Migration.down(version: 2)
+end
+
 defmodule Demo.Seed do
   # Demo traces: an agent root, an LLM call and a tool call, about one in ten with a failed
   # tool call. Deterministic per index, so the screens look the same on every machine.
@@ -399,6 +407,7 @@ Task.async(fn ->
 
   # Install Cupel's tables (idempotent), then seed.
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
+  Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
   Demo.Seed.run(System.get_env("CUPEL_DEMO_SEED", "week"))
 
   IO.puts("Cupel demo: http://localhost:#{port}/cupel")

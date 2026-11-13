@@ -67,6 +67,29 @@ defmodule Cupel.Fixtures do
     [root | children]
   end
 
+  @doc """
+  Attributes for `Cupel.Datasets.create_dataset/2`: a unique name, no scope and no
+  description unless `attrs` override them.
+  """
+  @spec dataset(keyword() | map()) :: map()
+  def dataset(attrs \\ []) do
+    Map.merge(
+      %{scope: nil, name: "dataset-#{System.unique_integer([:positive])}", description: nil},
+      Map.new(attrs)
+    )
+  end
+
+  @doc "Attributes for `Cupel.Datasets.add_example/3`; `attrs` override any key."
+  @spec example(keyword() | map()) :: map()
+  def example(attrs \\ []) do
+    n = System.unique_integer([:positive])
+
+    Map.merge(
+      %{input: %{"q" => "question #{n}"}, expected: %{"value" => "answer #{n}"}, metadata: %{}},
+      Map.new(attrs)
+    )
+  end
+
   @doc "A random lowercase hex id of `bytes` bytes (16 for a trace id, 8 for a span id)."
   @spec hex_id(pos_integer()) :: String.t()
   def hex_id(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)

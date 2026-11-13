@@ -1,0 +1,55 @@
+defmodule Cupel.Dataset do
+  @moduledoc false
+
+  # One row of cupel_datasets: a named set of examples in one scope (nil is one scope).
+  # example_count is virtual, filled by Cupel.Datasets.list_datasets/1 and get_dataset/2.
+
+  use Ecto.Schema
+
+  import Ecto.Changeset
+
+  alias Cupel.Span
+
+  @type t :: %__MODULE__{
+          id: pos_integer() | nil,
+          scope: String.t() | nil,
+          name: String.t() | nil,
+          description: String.t() | nil,
+          example_count: non_neg_integer() | nil,
+          inserted_at: DateTime.t() | nil,
+          updated_at: DateTime.t() | nil
+        }
+
+  schema "cupel_datasets" do
+    field :scope, :string
+    field :name, :string
+    field :description, :string
+    field :example_count, :integer, virtual: true
+    timestamps(type: :utc_datetime_usec)
+  end
+
+  @doc """
+  The changeset `Cupel.Datasets.create_dataset/2` inserts: `:name` is required, every text
+  field must be text Postgres accepts (`Cupel.Span.text?/1`), and `:scope` is nil or a
+  non-empty string, because the unique index coalesces a nil scope to `""`.
+  """
+  @spec changeset(t(), map()) :: Ecto.Changeset.t()
+  def changeset(dataset, attrs) do
+    dataset
+    |> cast(attrs, [:name, :description])
+    # "" stays "" so it is refused below rather than silently becoming the nil scope.
+    |> cast(attrs, [:scope], empty_values: [])
+    |> validate_required([:name])
+    |> validate_text([:scope, :name, :description])
+    |> validate_change(:scope, fn :scope, scope ->
+      if scope == "", do: [scope: "can't be blank"], else: []
+    end)
+    |> unique_constraint(:name, name: :cupel_datasets_scope_name_index)
+  end
+
+  defp validate_text(changeset, fields) do
+    Enum.reduce(fields, changeset, fn field, acc -> validate_change(acc, field, &text/2) end)
+  end
+
+  defp text(field, value), do: if(Span.text?(value), do: [], else: [{field, "is invalid"}])
+end

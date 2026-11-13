@@ -21,8 +21,8 @@ end
 ```
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
-Call `up` and `down` from `up/0` and `down/0`, not from `change/0`; a later Cupel release adds
-a migration that calls `up(version: 2)`:
+Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
+version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -31,7 +31,17 @@ defmodule MyApp.Repo.Migrations.AddCupel do
   def up, do: Cupel.Migration.up(version: 1)
   def down, do: Cupel.Migration.down(version: 1)
 end
+
+defmodule MyApp.Repo.Migrations.AddCupelEvals do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 2)
+  def down, do: Cupel.Migration.down(version: 2)
+end
 ```
+
+`up(version: 2)` also applies version 1 when it is missing, and `down(version: 2)` removes
+only the eval tables.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
 give Cupel the same `prefix:` option.

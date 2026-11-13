@@ -31,7 +31,7 @@ defmodule Cupel.MCP.Tools.Dev do
       %{
         name: "query_sql",
         description:
-          "Run one read-only SQL SELECT over Cupel's tables (cupel_spans) and get columns " <>
+          "Run one read-only SQL SELECT over Cupel's tables (cupel_*) and get columns " <>
             "and rows. Writes are refused. Dev server only; load_guide topic sql has the " <>
             "columns and examples.",
         inputSchema:

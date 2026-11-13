@@ -10,13 +10,17 @@ defmodule Cupel.Migration do
   #       def down, do: Cupel.Migration.down(version: 1)
   #     end
   #
+  # A later release adds a second host migration calling up(version: 2) and
+  # down(version: 2): up applies V2 after V1, and down(version: 2) removes V2 only.
+  #
   # The installed version is the comment on cupel_spans, so every node reads the same
-  # answer. Every version module is idempotent, so applying an applied version is harmless.
+  # answer and it always names the highest version whose tables exist. Every version
+  # module is idempotent, so applying an applied version is harmless.
 
   use Ecto.Migration
 
-  @current_version 1
-  @versions %{1 => Cupel.Migration.V1}
+  @current_version 2
+  @versions %{1 => Cupel.Migration.V1, 2 => Cupel.Migration.V2}
 
   @doc "The newest migration version this release of Cupel ships."
   @spec current_version() :: pos_integer()
