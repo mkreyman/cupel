@@ -20,7 +20,8 @@ defmodule Cupel.MixProject do
       dialyzer: [
         plt_local_path: "priv/plts",
         plt_core_path: "priv/plts",
-        plt_add_apps: [:mix, :ex_unit]
+        # The OpenTelemetry deps are runtime: false, so they are added by name.
+        plt_add_apps: [:mix, :ex_unit, :opentelemetry, :opentelemetry_api]
       ]
     ]
   end
@@ -44,6 +45,11 @@ defmodule Cupel.MixProject do
       {:jason, "~> 1.4"},
       {:decimal, "~> 3.2"},
       {:telemetry, "~> 1.4"},
+      # Optional: Cupel.OpenTelemetry.Exporter compiles only when the host has them (US-1.7).
+      # runtime: false keeps Cupel from starting the SDK, which is the host's to configure
+      # and start (and global state in Cupel's own tests).
+      {:opentelemetry_api, "~> 1.5", optional: true, runtime: false},
+      {:opentelemetry, "~> 1.7", optional: true, runtime: false},
       # Dev and test only (DESIGN.md § Dependencies): the asset build, the `mix dev` demo
       # endpoint, and the HTML parser Phoenix.LiveViewTest uses. None ship to the host.
       {:esbuild, "~> 0.10.1", only: :dev, runtime: false},

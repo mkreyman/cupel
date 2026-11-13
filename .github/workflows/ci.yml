@@ -65,6 +65,24 @@ jobs:
       - run: mix dialyzer
       - run: mix test
 
+  # A host without :opentelemetry compiles Cupel cleanly, and gets no exporter (US-1.7).
+  no-optional-deps:
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.19"
+          otp-version: "28"
+
+      - run: mix deps.get
+      - run: mix compile --no-optional-deps --warnings-as-errors
+      - name: The exporter is not compiled
+        run: mix run --no-start --no-compile --no-deps-check -e 'false = Code.ensure_loaded?(Cupel.OpenTelemetry.Exporter)'
+
   # The dashboard's assets ship prebuilt in priv/static (US-1.10). Rebuilding them from
   # assets/ must change nothing, or the committed files are stale.
   assets:
