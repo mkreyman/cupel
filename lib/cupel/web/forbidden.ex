@@ -37,10 +37,15 @@ defmodule Cupel.Web.Forbidden do
         conn
         |> put_resp_content_type("text/html")
         |> put_resp_header("cache-control", "no-store")
-        |> send_resp(403, body)
+        |> send_resp(status(reason), body)
         |> halt()
     end
   end
+
+  # A missing Cupel instance is the host's setup, not the viewer's access: 503, so a
+  # monitor reads it as "service unavailable" rather than a refusal.
+  defp status(:not_started), do: 503
+  defp status(_refusal), do: 403
 
   attr :message, :string, required: true
   attr :path, :string, required: true

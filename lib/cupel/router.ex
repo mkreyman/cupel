@@ -28,7 +28,9 @@ defmodule Cupel.Router do
     * `:on_mount` - extra `on_mount` hooks run before Cupel's own access check.
     * `:config` - `{module, function, args}` returning the `%Cupel.Config{}` the dashboard
       reads, called as `apply(module, function, [session | args])` on every mount. Default
-      `{Cupel.Web.Auth, :default_config, []}`, the instance started as `Cupel`.
+      `{Cupel.Web.Auth, :default_config, []}`, the instance started as `Cupel`. A builder
+      may return `{:error, :not_started}`; an allowed viewer then gets a 503 page saying
+      Cupel is not started, never a crash.
     * `:live_socket_path` - the path of the host endpoint's LiveView socket. Default
       `"/live"`.
 
