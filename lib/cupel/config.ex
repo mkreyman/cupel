@@ -15,7 +15,14 @@ defmodule Cupel.Config do
     redactors: [type: :redactors, default: []],
     retention: [type: :retention, default: {30, :day}],
     prune_interval: [type: :pos_integer, default: 3_600_000],
-    prune_initial_delay: [type: :pos_integer, default: 60_000]
+    prune_initial_delay: [type: :pos_integer, default: 60_000],
+    writer_batch_size: [type: :pos_integer, default: 100],
+    writer_flush_interval_ms: [type: :pos_integer, default: 1_000],
+    writer_buffer_size: [type: :pos_integer, default: 10_000],
+    writer_insert_timeout_ms: [type: :pos_integer, default: 15_000],
+    writer_backoff_min_ms: [type: :pos_integer, default: 1_000],
+    writer_backoff_max_ms: [type: :pos_integer, default: 30_000],
+    prices: [type: :prices, default: %{}]
   ]
 
   @keys Keyword.keys(@schema)
@@ -31,7 +38,14 @@ defmodule Cupel.Config do
           redactors: [{module(), keyword()}],
           retention: {pos_integer(), :day | :hour | :minute},
           prune_interval: pos_integer(),
-          prune_initial_delay: pos_integer()
+          prune_initial_delay: pos_integer(),
+          writer_batch_size: pos_integer(),
+          writer_flush_interval_ms: pos_integer(),
+          writer_buffer_size: pos_integer(),
+          writer_insert_timeout_ms: pos_integer(),
+          writer_backoff_min_ms: pos_integer(),
+          writer_backoff_max_ms: pos_integer(),
+          prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}}
         }
 
   @type type ::
@@ -46,6 +60,7 @@ defmodule Cupel.Config do
           | {:fun, non_neg_integer()}
           | :redactors
           | :retention
+          | :prices
 
   @doc "The keys every configuration accepts."
   @spec keys() :: [atom()]
@@ -151,6 +166,9 @@ defmodule Cupel.Config do
   defp valid?(value, {:in, values}), do: value in values
   defp valid?(value, {:fun, arity}), do: is_function(value, arity)
 
+  defp valid?(value, :prices),
+    do: is_map(value) and not is_struct(value) and Enum.all?(Map.keys(value), &is_binary/1)
+
   defp valid?(value, :redactors) do
     is_list(value) and
       Enum.all?(value, fn
@@ -183,7 +201,44 @@ defmodule Cupel.Config do
     end)
   end
 
+  # Each price becomes a Decimal (USD per 1M tokens); anything else names its model.
+  defp normalize(:prices, prices) do
+    Map.new(prices, fn {model, entry} -> {model, normalize_price!(model, entry)} end)
+  end
+
   defp normalize(_key, value), do: value
+
+  defp normalize_price!(model, %{input: input, output: output} = entry) do
+    with {:ok, input} <- to_price(input), {:ok, output} <- to_price(output) do
+      %{input: input, output: output}
+    else
+      _ -> raise_price!(model, entry)
+    end
+  end
+
+  defp normalize_price!(model, entry), do: raise_price!(model, entry)
+
+  defp to_price(%Decimal{} = d), do: finite_non_negative(d)
+  defp to_price(n) when is_integer(n), do: finite_non_negative(Decimal.new(n))
+
+  defp to_price(s) when is_binary(s) do
+    case Decimal.parse(s) do
+      {d, ""} -> finite_non_negative(d)
+      _ -> :error
+    end
+  end
+
+  defp to_price(_), do: :error
+
+  defp finite_non_negative(d) do
+    if Decimal.inf?(d) or Decimal.nan?(d) or Decimal.negative?(d), do: :error, else: {:ok, d}
+  end
+
+  defp raise_price!(model, entry) do
+    raise ArgumentError,
+          "Cupel :prices for #{inspect(model)}: input and output must be non-negative " <>
+            "Decimals, integers or decimal strings (USD per 1M tokens), got: #{inspect(entry)}"
+  end
 
   defp describe(:module), do: "a module"
   defp describe(:atom), do: "an atom"
@@ -194,6 +249,7 @@ defmodule Cupel.Config do
   defp describe({:list, t}), do: "a list of #{plural(t)}"
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
+  defp describe(:prices), do: "a map of model name strings to %{input: price, output: price}"
   defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
 
   defp describe(:retention),

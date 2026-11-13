@@ -19,21 +19,53 @@ defmodule Cupel.Web.Auth do
           live_socket_path: String.t()
         }
 
-  @type reason :: nil | :no_resolver | :refused
+  @type reason :: nil | :no_resolver | :refused | :not_started
   @type access :: %{required(String.t()) => boolean() | reason() | :all | [String.t()]}
 
   @messages %{
     no_resolver: "Cupel needs a resolver before it can show this page.",
-    refused: "You do not have access to Cupel. Ask whoever runs this app to grant it."
+    refused: "You do not have access to Cupel. Ask whoever runs this app to grant it.",
+    not_started:
+      "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
   }
 
   @doc "The string the forbidden page shows for a refusal `reason`."
-  @spec message(:no_resolver | :refused) :: String.t()
+  @spec message(:no_resolver | :refused | :not_started) :: String.t()
   def message(reason), do: Map.fetch!(@messages, reason)
 
-  @doc "The default `:config` builder: the configuration of the instance started as `Cupel`."
-  @spec default_config(map()) :: Config.t()
-  def default_config(_session), do: Config.get()
+  @doc """
+  The default `:config` builder: the configuration of the instance started as `name`
+  (default `Cupel`), or `{:error, :not_started}` when no such instance runs. Never raises.
+  """
+  @spec default_config(map(), atom()) :: Config.t() | {:error, :not_started}
+  def default_config(_session, name \\ Cupel) do
+    case Config.fetch(name) do
+      {:ok, config} -> config
+      :error -> {:error, :not_started}
+    end
+  end
+
+  @doc """
+  Applies the mount's `:config` builder to `session`. A builder may answer
+  `{:error, :not_started}`; any other value that is not a `%Cupel.Config{}` raises
+  `ArgumentError` naming the builder, since that is a bug in the host's builder.
+  """
+  @spec build_config({module(), atom(), list()}, map()) ::
+          {:ok, Config.t()} | {:error, :not_started}
+  def build_config({m, f, a}, session) do
+    case apply(m, f, [session | a]) do
+      %Config{} = config ->
+        {:ok, config}
+
+      {:error, :not_started} ->
+        {:error, :not_started}
+
+      other ->
+        raise ArgumentError,
+              "the cupel_dashboard :config builder #{inspect({m, f, a})} must return a " <>
+                "%Cupel.Config{} or {:error, :not_started}, got: #{inspect(other)}"
+    end
+  end
 
   @doc """
   Asks the resolver whether the viewer of `conn` may see the dashboard. Never raises: a
@@ -41,10 +73,26 @@ defmodule Cupel.Web.Auth do
   viewer and emits `[:cupel, :resolver, :error]`.
   """
   @spec check(Plug.Conn.t(), access_opts()) :: access()
-  def check(_conn, %{resolver: nil, allow_dev: true, env: :dev}), do: allowed(:all)
-  def check(_conn, %{resolver: nil}), do: refused(:no_resolver)
+  def check(conn, access) do
+    case decide(conn, access) do
+      %{"allowed" => true} = decision -> require_instance(decision, conn, access)
+      refusal -> refusal
+    end
+  end
 
-  def check(conn, %{resolver: resolver} = access) do
+  # An allowed viewer of a mount whose Cupel instance is not running gets the not-started
+  # page instead of a crash in on_mount. Refused viewers are never told about the instance.
+  defp require_instance(decision, conn, %{config: mfa}) do
+    case build_config(mfa, session(conn)) do
+      {:ok, _config} -> decision
+      {:error, :not_started} -> refused(:not_started)
+    end
+  end
+
+  defp decide(_conn, %{resolver: nil, allow_dev: true, env: :dev}), do: allowed(:all)
+  defp decide(_conn, %{resolver: nil}), do: refused(:no_resolver)
+
+  defp decide(conn, %{resolver: resolver} = access) do
     with {:ok, user} <- invoke(:user, fn -> resolver.user(conn) end),
          {:ok, true} <- invoke(:can_view?, fn -> resolver.can_view?(user) end, &boolean/1),
          {:ok, scopes} <- invoke(:scopes, fn -> resolver.scopes(user) end, &scopes/1) do
@@ -96,13 +144,16 @@ defmodule Cupel.Web.Auth do
   # The instance the mount reads, from the same :config builder on_mount uses. A builder
   # that fails here leaves the name nil rather than turning a refusal into a 500.
   defp instance_name(conn, %{config: {m, f, a}}) do
-    %Config{name: name} = apply(m, f, [Plug.Conn.get_session(conn) | a])
+    {:ok, %Config{name: name}} = build_config({m, f, a}, session(conn))
     name
   rescue
     _ -> nil
   catch
     _, _ -> nil
   end
+
+  # The Plug session, or an empty map when the host's pipeline never fetched it.
+  defp session(conn), do: Map.get(conn.private, :plug_session, %{})
 
   @doc """
   The `on_mount` hook every dashboard LiveView runs last. Assigns `@cupel_scopes`,
@@ -116,17 +167,25 @@ defmodule Cupel.Web.Auth do
       %{
         "cupel_access" => %{"allowed" => true, "scopes" => scopes},
         "cupel_path" => path,
-        "cupel_config" => {m, f, a},
+        "cupel_config" => mfa,
         "cupel_live_socket_path" => socket_path
       } ->
-        {:cont,
-         assign(socket,
-           cupel_scopes: scopes,
-           cupel_config: apply(m, f, [session | a]),
-           cupel_path: path,
-           cupel_live_socket_path: socket_path,
-           cupel_nav: nil
-         )}
+        # The instance may have stopped since the page load decided access (the connected
+        # mount, a live navigation), so the builder's answer is checked again here.
+        case build_config(mfa, session) do
+          {:ok, config} ->
+            {:cont,
+             assign(socket,
+               cupel_scopes: scopes,
+               cupel_config: config,
+               cupel_path: path,
+               cupel_live_socket_path: socket_path,
+               cupel_nav: nil
+             )}
+
+          {:error, :not_started} ->
+            {:halt, Phoenix.LiveView.redirect(socket, to: forbidden_path(path))}
+        end
 
       %{"cupel_path" => path} ->
         {:halt, Phoenix.LiveView.redirect(socket, to: forbidden_path(path))}

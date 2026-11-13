@@ -1,8 +1,14 @@
 defmodule Cupel.RouterTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Cupel.Router
   alias Cupel.Web.Auth
+
+  # A config builder that always answers, so the access tests do not depend on whether an
+  # instance named Cupel runs.
+  @builder {Cupel.Test.DashboardConfig, :build, []}
 
   # TC-1.10.2
   describe "cupel_dashboard/2 routes" do
@@ -63,14 +69,18 @@ defmodule Cupel.RouterTest do
 
     test "the session builder carries the decision, the mount path and the config builder" do
       {_name, session_opts, _route, _access} =
-        Router.__options__([allow_dev: true, live_socket_path: "/socket"], :dev, "/admin/cupel")
+        Router.__options__(
+          [allow_dev: true, live_socket_path: "/socket", config: @builder],
+          :dev,
+          "/admin/cupel"
+        )
 
       {Router, :__session__, args} = session_opts[:session]
 
       assert apply(Router, :__session__, [Phoenix.ConnTest.build_conn() | args]) == %{
                "cupel_access" => %{"allowed" => true, "reason" => nil, "scopes" => :all},
                "cupel_path" => "/admin/cupel",
-               "cupel_config" => {Cupel.Web.Auth, :default_config, []},
+               "cupel_config" => @builder,
                "cupel_live_socket_path" => "/socket"
              }
     end
@@ -131,22 +141,45 @@ defmodule Cupel.RouterTest do
       end
     end
 
-    test "the default :config builder reads the instance started as Cupel" do
-      # Whether or not another async test runs an instance named Cupel, the builder answers
-      # exactly as Cupel.Config.get/0 does.
-      assert outcome(fn -> Auth.default_config(%{"any" => "session"}) end) ==
-               outcome(&Cupel.Config.get/0)
+    test "the default :config builder never raises: an unstarted instance is an error value" do
+      assert Auth.default_config(%{"any" => "session"}, :cupel_router_test_never_started) ==
+               {:error, :not_started}
+
+      name = Cupel.DataCase.unique_name()
+
+      capture_log(fn ->
+        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: name})
+      end)
+
+      assert %Cupel.Config{name: ^name} = Auth.default_config(%{}, name)
+
+      assert {:ok, %Cupel.Config{name: ^name}} =
+               Auth.build_config({Auth, :default_config, [name]}, %{})
+    end
+
+    test "a builder returning anything else is a host bug, named" do
+      assert_raise ArgumentError, ~r/:config builder .* must return a %Cupel.Config\{\}/, fn ->
+        Auth.build_config({Map, :get, [:missing]}, %{})
+      end
+    end
+
+    test "allow_dev on a mount whose instance is not started shows the not-started page" do
+      {_name, _session_opts, _route, access} =
+        Router.__options__(
+          [allow_dev: true, config: {Auth, :default_config, [:cupel_router_test_never_started]}],
+          :dev,
+          "/cupel"
+        )
+
+      assert %{"allowed" => false, "reason" => :not_started} =
+               Auth.check(Phoenix.ConnTest.build_conn(), access)
     end
   end
 
-  defp outcome(fun) do
-    {:ok, fun.()}
-  rescue
-    e -> {:raised, e.__struct__, Exception.message(e)}
-  end
-
   defp check(opts, env) do
-    {_name, _session_opts, _route, access} = Router.__options__(opts, env, "/cupel")
+    {_name, _session_opts, _route, access} =
+      Router.__options__(Keyword.put(opts, :config, @builder), env, "/cupel")
+
     Auth.check(Phoenix.ConnTest.build_conn(), access)
   end
 end
