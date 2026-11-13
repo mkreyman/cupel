@@ -32,6 +32,11 @@ All notable changes to this project are documented in this file. The format foll
   waits and never raises. Options `writer_batch_size`, `writer_flush_interval_ms`,
   `writer_buffer_size`, `writer_insert_timeout_ms`, `writer_backoff_min_ms` and
   `writer_backoff_max_ms` (US-1.5).
+- `Cupel.trace/3`, `Cupel.span/3`, `Cupel.annotate/1` and `Cupel.record_llm_call/1`: spans
+  built in the calling process and sent to the instance's writer without waiting; a raise,
+  throw or exit is recorded as an error span and propagates unchanged; scope and instance
+  are inherited from the parent span, and `Cupel.Context.attach/1` carries the trace into
+  a Task (US-1.6).
 - Retention: each instance runs a pruner that deletes spans older than `:retention`
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
