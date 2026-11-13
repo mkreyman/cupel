@@ -314,3 +314,7 @@ All notable changes to this project are documented in this file. The format foll
   throw or exit carried (atoms kept, other values as `<binary>`, `<integer>`, ...), with an
   exception's own message cut to 1 KB, so a DropKeys-only setup no longer stores the
   values the failed call handled (hardening, #11 item 2).
+- `Cupel.Redactor.DropKeys` also removes keys inside strings that hold a JSON object or
+  array (OpenAI tool-call `arguments`, exporter attributes such as
+  `llm.invocation_parameters`), at any depth; such a string is re-encoded only when an
+  entry was dropped (hardening, #11 item 3).

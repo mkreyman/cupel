@@ -24,7 +24,7 @@ defmodule Cupel.Redactor do
 
   | redactor | `:input`, `:output` | `:attributes` | `:error` |
   | --- | --- | --- | --- |
-  | `Cupel.Redactor.DropKeys` | removes entries by key, any depth | the same | untouched (a string has no keys) |
+  | `Cupel.Redactor.DropKeys` | removes entries by key, any depth, also inside strings that hold a JSON object or array | the same | untouched (a string has no keys) |
   | `Cupel.Redactor.Mask` | replaces matches in every string, any depth | the same | the same |
   | `Cupel.Redactor.HashContent` | hashes every string (a message's role and a part's type stay) | hashes every string except under its allowlist of call-identifying keys | hashed |
 
