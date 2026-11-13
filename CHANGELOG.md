@@ -306,3 +306,10 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- A span the database would never accept no longer stalls the writer: `Span.to_row/1`
+  refuses an improper list, JSON nested more than 64 deep, a Decimal of more than 1,000
+  digits, a `started_at` outside years 1 to 9999 or in another calendar, an id over 128
+  bytes, a scope over 1 KB and a name, model or provider over 2 KB, and rounds `cost` to
+  its column's 10 places; a chunk Postgres still refuses with a data error (SQLSTATE class
+  22, 23 or 54) or that cannot be encoded is written row by row, the refused rows counted
+  `invalid` (hardening, #11 item 8).
