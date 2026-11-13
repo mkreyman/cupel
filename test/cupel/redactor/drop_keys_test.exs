@@ -77,10 +77,38 @@ defmodule Cupel.Redactor.DropKeysTest do
       assert Jason.decode!(empty) == %{"k" => 1}
     end
 
+    # Hardening #12 review 2: a model cut off at max_tokens leaves tool-call arguments that
+    # do not decode; the key's value must not be stored in clear.
+    test "a JSON-looking string that holds a key's text but does not decode is replaced" do
+      marker = "[DropKeys: undecodable JSON removed]"
+      truncated = ~s({"ssn":"123-45-6789","name":"x")
+      nested = Jason.encode!(%{"args" => truncated, "k" => 1})
+
+      span =
+        span(%{
+          output: %{
+            "tool_calls" => [%{"function" => %{"name" => "lookup", "arguments" => truncated}}]
+          },
+          input: [~s([{"ssn": "1"},]), ~s({"\\u0073sn": "1"), nested],
+          attributes: %{"p" => ~s({"ssn": 1e400})}
+        })
+
+      redacted = DropKeys.redact(span, keys: ["ssn"])
+
+      [call] = redacted.output["tool_calls"]
+      assert call["function"]["arguments"] == marker
+      [trailing, escaped, wrapped] = redacted.input
+      assert trailing == marker
+      assert escaped == marker
+      assert Jason.decode!(wrapped) == %{"args" => marker, "k" => 1}
+      assert redacted.attributes["p"] == marker
+      refute inspect(redacted) =~ "123-45-6789"
+    end
+
     test "a string with no dropped key, or that is not JSON, is kept byte for byte" do
       kept = [
         ~s({ "model" :  "m" }),
-        ~s({"api_key": broken),
+        ~s({"other": broken),
         "api_key is a word here",
         ~s("api_key"),
         ~s([1, 2])

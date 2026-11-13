@@ -527,11 +527,12 @@ defmodule Cupel.Evals do
 
   # A raise's message, or the shape of an exit reason or a thrown value (Cupel.ErrorText:
   # never the values the task or scorer handled).
+  # The raw :error reason, not a rescued exception: a rescue turns an Erlang `{:badarg, term}`
+  # into an ArgumentError whose message quotes the term (hardening #12 review 1).
   defp call(fun) do
     {:ok, fun.()}
-  rescue
-    e -> {:caught, ErrorText.message(:error, e, __STACKTRACE__)}
   catch
+    :error, reason -> {:caught, ErrorText.message(:error, reason, __STACKTRACE__)}
     :exit, reason -> {:caught, ErrorText.message(:exit, reason, [])}
     :throw, value -> {:caught, ErrorText.message(:throw, value, [])}
   end

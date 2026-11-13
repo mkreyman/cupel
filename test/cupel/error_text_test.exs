@@ -67,7 +67,8 @@ defmodule Cupel.ErrorTextTest do
       assert ErrorText.message(kind, reason, st) ==
                "no match of right hand side value: {:error, <binary>}"
 
-      assert ErrorText.message(:error, %RuntimeError{message: "boom"}, []) == "boom"
+      {kind, reason, st} = caught(fn -> raise "boom" end)
+      assert ErrorText.message(kind, reason, st) == "boom"
       assert ErrorText.message(:throw, {:x, @ssn}, []) == "{:x, <binary>}"
       assert ErrorText.message(:exit, {:x, @ssn}, []) == "{:x, <binary>}"
     end
@@ -140,6 +141,86 @@ defmodule Cupel.ErrorTextTest do
       assert banner(fn -> raise KeyError, message: "custom" end) == "** (KeyError) custom"
     end
 
+    # Hardening #12 review 1: a built-in exception's message is never trusted; only its
+    # fields are, so the rule fails closed for every built-in, listed here or not.
+    test "a built-in exception whose stdlib message quotes the value is shaped" do
+      ssn = Enum.random([@ssn])
+      map = Enum.random([%{"ssn" => ssn}])
+
+      cases = [
+        {"Enum.OutOfBoundsError", fn -> Enum.fetch!([map], 3) end},
+        {"ArgumentError", fn -> :erlang.error({:badarg, map}) end},
+        {"ArgumentError", fn -> Date.from_iso8601!(ssn) end},
+        {"ArgumentError", fn -> String.to_integer(ssn) end},
+        {"ArgumentError", fn -> Keyword.validate!([{ssn, 1}], []) end},
+        {"KeyError", fn -> Keyword.fetch!([a: ssn], :b) end},
+        {"File.Error", fn -> File.read!("/nonexistent/" <> ssn) end},
+        {"Version.InvalidVersionError", fn -> Version.parse!(ssn) end},
+        {"System.EnvError", fn -> System.fetch_env!("CUPEL_NO_" <> ssn) end},
+        {"OptionParser.ParseError", fn -> OptionParser.parse!(["--" <> ssn], strict: []) end},
+        {"UnicodeConversionError", fn -> List.to_string([ssn, 0xD800]) end},
+        {"URI.Error", fn -> URI.new!("http://[" <> ssn) end},
+        {"ErlangError", fn -> :erlang.error({:badarith_custom, map}) end}
+      ]
+
+      for {module, fun} <- cases do
+        text = banner(fun)
+        refute text =~ @ssn, text
+        assert String.starts_with?(text, "** (#{module}) "), text
+      end
+    end
+
+    test "a built-in message from Elixir's own code is withheld, its fields shaped" do
+      ssn = Enum.random([@ssn])
+
+      assert banner(fn -> Date.from_iso8601!(ssn) end) ==
+               "** (ArgumentError) (message withheld, raised in Date.from_iso8601!/2)"
+
+      assert banner(fn -> :erlang.error({:badarg, %{"ssn" => ssn}}) end) ==
+               "** (ArgumentError) (message withheld) Erlang error: {:badarg, %{<binary> => <binary>}}"
+
+      # File.read! is /1 up to Elixir 1.18 and /2 after.
+      assert banner(fn -> File.read!("/nonexistent/" <> ssn) end) =~
+               ~r"^\*\* \(File.Error\) \(message withheld, raised in File.read!/[12]\) %\{action: <binary>, path: <binary>, reason: :enoent\}$"
+    end
+
+    test "a built-in exception carrying only its defaults keeps its fixed message" do
+      assert banner(fn -> :erlang.error(:badarg) end) == "** (ArgumentError) argument error"
+
+      assert banner(fn -> 1 + Enum.random([:a]) end) ==
+               "** (ArithmeticError) bad argument in arithmetic expression"
+
+      assert banner(fn -> cond do: (Enum.random([false]) -> :ok) end) ==
+               "** (CondClauseError) no cond clause evaluated to a truthy value"
+    end
+
+    test "a function clause or undefined function is named from its fields" do
+      ssn = Enum.random([@ssn])
+      module = Enum.random([:cupel_no_such_module])
+
+      assert banner(fn -> Lookup.by_ssn(ssn) end) ==
+               "** (FunctionClauseError) no function clause matching in " <>
+                 "Cupel.ErrorTextTest.Lookup.by_ssn/1"
+
+      assert banner(fn -> module.f(ssn) end) ==
+               "** (UndefinedFunctionError) function :cupel_no_such_module.f/1 is undefined " <>
+                 "(module :cupel_no_such_module is not available)"
+    end
+
+    test "a host message with no stack frame to attribute it to is withheld" do
+      assert ErrorText.message(:error, %RuntimeError{message: @ssn}, []) == "(message withheld)"
+    end
+
+    test "a host exception keeps its message" do
+      defmodule HostError do
+        @moduledoc false
+        defexception [:message]
+      end
+
+      assert banner(fn -> raise HostError, "patient lookup failed" end) ==
+               "** (Cupel.ErrorTextTest.HostError) patient lookup failed"
+    end
+
     test "throw and exit show the shape of the value" do
       ssn = @ssn
       assert banner(fn -> throw({:found, ssn}) end) == "** (throw) {:found, <binary>}"
@@ -157,7 +238,7 @@ defmodule Cupel.ErrorTextTest do
     end
 
     test "an exception whose message/1 raises is reported by module" do
-      defmodule BadMessage do
+      defmodule BadMessageError do
         @moduledoc false
         defexception [:secret]
         @impl Exception
@@ -165,8 +246,8 @@ defmodule Cupel.ErrorTextTest do
       end
 
       ssn = @ssn
-      text = banner(fn -> raise BadMessage, secret: ssn end)
-      assert text == "** (Cupel.ErrorTextTest.BadMessage) (message/1 failed)"
+      text = banner(fn -> raise BadMessageError, secret: ssn end)
+      assert text == "** (Cupel.ErrorTextTest.BadMessageError) (message/1 failed)"
     end
 
     test "shapes are bounded in depth, length and bytes" do

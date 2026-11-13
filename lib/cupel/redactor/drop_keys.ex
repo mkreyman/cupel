@@ -12,20 +12,30 @@ defmodule Cupel.Redactor.DropKeys do
   an exporter attribute such as `llm.invocation_parameters`) is decoded, its entries are
   dropped the same way at any depth, JSON strings inside it included, and it is encoded
   again. Such a string is rewritten only when an entry was dropped, so whitespace and key
-  order change only then; any other string is kept byte for byte. JSON in other forms
+  order change only then; any other string is kept byte for byte, except one that does not
+  decode (below). JSON in other forms
   (embedded in prose, base64, a YAML or form-encoded body) is not recognised.
 
+  A string that starts like a JSON object or array and holds a configured key's text (or a
+  `\\u` escape, which could spell one) but does not decode, such as tool-call arguments cut
+  off at `max_tokens` or JSON with a trailing comma, cannot have the entry removed, so it is
+  replaced as a whole by `"[DropKeys: undecodable JSON removed]"`.
+
   DropKeys does not cover error text: `:error` and the `"exception.stacktrace"` attribute
-  are plain strings, so they are never touched. Cupel keeps a failed call's arguments and
-  matched values out of both (frames show arity, a `MatchError` shows the term's shape),
-  but an exception's own message is stored as raised (cut to 1 KB): pair DropKeys with
-  `Cupel.Redactor.Mask` or `Cupel.Redactor.HashContent` when that text can carry sensitive
-  values. Other fields are never touched.
+  are plain strings, so they are never touched. For Cupel's own span capture
+  (`Cupel.trace/3`, `Cupel.span/3`, eval tasks and scorers) the error text never quotes the
+  values the failed call handled: frames show arity, Elixir's own exceptions show the shape
+  of the term they failed on, and only a message the host's own code wrote is stored as
+  raised (cut to 1 KB). A span from `Cupel.OpenTelemetry.Exporter` stores the OTel status
+  message as the host sent it. Pair DropKeys with `Cupel.Redactor.Mask` or
+  `Cupel.Redactor.HashContent` when that text can carry sensitive values. Other fields are
+  never touched.
   """
 
   @behaviour Cupel.Redactor
 
   @fields [:input, :output, :attributes]
+  @undecodable "[DropKeys: undecodable JSON removed]"
 
   @impl Cupel.Redactor
   @doc "Removes the entries named by `opts[:keys]` (default `[]`)."
@@ -63,16 +73,27 @@ defmodule Cupel.Redactor.DropKeys do
   defp drop(value, _keys), do: value
 
   # Only a string that starts like a JSON container and holds a key's text (or a \u escape,
-  # which could spell one) is decoded, so ordinary content costs one scan.
+  # which could spell one) is decoded, so ordinary content costs one scan. If such a string
+  # does not decode (arguments cut off at max_tokens, a trailing comma), the key's value
+  # cannot be dropped from it, so the whole string is replaced: fail closed (hardening #12
+  # review 2).
   defp drop_in_json(string, keys) do
     with true <- json_container?(string),
-         true <- :binary.match(string, keys.hint) != :nomatch,
-         {:ok, decoded} <- Jason.decode(string),
-         dropped when dropped != decoded <- drop(decoded, keys) do
-      # Decoded JSON always encodes; if it ever did not, raising fails the span closed.
-      Jason.encode!(dropped)
+         true <- :binary.match(string, keys.hint) != :nomatch do
+      case Jason.decode(string) do
+        {:ok, decoded} -> encode_dropped(string, decoded, keys)
+        {:error, _} -> @undecodable
+      end
     else
       _ -> string
+    end
+  end
+
+  defp encode_dropped(string, decoded, keys) do
+    case drop(decoded, keys) do
+      ^decoded -> string
+      # Decoded JSON always encodes; if it ever did not, raising fails the span closed.
+      dropped -> Jason.encode!(dropped)
     end
   end
 

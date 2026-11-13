@@ -258,6 +258,16 @@ defmodule Cupel.Scorers.JudgeTest do
       assert Process.alive?(self())
     end
 
+    # Hardening #12 review 1: a rescue would turn {:badarg, term} into a message quoting it.
+    test "an Erlang error's term is shaped, not quoted" do
+      record = Enum.random([%{"ssn" => "123-45-6789"}])
+
+      assert Judge.score(judged(), "x", opts(fn _ -> :erlang.error({:badarg, record}) end)) ==
+               {:error,
+                {:judge_raised,
+                 "(message withheld) Erlang error: {:badarg, %{<binary> => <binary>}}"}}
+    end
+
     test "in an eval run the result stays ok and the judge entry is an error" do
       cfg = config([])
       {:ok, ds} = Datasets.create_dataset(dataset(), config: cfg)

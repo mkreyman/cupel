@@ -75,14 +75,24 @@ defmodule Cupel.PhiRedactionTest do
       end)
     end
 
+    # Hardening #12 review 1: built-ins whose stdlib message quotes the term.
+    assert_raise Enum.OutOfBoundsError, fn ->
+      Cupel.trace("bounds", [instance: inst], fn -> Enum.fetch!([%{"ssn" => ssn}], 3) end)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Cupel.trace("badarg", [instance: inst], fn -> :erlang.error({:badarg, %{"ssn" => ssn}}) end)
+    end
+
     assert Writer.flush(writer) == :ok
 
     %{rows: rows} =
       Repo.query!(
-        "SELECT row_to_json(s)::text FROM cupel_spans s WHERE name IN ('lookup', 'match')"
+        "SELECT row_to_json(s)::text FROM cupel_spans s " <>
+          "WHERE name IN ('lookup', 'match', 'bounds', 'badarg')"
       )
 
-    assert length(rows) == 2
+    assert length(rows) == 4
     for [row] <- rows, do: refute(row =~ @ssn)
 
     lookup = Repo.get_by!(Cupel.Span, name: "lookup")
@@ -391,7 +401,7 @@ defmodule Cupel.PhiRedactionTest do
       plain = config([])
       {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
 
-      for q <- ["raise", "error", "other", "throw", "exit", "not_json"] do
+      for q <- ["raise", "error", "other", "throw", "exit", "not_json", "bounds", "badarg"] do
         {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => q}}, config: plain)
       end
 
@@ -405,12 +415,15 @@ defmodule Cupel.PhiRedactionTest do
         %{"q" => "throw"} -> throw({:found, record})
         %{"q" => "exit"} -> exit({:found, @ssn})
         %{"q" => "not_json"} -> {:ok, {:tuple, @ssn}}
+        # Hardening #12 review 1: a rescue normalizes {:badarg, term} into a message.
+        %{"q" => "bounds"} -> {:ok, Enum.fetch!([record], 3)}
+        %{"q" => "badarg"} -> :erlang.error({:badarg, record})
       end
 
       assert {:ok, x} = Evals.run(ds.id, task, [], name: "e", config: cfg)
 
       errors = x.id |> from_results(:error) |> Repo.all() |> Enum.map(& &1.error)
-      assert length(errors) == 6
+      assert length(errors) == 8
       for error <- errors, do: refute(error =~ @ssn, error)
 
       assert "no match of right hand side value: {:error, %{<binary> => <binary>}}" in errors
@@ -431,6 +444,10 @@ defmodule Cupel.PhiRedactionTest do
         FunScorer.new(
           name: "raise",
           fun: fn _ex, _out -> Map.fetch!(Enum.random([%{"ssn" => @ssn}]), "x") end
+        ),
+        FunScorer.new(
+          name: "badarg",
+          fun: fn _ex, _out -> :erlang.error({:badarg, %{"ssn" => @ssn}}) end
         )
       ]
 
@@ -440,7 +457,7 @@ defmodule Cupel.PhiRedactionTest do
       [result] = Repo.all(from_results(x.id, :ok))
 
       for {_name, %{"error" => error}} <- result.scores, do: refute(error =~ @ssn, error)
-      assert map_size(result.scores) == 5
+      assert map_size(result.scores) == 6
       assert result.scores["details"]["error"] == "scorer details are not a map: [<binary>]"
       assert result.scores["err"]["error"] == "{:bad, <binary>}"
       assert result.scores["nan"]["error"] =~ "not a number: <binary>"

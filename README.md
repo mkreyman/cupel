@@ -99,9 +99,13 @@ than run into PCRE's backtracking limit; a custom redactor must bound its own wo
 `Mask` and `HashContent` cover a span's input, output, attributes and error text;
 `DropKeys` removes map entries from input, output and attributes (also inside strings that
 hold a JSON object or array, such as tool-call arguments), and does not touch error
-text. A failed span's error text and stack trace never quote the call's arguments or the
-value a match failed on (frames show arity, a `MatchError` the term's shape), but an
-exception's own message is stored as raised, cut to 1 KB. `HashContent` keeps a
+text. For spans Cupel captures itself (`Cupel.trace/3`, `Cupel.span/3`, eval tasks and
+scorers), the error text and stack trace never quote the call's arguments or the value it
+failed on: frames show arity, and Elixir's own exceptions show the shape of the term they
+carry. Only a message your own code wrote (`raise "..."`, your exception's `message/1`) is
+stored as raised, cut to 1 KB. A span that comes in through
+`Cupel.OpenTelemetry.Exporter` stores the OTel status message as your instrumentation set
+it: `Mask` or `HashContent` cover that text, `DropKeys` does not. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,
 finish reason, request ids) readable. The same redactors run over the examples you add
 with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and
