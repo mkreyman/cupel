@@ -149,6 +149,22 @@ defmodule Cupel.PhiRedactionTest do
       assert %{buffered: 0} = Writer.stats(writer)
     end
 
+    # Hardening #11 item 1: the issue's probe, end to end.
+    test "a Mask pattern that hits PCRE's match limit drops the span, nothing is stored" do
+      catastrophic = ~r/\d{3}-\d{2}-\d{4}|(a|aa)+b/
+      hostile = String.duplicate("a", 40) <> "! patient ssn #{@ssn}"
+      {inst, writer} = start_instance(redactors: [{Mask, patterns: [catastrophic]}])
+      forward([[:cupel, :writer, :dropped]], inst)
+
+      assert Cupel.trace("t", [instance: inst, input: hostile], fn -> :ok end) == :ok
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :redactor_error, writer: ^writer}}
+
+      assert Writer.flush(writer) == :ok
+      assert Repo.aggregate(Cupel.Span, :count) == 0
+    end
+
     test "the writer's status shows counts, never the buffered spans or the last message" do
       {inst, writer} = start_instance([])
       Cupel.trace("t", [instance: inst, input: "secret-#{@ssn}"], fn -> :ok end)

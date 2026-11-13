@@ -306,3 +306,6 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- `Cupel.Redactor.Mask` fails closed when a pattern hits PCRE's match or recursion limit:
+  it raises `Cupel.Redactor.Mask.MatchLimitError`, so the span is dropped as
+  `:redactor_error` instead of stored unmasked (hardening, #11 item 1).
