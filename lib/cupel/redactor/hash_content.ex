@@ -23,7 +23,9 @@ defmodule Cupel.Redactor.HashContent do
       (`"tool_calls"`, `"name"`). Messages inside a wrapper are still recognised, so their
       role stays readable.
 
-  Map keys, numbers, booleans, `nil`, atoms and structs are left as they are. Atom keys
+  Map keys, numbers, booleans, `nil`, atoms and `DateTime`, `NaiveDateTime`, `Date`,
+  `Time` and `Decimal` values are left as they are. Any other struct becomes a plain map
+  (`Map.from_struct/1`) whose strings are hashed like those of a map that is not a message. Atom keys
   (`:role`, `:content`, `:parts`, `:type`) are treated like string keys. Other span fields
   are never touched.
 
@@ -34,6 +36,9 @@ defmodule Cupel.Redactor.HashContent do
   @behaviour Cupel.Redactor
 
   @message_keys ["role", :role, "content", :content, "parts", :parts]
+
+  # Values that hold no text; every other struct is walked like a map.
+  @kept_structs [DateTime, NaiveDateTime, Date, Time, Decimal]
 
   @impl Cupel.Redactor
   @doc "Hashes every string in `:input` and `:output`, under `opts[:salt]` if given."
@@ -50,17 +55,23 @@ defmodule Cupel.Redactor.HashContent do
   # Every string leaf is hashed; a map that looks like a message keeps its role.
   defp walk(text, salt) when is_binary(text), do: hash(text, salt)
   defp walk(list, salt) when is_list(list), do: Enum.map(list, &walk(&1, salt))
-  defp walk(%_{} = struct, _salt), do: struct
+  defp walk(%module{} = value, _salt) when module in @kept_structs, do: value
+
+  # Any other struct could carry text, so it becomes a plain map, hashed like one that is
+  # not a message (its fields are never read as a role).
+  defp walk(%_{} = struct, salt), do: struct |> Map.from_struct() |> walk_values(salt)
 
   defp walk(map, salt) when is_map(map) do
     if Enum.any?(@message_keys, &Map.has_key?(map, &1)) do
       hash_message(map, salt)
     else
-      Map.new(map, fn {key, value} -> {key, walk(value, salt)} end)
+      walk_values(map, salt)
     end
   end
 
   defp walk(value, _salt), do: value
+
+  defp walk_values(map, salt), do: Map.new(map, fn {key, value} -> {key, walk(value, salt)} end)
 
   defp hash_message(message, salt) do
     Map.new(message, fn

@@ -174,6 +174,46 @@ defmodule Cupel.Redactor.HashContentTest do
            ]
   end
 
+  defmodule Note do
+    @moduledoc false
+    defstruct [:text, :role, :tags]
+  end
+
+  # TC-1.4.5 (AC-1.4.7): a struct is no hiding place for text; time and money values stay
+  test "hashes the strings inside a struct and keeps time and decimal values" do
+    at = ~U[2026-01-01 00:00:00Z]
+
+    kept = [
+      at,
+      ~N[2026-01-01 00:00:00],
+      ~D[2026-01-01],
+      ~T[12:00:00],
+      Decimal.new("1.50")
+    ]
+
+    span =
+      span(%{
+        input: [%Note{text: "patient Jane", role: "user", tags: ["a", 1]} | kept],
+        output: %{"note" => %Note{text: "x", tags: [%Note{text: "y"}]}, "at" => at}
+      })
+
+    redacted = HashContent.redact(span, [])
+
+    # A struct is hashed like a map that is not a message, even with a :role field.
+    assert redacted.input == [
+             %{text: sha("patient Jane"), role: sha("user"), tags: [sha("a"), 1]} | kept
+           ]
+
+    assert redacted.output == %{
+             "note" => %{
+               text: sha("x"),
+               role: nil,
+               tags: [%{text: sha("y"), role: nil, tags: nil}]
+             },
+             "at" => at
+           }
+  end
+
   test "nil input and output stay nil" do
     span = span(%{input: nil, output: nil})
     assert HashContent.redact(span, []) == span
