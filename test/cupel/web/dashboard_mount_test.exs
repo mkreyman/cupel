@@ -114,8 +114,13 @@ defmodule Cupel.Web.DashboardMountTest do
       conn: conn,
       inst: inst
     } do
+      # capture_log sees every process's log lines, and other async tests log too (the
+      # no-redactor warning), so only lines carrying this process's pid count. The refusals
+      # all happen in this process: the disconnected render redirects before any mount.
+      tag = "pid=#{:erlang.pid_to_list(self())}"
+
       log =
-        capture_log(fn ->
+        capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           for {viewer, callback} <- [
                 {%{"raise" => true}, :user},
                 {%{"can_view" => true, "scopes" => nil}, :scopes},
@@ -142,7 +147,21 @@ defmodule Cupel.Web.DashboardMountTest do
           end
         end)
 
-      assert log == ""
+      assert log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag)) == []
+    end
+
+    test "the log capture sees a line this process logs", %{conn: _conn} do
+      # Guards the filter above: a line logged by this process must be found by it.
+      tag = "pid=#{:erlang.pid_to_list(self())}"
+
+      log =
+        capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          require Logger
+          Logger.error("resolver said something")
+        end)
+
+      assert [line] = log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
+      assert line =~ "resolver said something"
     end
 
     test "the reason is the inspected exception", %{conn: conn, inst: inst} do
