@@ -463,10 +463,16 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       bad = record(name: "bad", attributes: %{"gen_ai.usage.input_tokens" => "many"})
       {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink()})
 
+      # capture_log sees every process's lines, and other async tests log too (the
+      # no-redactor warning), so only lines carrying this process's pid count.
+      tag = "pid=#{:erlang.pid_to_list(self())}"
+
       log =
-        capture_log(fn ->
+        capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           assert Exporter.export(:traces, table([good, bad]), @resource, state) == :ok
         end)
+        |> String.split("\n")
+        |> Enum.filter(&String.contains?(&1, tag))
 
       assert_received {:span, %{name: "good"}}
       refute_received {:span, _}
@@ -476,7 +482,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
 
       assert reason =~ "many"
       refute_received {:internal_error, _, _}
-      assert log == ""
+      assert log == []
     end
 
     test "a sink that raises for one record", %{inst: inst} do

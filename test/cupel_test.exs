@@ -22,41 +22,33 @@ defmodule CupelTest do
   describe "the no-redactor boot warning" do
     # The instance logs from its own supervisor process with `cupel: name` metadata, so the
     # test forwards only that instance's events (other async tests start instances too).
-    # start_supervised!/1 returns after init/1 ran, and the handler sends synchronously, so
-    # every event is already in the mailbox when the start returns.
-    defp boot_logs(opts) do
+    # The forwarded event and start_supervised!/1's reply come from different processes,
+    # and Erlang orders messages only per sender, so the event can arrive after the start
+    # returns: the tests wait for it rather than read the mailbox once.
+    defp boot(opts) do
       LogCapture.forward(opts[:name])
       start_supervised!({Cupel, opts})
-      drain([])
-    end
-
-    defp drain(acc) do
-      receive do
-        {:cupel_log, level, message} -> drain([{level, message} | acc])
-      after
-        0 -> Enum.reverse(acc)
-      end
     end
 
     # TC-1.4.6 (AC-1.4.8)
     test "is logged once, at warning level, when no redactor is configured" do
-      logs = boot_logs(name: unique_name(), repo: Cupel.Test.Repo)
+      boot(name: unique_name(), repo: Cupel.Test.Repo)
 
-      assert logs == [
-               {:warning, "No redactor is configured. Message content is stored as sent."}
-             ]
+      assert_receive {:cupel_log, :warning,
+                      "No redactor is configured. Message content is stored as sent."}
+
+      refute_receive {:cupel_log, _, _}, 100
     end
 
     # TC-1.4.6 (AC-1.4.8)
     test "is not logged when a redactor is configured" do
-      logs =
-        boot_logs(
-          name: unique_name(),
-          repo: Cupel.Test.Repo,
-          redactors: [{Cupel.Redactor.DropKeys, keys: ["x"]}]
-        )
+      boot(
+        name: unique_name(),
+        repo: Cupel.Test.Repo,
+        redactors: [{Cupel.Redactor.DropKeys, keys: ["x"]}]
+      )
 
-      assert logs == []
+      refute_receive {:cupel_log, _, _}, 100
     end
   end
 

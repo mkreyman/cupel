@@ -72,8 +72,8 @@ defmodule Cupel.WriterCostTest do
        name: writer,
        task_supervisor: task_sup,
        insert_fun: insert,
-       send_after: fn _, msg, _ ->
-         send(test, {:scheduled, msg})
+       send_after: fn pid, msg, _ ->
+         send(test, {:timer, pid, msg})
          make_ref()
        end}
     )
@@ -89,10 +89,10 @@ defmodule Cupel.WriterCostTest do
     )
 
     assert_receive {:attempt, [first]}
-    # Fire the retry the writer scheduled once it settled the failure; a bare :retry sent
-    # earlier can land while the attempt is still in flight and be dropped.
-    assert_receive {:scheduled, {:retry, _ref} = retry}
-    send(writer, retry)
+    # Fire the retry the writer itself scheduled after the failed insert, so the retry
+    # never races the writer's handling of that failure.
+    assert_receive {:timer, pid, {:retry, _} = retry}
+    send(pid, retry)
     assert_receive {:attempt, [second]}
     assert Decimal.equal?(first.cost, Decimal.new(1))
     assert first.cost == second.cost
