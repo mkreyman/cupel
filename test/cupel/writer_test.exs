@@ -243,6 +243,8 @@ defmodule Cupel.WriterTest do
 
       Writer.enqueue(span(%{output: "hello"}), server: writer)
       assert_receive {:attempt, [first]}
+      # A :retry that arrives while the insert still runs is ignored.
+      wait_settled(writer)
       send(writer, :retry)
       assert_receive {:attempt, [second]}
       assert first.output == second.output
