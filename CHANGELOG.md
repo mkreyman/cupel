@@ -264,3 +264,35 @@ All notable changes to this project are documented in this file. The format foll
 - Each failed writer insert attempt emits `[:cupel, :writer, :insert_error]` with the
   batch `count`, `duration`, and metadata `name`, `writer`, `reason` (a kind, never the
   error text), `attempt` and `backoff_ms` (gap analysis G6).
+- The MCP endpoint validates `Origin`, as MCP 2025-06-18 requires: a request whose `Origin`
+  host and port are not the request's own (or a `null` or malformed one) gets HTTP 403 with
+  JSON-RPC error -32001 before the resolver is asked; a request without `Origin` passes.
+  An IP host is compared in its canonical form, so `http://[::1]:4000` matches a request
+  to `::1` or `[::1]` on port 4000.
+  `cupel_mcp` takes `allowed_origins:` to trust more browser origins (gap analysis, G7).
+- `query_sql` reads only Cupel's `cupel_*` tables in the instance's prefix: a statement
+  whose plan scans the host's own tables, `pg_catalog` or `information_schema` is refused,
+  as are functions outside `pg_catalog` and, before any query, built-ins that read files,
+  large objects, other sessions or other databases (`pg_read_file`, `pg_ls_dir`, `lo_*`,
+  `dblink*`, `query_to_xml` and the rest listed in the `sql` guide); `search_path` is the
+  prefix alone, without `public` (gap analysis, G8).
+- `Cupel.Store.usage/1` joins each LLM span to its trace root only when grouping by scope
+  or filtering by a scopes list (gap analysis, G9).
+- `DBConnection.EncodeError`, `Ecto.Query.CastError` and `DBConnection.OwnershipError` from
+  a `Cupel.Store`, `Cupel.Datasets` or `Cupel.Evals` call are `{:error, :unavailable}`, never
+  raised (gap analysis, G10).
+- The MCP trace tools read through the instance's `:dashboard_store`, as the dashboard does,
+  and an MCP request's clock is the instance's new `:now` option (default
+  `&DateTime.utc_now/0`) (gap analysis, G11).
+- The OpenTelemetry exporter's default sink bounds the writer by the instance's
+  `max_writer_bytes` as well as its `writer_buffer_size` (gap analysis, G12).
+- An MCP notification asks the resolver first: a refused viewer gets the refusal, not 202
+  (gap analysis, G13).
+- `add_span_to_dataset` with a dataset of another scope than the span answers "That dataset
+  is in another scope than this span, so the span cannot be added to it." instead of the
+  dashboard's "reload the trace" text (gap analysis, G14).
+- Adding a span to a new dataset by name, on the dashboard or over MCP, creates the dataset
+  and copies the span in one transaction, so a span or root pruned meanwhile leaves no
+  empty dataset (gap analysis, G16).
+- `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
+  new is fetched (gap analysis, G17).

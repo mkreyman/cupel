@@ -678,6 +678,108 @@ defmodule Cupel.DatasetsTest do
              Repo.query!("SELECT count(*)::int FROM public.cupel_datasets WHERE name = 'p'")
   end
 
+  # G16: create-or-find a dataset by name and copy the span into it, in one transaction.
+  describe "copy_span_to_named_dataset/5" do
+    # Cupel.Test.Repo, but the first read of a dataset finds nothing: another caller creates
+    # the same name between this caller's read and its insert.
+    defmodule RacedNameRepo do
+      @moduledoc false
+      alias Cupel.Test.Repo
+
+      @spec one(term(), keyword()) :: term()
+      def one(%Ecto.Query{from: %{source: {_, Cupel.Dataset}}} = query, opts) do
+        if Process.get(:raced_name_read),
+          do: Repo.one(query, opts),
+          else: Process.put(:raced_name_read, true) && nil
+      end
+
+      def one(query, opts), do: Repo.one(query, opts)
+      @spec all(term(), keyword()) :: term()
+      def all(query, opts), do: Repo.all(query, opts)
+      @spec insert(term(), keyword()) :: term()
+      def insert(changeset, opts), do: Repo.insert(changeset, opts)
+      @spec insert_all(term(), list(), keyword()) :: term()
+      def insert_all(schema, rows, opts), do: Repo.insert_all(schema, rows, opts)
+      @spec transaction(term(), keyword()) :: term()
+      def transaction(fun, opts), do: Repo.transaction(fun, opts)
+      @spec rollback(term()) :: no_return()
+      def rollback(value), do: Repo.rollback(value)
+    end
+
+    test "creates the dataset, then finds it by name; nil is one scope", %{cfg: cfg} do
+      [span] = store!([span(scope: "t1")], cfg)
+      [plain] = store!([span(scope: nil)], cfg)
+
+      assert {:ok, %Dataset{id: id, scope: "t1"}, %Example{id: ex}, :created} =
+               Datasets.copy_span_to_named_dataset("t1", "n", span.trace_id, span.span_id,
+                 config: cfg
+               )
+
+      assert {:ok, %Dataset{id: ^id}, %Example{id: ^ex}, :existing} =
+               Datasets.copy_span_to_named_dataset("t1", "n", span.trace_id, span.span_id,
+                 config: cfg
+               )
+
+      for outcome <- [:created, :existing] do
+        assert {:ok, %Dataset{scope: nil}, _, ^outcome} =
+                 Datasets.copy_span_to_named_dataset(nil, "n", plain.trace_id, plain.span_id,
+                   config: cfg
+                 )
+      end
+
+      assert {:ok, 2} = Datasets.count_datasets(config: cfg)
+    end
+
+    test "a name a racing caller created first is that dataset", %{cfg: cfg} do
+      [span] = store!([span(scope: "t1")], cfg)
+      raced = create!([scope: "t1", name: "raced"], cfg)
+
+      assert {:ok, %Dataset{id: id}, _, :created} =
+               Datasets.copy_span_to_named_dataset("t1", "raced", span.trace_id, span.span_id,
+                 config: config(repo: RacedNameRepo)
+               )
+
+      assert id == raced.id
+      assert Process.get(:raced_name_read)
+      assert {:ok, 1} = Datasets.count_datasets(config: cfg)
+    end
+
+    test "a failed copy rolls back the new dataset; a bad name or scope writes nothing",
+         %{cfg: cfg} do
+      [span] = store!([span(scope: "t1")], cfg)
+
+      assert {:error, :scope_mismatch} =
+               Datasets.copy_span_to_named_dataset("t2", "n", span.trace_id, span.span_id,
+                 config: cfg
+               )
+
+      assert {:error, :span_not_found} =
+               Datasets.copy_span_to_named_dataset("t1", "n", span.trace_id, "nope", config: cfg)
+
+      assert {:error, :span_not_found} =
+               Datasets.copy_span_to_named_dataset("t1", "n", span.trace_id, nil, config: cfg)
+
+      assert {:error, %Ecto.Changeset{}} =
+               Datasets.copy_span_to_named_dataset("t1", "", span.trace_id, span.span_id,
+                 config: cfg
+               )
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Datasets.copy_span_to_named_dataset("t1", "n", span.trace_id, span.span_id,
+                 config: cfg,
+                 scopes: ["t2"]
+               )
+
+      assert changeset.errors[:scope]
+      assert {:ok, 0} = Datasets.count_datasets(config: cfg)
+
+      down = config(repo: Cupel.Test.FailingRepo)
+
+      assert {:error, :unavailable} =
+               Datasets.copy_span_to_named_dataset("t1", "n", "t", "s", config: down)
+    end
+  end
+
   describe "Cupel.Example.unwrap/1" do
     test "returns the wrapped value, or the map itself" do
       assert Example.unwrap(%{"value" => [1, 2]}) == [1, 2]

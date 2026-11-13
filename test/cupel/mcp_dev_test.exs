@@ -245,6 +245,145 @@ defmodule Cupel.MCPDevTest do
     end
   end
 
+  # G8: query_sql reads Cupel's tables only, not the host's tables, the catalogs, the
+  # server's files or other databases.
+  describe "what query_sql may read" do
+    setup do
+      store!(trace(spans: 1))
+      :ok
+    end
+
+    test "a relation outside Cupel's tables is refused, naming it", %{conn: conn} do
+      schema = "host_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{schema}"))
+      Repo.query!(~s[CREATE TABLE "#{schema}".secrets (v text)])
+      Repo.query!(~s[INSERT INTO "#{schema}".secrets VALUES ('patient Jane Doe')])
+      # The default prefix is public, where a host keeps its own tables beside Cupel's.
+      Repo.query!("CREATE TABLE public.host_patients_#{schema} (v text)")
+
+      for {sql, relation} <- [
+            {~s(select * from "#{schema}".secrets), "#{schema}.secrets"},
+            {"select * from host_patients_#{schema}", "public.host_patients_#{schema}"},
+            {"select * from pg_catalog.pg_class", "pg_catalog.pg_class"},
+            {"select relname from pg_class", "pg_catalog.pg_class"},
+            {"select * from information_schema.tables", "pg_catalog."},
+            {"select * from pg_stat_activity", "pg_catalog."},
+            {~s[select s.span_id from cupel_spans s join "#{schema}".secrets x on true],
+             "#{schema}.secrets"}
+          ] do
+        assert {true, message} = sql(conn, sql), "expected a refusal: #{sql}"
+        assert message =~ "query_sql reads only Cupel's tables (cupel_*) in schema public"
+        assert message =~ relation, "#{sql}: #{message}"
+      end
+    end
+
+    test "a non-public prefix refuses public, even Cupel's tables there", %{conn: conn} do
+      prefix = "cupel_r_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE TABLE "#{prefix}".cupel_spans (LIKE public.cupel_spans INCLUDING ALL)]
+      )
+
+      assert {false, %{"rows" => [[0]]}} =
+               sql(conn, "select count(*) from cupel_spans", %{}, %{prefix: prefix})
+
+      assert {true, message} =
+               sql(conn, "select count(*) from public.cupel_spans", %{}, %{prefix: prefix})
+
+      assert message =~ "in schema #{prefix}"
+      assert message =~ "public.cupel_spans"
+
+      # search_path is the prefix alone (no public), so the unqualified name is the prefix's.
+      assert {false, %{"rows" => [[path]]}} =
+               sql(conn, "select current_setting('search_path')", %{}, %{prefix: prefix})
+
+      refute path =~ "public"
+    end
+
+    test "functions that read files, large objects or other databases are refused first",
+         %{conn: conn} do
+      # FailingRepo raises on any call, so the refusal proves no query ran.
+      failing = %{repo: Cupel.Test.FailingRepo}
+
+      for {sql, function} <- [
+            {"select pg_read_file('/etc/hostname')", "pg_read_file"},
+            {"select pg_read_binary_file('/etc/hostname')", "pg_read_binary_file"},
+            {"select * from pg_ls_dir('.')", "pg_ls_dir"},
+            {"select pg_ls_waldir()", "pg_ls_waldir"},
+            {"select pg_stat_file('/etc/hostname')", "pg_stat_file"},
+            {"select PG_CATALOG.PG_READ_FILE('/etc/hostname')", "pg_read_file"},
+            {~s[select "pg_read_file"('/etc/hostname')], "pg_read_file"},
+            {"select pg_read_file /* c */ ('/etc/hostname')", "pg_read_file"},
+            {"select lo_import('/etc/hostname')", "lo_import"},
+            {"select lo_get(1)", "lo_get"},
+            {"select dblink('dbname=x', 'select 1')", "dblink"},
+            {"select query_to_xml('select 1', true, true, '')", "query_to_xml"},
+            {"select table_to_xml('cupel_spans', true, true, '')", "table_to_xml"},
+            {"select pg_stat_get_activity(null)", "pg_stat_get_activity"}
+          ] do
+        assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"
+        assert message == "query_sql does not allow the function #{function}.", sql
+      end
+
+      assert {true, message} = sql(conn, ~s[select U&"\\0070g_read_file"('x')], %{}, failing)
+      assert message =~ ~s(U&"...")
+
+      # Inside a string or a comment the name is text, not a call.
+      assert {false, %{"rows" => [["pg_read_file('/etc/passwd')"]]}} =
+               sql(conn, "select 'pg_read_file(''/etc/passwd'')' -- lo_import(1)")
+    end
+
+    test "a function outside the built-in pg_catalog ones is refused", %{conn: conn} do
+      schema = "host_fn_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{schema}"))
+
+      Repo.query!(
+        ~s[CREATE FUNCTION "#{schema}".host_secret() RETURNS text LANGUAGE plpgsql ] <>
+          ~s[AS $$ BEGIN RETURN 'secret'; END $$]
+      )
+
+      Repo.query!(
+        "CREATE FUNCTION public.host_fn_#{schema}() RETURNS text LANGUAGE plpgsql " <>
+          "AS $$ BEGIN RETURN 'secret'; END $$"
+      )
+
+      for sql <- [~s[select "#{schema}".host_secret()], "select host_fn_#{schema}()"] do
+        assert {true, message} = sql(conn, sql), "expected a refusal: #{sql}"
+        assert message =~ "query_sql calls only PostgreSQL's built-in functions"
+      end
+    end
+
+    test "Cupel's tables with built-in functions, joins and CTEs are allowed", %{conn: conn} do
+      assert {false, %{"rows" => [[1, 3]]}} =
+               sql(
+                 conn,
+                 "with s as (select count(*)::int as n from cupel_spans s " <>
+                   "left join cupel_datasets d on d.scope = s.scope) " <>
+                   "select s.n, (select max(g) from generate_series(1, 3) g) from s"
+               )
+
+      assert {false, %{"rows" => [[_]]}} =
+               sql(conn, "select coalesce(max(started_at), now()) from public.cupel_spans")
+    end
+
+    test "the sql guide names every refused function" do
+      guide = File.read!(Application.app_dir(:cupel, "priv/cupel/guides/sql.md"))
+      {exact, prefixes} = Dev.denied()
+
+      for name <- exact ++ prefixes do
+        assert guide =~ "`#{name}`", "the sql guide does not name #{name}"
+      end
+    end
+
+    test "EXPLAIN and SHOW are refused: the statement runs as a subquery", %{conn: conn} do
+      for sql <- ["explain select 1", "show search_path"] do
+        assert {true, message} = sql(conn, sql)
+        assert message =~ "syntax error"
+      end
+    end
+  end
+
   describe "the statement splitter" do
     test "a ; inside quotes or comments is not a second statement" do
       for sql <- [

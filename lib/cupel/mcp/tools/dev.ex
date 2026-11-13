@@ -107,16 +107,89 @@ defmodule Cupel.MCP.Tools.Dev do
   @doc false
   @spec query_sql(map(), Tools.context()) :: {:ok, map()} | {:tool_error, String.t()}
   def query_sql(%{"sql" => sql, "limit" => limit}, %{config: config}) do
-    case statement(sql) do
-      {:ok, body} ->
-        if String.trim(body) == "", do: {:tool_error, @empty}, else: run(body, limit, config)
-
-      :many ->
-        {:tool_error, @one_statement}
+    with {:ok, body} <- one_statement(sql),
+         {:ok, calls} <- allowed_text(body) do
+      run(body, calls, limit, config)
     end
   end
 
-  defp run(body, limit, config) do
+  defp one_statement(sql) do
+    case statement(sql) do
+      {:ok, body} -> if String.trim(body) == "", do: {:tool_error, @empty}, else: {:ok, body}
+      :many -> {:tool_error, @one_statement}
+    end
+  end
+
+  # G8: what query_sql may read. DESIGN says "read-only SQL over Cupel's tables", and the
+  # READ ONLY transaction alone stops writes, not reads: without these checks a dev mount
+  # read the host's own tables (in the default prefix, public, beside Cupel's), the
+  # catalogs, and the server's files (pg_read_file, as the superuser a dev database often
+  # runs as). Three checks, each refusing with a tool error that names what it refused:
+  #
+  #   1. before any query, on the text outside strings and comments: no function from
+  #      @denied (by name, quoted or not, schema-qualified or not) and no U&"..." identifier
+  #      (its escapes could spell a denied name);
+  #   2. every name called as a function resolves only to a built-in in pg_catalog (no
+  #      host function, whose body could read anything);
+  #   3. EXPLAIN (VERBOSE) of the statement reads only relations named cupel_* in the
+  #      instance's prefix: the plan names each relation it scans with its schema, after
+  #      views are expanded, so pg_catalog, information_schema (views over pg_catalog) and
+  #      the host's tables are all refused however the statement spells them.
+  #
+  # The search_path is the prefix alone (pg_catalog stays implicitly first), so an
+  # unqualified name finds Cupel's table or nothing outside the prefix.
+  @denied_exact ~w(copy loread lowrite pg_stat_file pg_stat_get_activity)
+  @denied_prefixes ~w(pg_read_ pg_ls_ pg_file_ pg_logdir_ pg_logical_ lo_ dblink
+                      query_to_xml cursor_to_xml table_to_xml schema_to_xml database_to_xml)
+
+  @doc false
+  # The functions query_sql refuses by name, for the guide and the story.
+  @spec denied() :: {[String.t()], [String.t()]}
+  def denied, do: {@denied_exact, @denied_prefixes}
+
+  defp allowed_text(body) do
+    masked = mask(body)
+
+    cond do
+      Regex.match?(~r/u&"/i, masked) ->
+        {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
+
+      name = Enum.find(identifiers(masked), &denied?/1) ->
+        {:tool_error, "query_sql does not allow the function #{name}."}
+
+      true ->
+        {:ok, calls(masked)}
+    end
+  end
+
+  defp denied?(name),
+    do: name in @denied_exact or String.starts_with?(name, @denied_prefixes)
+
+  @identifier ~r/"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*)/u
+
+  # Every identifier of the masked text: a quoted one as written ("" is one "), an unquoted
+  # one lower-cased, as Postgres folds it.
+  defp identifiers(masked) do
+    @identifier
+    |> Regex.scan(masked, capture: :all_but_first)
+    |> Enum.map(&identifier/1)
+  end
+
+  defp identifier([quoted]), do: String.replace(quoted, ~s(""), ~s("))
+  defp identifier(["", plain]), do: String.downcase(plain)
+
+  # The names written before a "(": function calls, and also keywords and type names
+  # (count, in, numeric), which match no function outside pg_catalog.
+  @call ~r/(?:"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))\s*\(/u
+
+  defp calls(masked) do
+    @call
+    |> Regex.scan(masked, capture: :all_but_first)
+    |> Enum.map(&identifier/1)
+    |> Enum.uniq()
+  end
+
+  defp run(body, calls, limit, config) do
     %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
     wrapped = "SELECT * FROM (\n" <> body <> "\n) AS cupel_q LIMIT #{limit + 1}"
@@ -129,13 +202,13 @@ defmodule Cupel.MCP.Tools.Dev do
             repo.query!("SET LOCAL statement_timeout = #{ms}", [], timeout: ms, log: false)
 
             repo.query!(
-              "SET LOCAL search_path TO #{Cupel.Migration.quote_ident(prefix)}, public",
+              "SET LOCAL search_path TO #{Cupel.Migration.quote_ident(prefix)}",
               [],
               timeout: ms,
               log: false
             )
 
-            repo.rollback(select(repo, wrapped, ms))
+            repo.rollback(checked_select(repo, wrapped, calls, prefix, ms))
           end,
           timeout: ms + 2_000
         )
@@ -144,9 +217,70 @@ defmodule Cupel.MCP.Tools.Dev do
     case result do
       {:error, {:rows, %{columns: columns, rows: rows}}} -> {:ok, payload(columns, rows, limit)}
       {:error, {:postgres, message}} -> {:tool_error, message}
+      {:error, {:refused, message}} -> {:tool_error, message}
       error -> Tools.store_error(error, :no_range)
     end
   end
+
+  defp checked_select(repo, wrapped, calls, prefix, ms) do
+    with :ok <- built_in_functions(repo, calls, ms),
+         :ok <- cupel_relations(repo, wrapped, prefix, ms) do
+      select(repo, wrapped, ms)
+    end
+  end
+
+  @foreign_functions """
+  SELECT DISTINCT n.nspname, p.proname
+  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  WHERE p.proname = ANY($1) AND n.nspname <> 'pg_catalog'
+  ORDER BY 1, 2
+  """
+
+  defp built_in_functions(_repo, [], _ms), do: :ok
+
+  defp built_in_functions(repo, calls, ms) do
+    case repo.query!(@foreign_functions, [calls], timeout: ms, log: false).rows do
+      [] ->
+        :ok
+
+      [[schema, name] | _] ->
+        {:refused,
+         "query_sql calls only PostgreSQL's built-in functions (pg_catalog); " <>
+           "#{schema}.#{name} is not one."}
+    end
+  end
+
+  defp cupel_relations(repo, wrapped, prefix, ms) do
+    case select(repo, "EXPLAIN (VERBOSE, FORMAT JSON) " <> wrapped, ms) do
+      {:rows, %{rows: [[plan]]}} ->
+        case Enum.find(relations(plan_json(plan)), &(not cupel_table?(&1, prefix))) do
+          nil ->
+            :ok
+
+          {schema, name} ->
+            {:refused,
+             "query_sql reads only Cupel's tables (cupel_*) in schema #{prefix}; " <>
+               "this statement reads #{schema}.#{name}."}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp plan_json(plan) when is_binary(plan), do: Jason.decode!(plan)
+  defp plan_json(plan), do: plan
+
+  defp cupel_table?({schema, name}, prefix),
+    do: schema == prefix and String.starts_with?(name, "cupel_")
+
+  # Every {schema, relation} a plan scans, at any depth.
+  defp relations(%{"Relation Name" => name} = node),
+    do: [{Map.get(node, "Schema"), name} | node |> Map.values() |> Enum.flat_map(&relations/1)]
+
+  defp relations(node) when is_map(node), do: node |> Map.values() |> Enum.flat_map(&relations/1)
+  defp relations(list) when is_list(list), do: Enum.flat_map(list, &relations/1)
+  defp relations(_value), do: []
 
   # A Postgres error in the statement (a write in a read-only transaction, an unknown
   # column) is the agent's to read; a cancelled statement or a lost connection is raised,
@@ -299,6 +433,59 @@ defmodule Cupel.MCP.Tools.Dev do
   defp skip_escaped(<<"''", rest::binary>>, count), do: skip_escaped(rest, count + 2)
   defp skip_escaped(<<"'", _::binary>>, count), do: count + 1
   defp skip_escaped(<<_, rest::binary>>, count), do: skip_escaped(rest, count + 1)
+
+  @doc false
+  # `sql` with every string literal, dollar-quoted body and comment replaced by one space,
+  # so what is left is code: keywords, identifiers ("quoted" ones kept as written),
+  # operators and numbers. Uses the splitter's rules for where each one ends; an
+  # unterminated one runs to the end of the text.
+  @spec mask(String.t()) :: String.t()
+  def mask(sql), do: mask(sql, nil, [])
+
+  defp mask(<<>>, _prev, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+  defp mask(<<"--", rest::binary>>, _prev, acc), do: masked(rest, skip_line(rest), acc)
+  defp mask(<<"/*", rest::binary>>, _prev, acc), do: masked(rest, skip_block(rest, 1, 0), acc)
+
+  defp mask(<<e, "'", rest::binary>>, prev, acc) when e in [?E, ?e] do
+    if identifier_char?(prev) or prev == ?.,
+      do: masked(rest, skip_to(rest, "'"), [e | acc]),
+      else: masked(rest, skip_escaped(rest, 0), acc)
+  end
+
+  defp mask(<<"'", rest::binary>>, _prev, acc), do: masked(rest, skip_to(rest, "'"), acc)
+
+  defp mask(<<"\"", rest::binary>>, _prev, acc) do
+    case skip_to(rest, "\"") do
+      nil ->
+        mask(<<>>, nil, [rest, ?" | acc])
+
+      n ->
+        <<quoted::binary-size(^n), after_quote::binary>> = rest
+        mask(after_quote, ?", [quoted, ?" | acc])
+    end
+  end
+
+  defp mask(<<"$", _::binary>> = rest, prev, acc) do
+    case dollar_tag(rest, prev) do
+      nil ->
+        <<_, after_dollar::binary>> = rest
+        mask(after_dollar, ?$, [?$ | acc])
+
+      tag ->
+        size = byte_size(tag)
+        <<_::binary-size(^size), body::binary>> = rest
+        masked(body, skip_to(body, tag), acc)
+    end
+  end
+
+  defp mask(<<char, rest::binary>>, _prev, acc), do: mask(rest, char, [char | acc])
+
+  defp masked(_rest, nil, acc), do: mask(<<>>, nil, [?\s | acc])
+
+  defp masked(rest, skipped, acc) do
+    <<_::binary-size(^skipped), after_skip::binary>> = rest
+    mask(after_skip, nil, [?\s | acc])
+  end
 
   # $tag$ or $$ opens a dollar quote, unless the $ continues an identifier (foo$bar) or is
   # a parameter ($1).

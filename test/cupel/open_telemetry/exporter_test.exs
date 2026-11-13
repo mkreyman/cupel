@@ -121,6 +121,37 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
 
       assert_received {:dropped, :overloaded}
     end
+
+    # G12: the default sink passes the instance's max_writer_bytes as well, as Cupel's own
+    # enqueue path does, so the writer's memory bound is the instance's, not 256 MiB.
+    test "the default sink bounds the writer's memory by the instance's max_writer_bytes" do
+      inst = Cupel.DataCase.unique_name()
+
+      # One byte: any running writer is over it, so the first span drops.
+      capture_log(fn ->
+        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: 1})
+      end)
+
+      Cupel.Fixtures.await_work_tree(inst)
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach(
+        {__MODULE__, ref},
+        [:cupel, :writer, :dropped],
+        fn _, _, %{name: name, reason: reason}, _ ->
+          if name == inst, do: send(test_pid, {:dropped, reason})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      {:ok, state} = Exporter.init(%{instance: inst})
+      state.sink.(Cupel.Fixtures.span(%{}))
+
+      assert_received {:dropped, :overloaded}
+    end
   end
 
   # TC-1.7.3

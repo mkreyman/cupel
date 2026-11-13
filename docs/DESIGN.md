@@ -82,6 +82,7 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 | `ecto_sql` | required | 3.14.0 | 2026-05-19 | 5.8M | the store |
 | `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
 | `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
+| `plug` | required | 1.20.3 | 2026-07-09 | 0.75M in 7 days | the MCP endpoint (`Cupel.MCP.Plug`) calls Plug directly; `phoenix` already depends on it, so declaring it fetches no new code |
 | `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
 | `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Cupel calls it directly |
 | `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Cupel's own events |

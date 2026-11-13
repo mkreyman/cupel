@@ -42,6 +42,13 @@ defmodule Cupel.MCPTest do
     end
   end
 
+  defmodule DownUsageStore do
+    @moduledoc false
+    # A dashboard store whose usage/1 is down (G11).
+    @spec usage(keyword()) :: {:error, :unavailable}
+    def usage(_opts), do: {:error, :unavailable}
+  end
+
   defp rpc(conn, method, params \\ nil, id \\ 1) do
     message =
       %{"jsonrpc" => "2.0", "method" => method}
@@ -724,5 +731,240 @@ defmodule Cupel.MCPTest do
     |> json_response(403)
 
     assert_receive {:mcp_call, %{result_bytes: 0}, %{tool: "search_traces", outcome: :refused}}
+  end
+
+  # G7: MCP 2025-06-18 Streamable HTTP, servers MUST validate Origin (DNS rebinding). The
+  # test endpoint answers at http://www.example.com (port 80).
+  describe "Origin validation" do
+    @cross_origin "Cross-origin request refused: the Origin header does not match this server."
+
+    defp with_origin(conn, origin), do: put_req_header(conn, "origin", origin)
+
+    test "a foreign Origin is refused with 403 and -32001 before any tool runs", %{conn: conn} do
+      name = unique_name()
+      forward_calls(name)
+
+      for origin <- [
+            "http://evil.example",
+            "http://www.example.com:4000",
+            "https://www.example.com",
+            "null",
+            "not a url"
+          ] do
+        assert %{"id" => nil, "error" => %{"code" => -32_001, "message" => @cross_origin}} =
+                 conn
+                 |> viewer(@allowed, %{name: name})
+                 |> with_origin(origin)
+                 |> rpc("tools/call", %{"name" => "search_traces", "arguments" => %{}})
+                 |> json_response(403),
+               "expected #{inspect(origin)} to be refused"
+      end
+
+      # Refused before the body is read: no tools/call ran, refused or otherwise.
+      refute_received {:mcp_call, _, _}
+
+      # A GET and a notification are refused the same way.
+      assert conn
+             |> viewer()
+             |> with_origin("http://evil.example")
+             |> get("/mcp")
+             |> Map.get(:status) ==
+               403
+
+      assert %{"error" => %{"code" => -32_001}} =
+               conn
+               |> viewer()
+               |> with_origin("http://evil.example")
+               |> rpc("notifications/initialized", nil, nil)
+               |> json_response(403)
+    end
+
+    test "the request's own origin and an absent Origin pass", %{conn: conn} do
+      for origin <- ["http://www.example.com", "http://WWW.example.com:80"] do
+        assert %{"id" => 1, "result" => %{}} =
+                 conn |> viewer() |> with_origin(origin) |> rpc("ping") |> json_response(200)
+      end
+
+      assert %{"id" => 1, "result" => %{}} = conn |> viewer() |> rpc("ping") |> json_response(200)
+    end
+
+    # An IPv6 host: URI drops the brackets from the Origin, while a server may report the
+    # request's host as "::1" or "[::1]", in any case or spelling of the same address.
+    test "an IPv6 Origin matches the request's IPv6 host and port only", %{conn: conn} do
+      access =
+        Cupel.Router.__mcp_options__(
+          [allow_dev: true, config: {Cupel.Test.DashboardConfig, :build, []}],
+          :dev,
+          "/mcp"
+        )
+
+      ping = %{"jsonrpc" => "2.0", "id" => 1, "method" => "ping"}
+
+      call = fn host, origin ->
+        conn
+        |> Map.merge(%{host: host, port: 4000, method: "POST", body_params: ping})
+        |> with_origin(origin)
+        |> MCPPlug.call(access)
+      end
+
+      for host <- ["::1", "[::1]", "[0:0:0:0:0:0:0:1]"],
+          origin <- ["http://[::1]:4000", "http://[0:0::1]:4000"] do
+        assert call.(host, origin).status == 200, "#{origin} against host #{host}"
+      end
+
+      assert call.("[FE80::1]", "http://[fe80::1]:4000").status == 200
+
+      for {host, origin} <- [
+            {"::1", "http://[::2]:4000"},
+            {"::1", "http://[::1]:4001"},
+            {"[::1]", "http://localhost:4000"},
+            {"::1", "http://[::1"}
+          ] do
+        resp = call.(host, origin)
+        assert resp.status == 403, "#{origin} against host #{host}"
+        assert %{"error" => %{"code" => -32_001}} = Jason.decode!(resp.resp_body)
+      end
+
+      # Through the router: the test adapter takes the host from an absolute URL.
+      assert %{"result" => %{}} =
+               conn
+               |> viewer()
+               |> with_origin("http://[::1]:4000")
+               |> put_req_header("content-type", "application/json")
+               |> post("http://[::1]:4000/mcp", Jason.encode!(ping))
+               |> json_response(200)
+    end
+
+    test ":allowed_origins widens the check to the listed origins only", %{conn: conn} do
+      ping = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => "ping"})
+
+      for origin <- [
+            "https://agent.example",
+            "https://agent.example:443",
+            "http://www.example.com"
+          ] do
+        assert %{"result" => %{}} =
+                 conn
+                 |> viewer()
+                 |> with_origin(origin)
+                 |> raw(ping, "/mcp-origins")
+                 |> json_response(200)
+      end
+
+      for origin <- [
+            "http://agent.example",
+            "https://agent.example:8443",
+            "https://other.example"
+          ] do
+        assert %{"error" => %{"code" => -32_001}} =
+                 conn
+                 |> viewer()
+                 |> with_origin(origin)
+                 |> raw(ping, "/mcp-origins")
+                 |> json_response(403)
+      end
+    end
+
+    test "cupel_mcp refuses a bad :allowed_origins at compile time" do
+      for bad <- ["https://a.example", [:atom], ["no-scheme.example"], ["https://a.example/path"]] do
+        assert_raise ArgumentError, ~r/:allowed_origins/, fn ->
+          Cupel.Router.__mcp_options__([allowed_origins: bad], :test, "/mcp")
+        end
+      end
+
+      access =
+        Cupel.Router.__mcp_options__(
+          [allowed_origins: ["HTTPS://Agent.Example", "http://localhost:3000"]],
+          :test,
+          "/mcp"
+        )
+
+      assert access.allowed_origins == [
+               {"https", "agent.example", 443},
+               {"http", "localhost", 3000}
+             ]
+    end
+  end
+
+  # G11: the trace tools read through the instance's :dashboard_store, as the dashboard
+  # does, and the request clock is the instance's :now.
+  describe "the store and the clock" do
+    test "the trace tools call the configured dashboard_store", %{conn: conn} do
+      scripted = viewer(conn, @allowed, %{dashboard_store: Cupel.Test.ScriptedStore})
+      down = Load.unavailable_message()
+      timeout = Load.timeout_no_range_message()
+
+      assert {true, ^down} = call_tool(scripted, "search_traces", %{"model" => "__down__"})
+      assert {true, ^timeout} = call_tool(scripted, "get_trace", %{"trace_id" => "__timeout__"})
+
+      assert {true, ^down} =
+               call_tool(
+                 viewer(conn, @allowed, %{dashboard_store: DownUsageStore}),
+                 "usage_summary",
+                 %{}
+               )
+    end
+
+    test "since counts back from the instance's :now", %{conn: conn} do
+      store!(llm_trace(%{started_at: ~U[2020-01-01 00:00:00.000000Z]}, %{model: "m"}))
+      then = fn -> ~U[2020-01-01 00:30:00Z] end
+
+      assert {false, %{"total" => 0}} =
+               conn |> viewer() |> call_tool("search_traces", %{"since" => "1h"})
+
+      assert {false, %{"total" => 1}} =
+               conn
+               |> viewer(@allowed, %{now: then})
+               |> call_tool("search_traces", %{"since" => "1h"})
+
+      assert {false, %{"rows" => [%{"calls" => 1}]}} =
+               conn
+               |> viewer(@allowed, %{now: then})
+               |> call_tool("usage_summary", %{"since" => "1h"})
+    end
+  end
+
+  # G13: AC-1.19.3, every request runs the resolver, a notification included.
+  describe "a notification" do
+    test "from a refused viewer is refused, not accepted", %{conn: conn} do
+      assert %{"error" => %{"code" => -32_001}} =
+               conn
+               |> viewer(%{"can_view" => false})
+               |> rpc("notifications/initialized", nil, nil)
+               |> json_response(403)
+
+      assert %{"error" => %{"code" => -32_001}} =
+               conn
+               |> viewer()
+               |> raw(Jason.encode!(%{"jsonrpc" => "2.0", "method" => "x"}), "/mcp-locked")
+               |> json_response(403)
+
+      resp = conn |> viewer() |> rpc("notifications/initialized", nil, nil)
+      assert resp.status == 202
+    end
+
+    test "asks the resolver", %{conn: conn} do
+      name = unique_name()
+      test = self()
+      id = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        id,
+        [:cupel, :resolver, :error],
+        fn _, _, metadata, _ ->
+          if metadata.name == name, do: send(test, :resolver_asked)
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      conn
+      |> viewer(%{"raise" => true}, %{name: name})
+      |> rpc("notifications/initialized", nil, nil)
+      |> json_response(403)
+
+      assert_receive :resolver_asked
+    end
   end
 end

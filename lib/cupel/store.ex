@@ -264,19 +264,17 @@ defmodule Cupel.Store do
   def usage(opts \\ []) do
     with {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
-      group = usage_group(Keyword.get(opts, :group_by, :model))
+      group_by = Keyword.get(opts, :group_by, :model)
+      group = usage_group(group_by)
 
+      # The join comes first: the :scope group and the scopes filter name its binding.
       query =
-        from(s in Span,
-          as: :span,
-          left_lateral_join: r in subquery(root_scope()),
-          as: :root,
-          on: true,
-          where: s.kind == ^:llm,
-          group_by: ^[group],
-          order_by: [desc_nulls_last: sum(s.cost), desc: count(s.id)],
-          limit: @usage_groups
-        )
+        from(s in Span, as: :span)
+        |> join_root(group_by == :scope or scopes != :all)
+        |> where([span: s], s.kind == ^:llm)
+        |> group_by(^[group])
+        |> order_by([span: s], desc_nulls_last: sum(s.cost), desc: count(s.id))
+        |> limit(@usage_groups)
         |> select(^usage_select(group))
         |> filter_span_from(opts[:from])
         |> restrict_effective(scopes)
@@ -306,6 +304,14 @@ defmodule Cupel.Store do
           )
         )
     }
+  end
+
+  # The trace root's scope, a lateral lookup per span, is joined only when the effective
+  # scope is read: grouped by it, or filtered by a scopes list (G9).
+  defp join_root(query, false), do: query
+
+  defp join_root(query, true) do
+    join(query, :left_lateral, [span: s], r in subquery(root_scope()), as: :root, on: true)
   end
 
   defp usage_group(:name), do: dynamic([span: s], s.name)
@@ -531,7 +537,10 @@ defmodule Cupel.Store do
   # code :query_canceled (a statement_timeout gives the same code); on an owned (sandbox)
   # connection it sees a ConnectionError saying the client "timed out because it ...
   # checked out the connection". Every other connection or Postgres error is :unavailable,
-  # and so is a repo that is not started.
+  # and so is a repo that is not started. A value the driver cannot encode
+  # (DBConnection.EncodeError), a parameter Ecto cannot cast (Ecto.Query.CastError) and a
+  # sandbox or pool with no connection for this process (DBConnection.OwnershipError) are
+  # :unavailable too (G10), so no public read or write raises on them.
   defp wrap(fun) do
     fun.()
   rescue
@@ -543,6 +552,9 @@ defmodule Cupel.Store do
         %{postgres: %{code: :query_canceled}} -> {:error, :timeout}
         _ -> {:error, :unavailable}
       end
+
+    _ in [DBConnection.EncodeError, Ecto.Query.CastError, DBConnection.OwnershipError] ->
+      {:error, :unavailable}
 
     e in RuntimeError ->
       if String.starts_with?(e.message, "could not lookup Ecto repo"),

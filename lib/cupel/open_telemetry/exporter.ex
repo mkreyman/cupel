@@ -343,16 +343,20 @@ if Code.ensure_loaded?(:otel_exporter) do
       server = Module.concat(instance, "Writer")
 
       fn span_map ->
-        Writer.enqueue(span_map, [instance: instance, server: server] ++ max_queue(instance))
+        Writer.enqueue(span_map, [instance: instance, server: server] ++ bounds(instance))
       end
     end
 
-    # The instance's writer_buffer_size bounds the writer's mailbox too; an instance never
-    # started leaves enqueue's default, and the span drops as :not_running anyway.
-    defp max_queue(instance) do
+    # The instance's bounds, as Cupel's own enqueue path passes them: writer_buffer_size
+    # bounds the writer's mailbox and max_writer_bytes its memory (G12). An instance never
+    # started leaves enqueue's defaults, and the span drops as :not_running anyway.
+    defp bounds(instance) do
       case Config.fetch(instance) do
-        {:ok, %Config{writer_buffer_size: size}} -> [max_queue: size]
-        :error -> []
+        {:ok, %Config{} = config} ->
+          [max_queue: config.writer_buffer_size, max_writer_bytes: config.max_writer_bytes]
+
+        :error ->
+          []
       end
     end
 
