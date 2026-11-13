@@ -462,11 +462,15 @@ All notable changes to this project are documented in this file. The format foll
 - `query_sql` refuses, naming the setting, while `mcp_include_content` is false: its rows are
   span content, which the other tools leave out without it. Every MCP tool error's text is
   cut to `mcp_max_result_bytes`, as results already were (hardening, #11 item 29).
-- `Cupel.Scorers.Judge` takes the judge's last verdict (the last balanced JSON object of
-  its last fenced block, or of the whole answer), so a judge that quotes an output's own
-  `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
+- `Cupel.Scorers.Judge` takes the judge's last verdict, so a judge that quotes an output's
+  own `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
   `{{expected}}` and `{{output}}` now sits between `<input>`, `<expected>`, `<output>`
   tags it cannot close, under a line saying the text inside is data (hardening, #11 item 31).
+- `Cupel.Scorers.Judge` reads the verdict from the end of the answer: the prompt asks the
+  judge to end with the JSON object and write nothing after it, and the verdict is the
+  object that ends the answer (only whitespace and a closing fence may follow), so quoted
+  fences, an odd number of them or an unclosed quote before it cannot steer the parser. An
+  answer with text after its last object is `:unparseable_judgement` (hardening, #12 review 10).
 - `mix cupel.eval` takes `--fail-on-error` (exit 2 when an example of the experiment errored
   or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
   below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
