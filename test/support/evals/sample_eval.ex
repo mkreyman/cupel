@@ -45,6 +45,19 @@ defmodule Cupel.Test.BadScorerEval do
   def task(input), do: {:ok, input}
 end
 
+defmodule Cupel.Test.RaisingScorersEval do
+  @moduledoc false
+  # A Judge entry with a bad option: Judge.new/1 raises when scorers/0 runs (G20).
+  alias Cupel.Scorers.Judge
+
+  use Cupel.Eval,
+    dataset: "sample-eval",
+    scorers: [Judge.new(judge_fn: fn _prompt -> {:ok, "{}"} end, rubric: 1)]
+
+  @impl Cupel.Eval
+  def task(input), do: {:ok, input}
+end
+
 defmodule Cupel.Test.Shell do
   @moduledoc false
   # A Mix.shell-shaped module that sends each line to the calling process, so a test reads

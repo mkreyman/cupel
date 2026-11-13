@@ -140,7 +140,10 @@ root span is the one with no parent.
 - **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
   buffer, which is bounded. Dashboard queries are paginated and indexed on
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
-  lookups by trace. An eval task gets a per-example timeout
+  lookups by trace, and `(kind, started_at)` the usage screen's LLM spans. The eval tables
+  index every foreign key's lookup: `(dataset_id, id)` on examples, the unique
+  `(dataset_id, name)` on experiments, the unique `(experiment_id, example_id)` and
+  `(example_id)` on results (the cascade when an example is deleted). An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
 - **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
   node. The dashboard reads the database, so any node serves any trace. An experiment

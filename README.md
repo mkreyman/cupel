@@ -73,12 +73,14 @@ end
 ```
 
 ```sh
-mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000]
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME]
 ```
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass
-`--name`) to start a new experiment.
+`--name`) to start a new experiment. `--instance` names the Cupel instance to run against
+(the `name:` it was started with, e.g. `MyApp.Cupel`); without it the instance named
+`Cupel` runs the eval.
 
 ## Connecting a coding agent (MCP)
 

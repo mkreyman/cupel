@@ -81,7 +81,11 @@ defmodule Cupel.Evals do
     * `:config`, `:scopes` - as `Cupel.Datasets`; a dataset outside `:scopes` is
       `{:error, :not_found}`
     * `:page_size` - examples read per query (default 500)
-    * `:now` - a 0-arity clock (default `DateTime.utc_now/0`)
+    * `:now` - a 0-arity clock for the experiment's `started_at` and `finished_at` and
+      each result's `inserted_at` (default `DateTime.utc_now/0`)
+
+  Resuming a finished experiment that still has examples without a result clears its
+  `finished_at` when the run starts, so it reads as running, and sets it again at the end.
 
   Returns `{:error, {:invalid_option, key}}` for a bad option, `{:error, :not_found}` for
   a missing dataset (nothing is written in either case), and `{:error, :timeout}` or
@@ -172,10 +176,11 @@ defmodule Cupel.Evals do
   defp start(dataset, task_fun, run_opts, opts, config) do
     experiment = experiment!(dataset, run_opts, opts, config)
     skipped = stored_count(experiment.id, config)
+    experiment = reopen!(experiment, dataset, opts, config)
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
-      stats = stream(experiment, dataset, task_fun, run_opts, sup, config)
+      stats = stream(experiment, dataset, task_fun, run_opts, sup, opts, config)
       finished = finish!(experiment, opts, config)
       {:ok, %{finished | stats: Map.put(stats, :skipped, skipped)}}
     after
@@ -214,6 +219,26 @@ defmodule Cupel.Evals do
     config.repo.one(query, repo_opts(config))
   end
 
+  # A finished experiment resumed with examples still missing is running again: clear
+  # finished_at so a screen reads Running (not Finished) until finish!/3 sets it at the
+  # end. With nothing missing it stays finished, so a rerun that stores nothing never
+  # flips it.
+  defp reopen!(%Experiment{finished_at: nil} = experiment, _dataset, _opts, _config),
+    do: experiment
+
+  defp reopen!(experiment, dataset, opts, config) do
+    pending = pending_page(experiment.id, dataset.id, 0, 1)
+
+    if config.repo.exists?(pending, repo_opts(config)) do
+      now = now(opts)
+      query = from(x in Experiment, where: x.id == ^experiment.id)
+      config.repo.update_all(query, [set: [finished_at: nil, updated_at: now]], repo_opts(config))
+      %{experiment | finished_at: nil, updated_at: now}
+    else
+      experiment
+    end
+  end
+
   defp finish!(experiment, opts, config) do
     now = now(opts)
     query = from(x in Experiment, where: x.id == ^experiment.id)
@@ -221,7 +246,7 @@ defmodule Cupel.Evals do
     %{experiment | finished_at: now, updated_at: now}
   end
 
-  defp stream(experiment, dataset, task_fun, run_opts, sup, config) do
+  defp stream(experiment, dataset, task_fun, run_opts, sup, opts, config) do
     zero = %{run: 0, errors: 0, timeouts: 0}
 
     examples = pending_examples(experiment.id, dataset.id, run_opts.page_size, config)
@@ -238,7 +263,7 @@ defmodule Cupel.Evals do
     )
     |> Enum.reduce(zero, fn element, stats ->
       outcome = outcome(element, run_opts.timeout)
-      store!(experiment, outcome, config)
+      store!(experiment, outcome, opts, config)
       count(stats, outcome.status)
     end)
   end
@@ -376,7 +401,8 @@ defmodule Cupel.Evals do
 
   # ON CONFLICT (experiment_id, example_id) DO NOTHING: an overlapping run that stored the
   # example first keeps its row. The event is emitted only for a row this run wrote.
-  defp store!(experiment, outcome, config) do
+  # inserted_at reads the run's :now clock, as started_at and finished_at do.
+  defp store!(experiment, outcome, opts, config) do
     row = %{
       experiment_id: experiment.id,
       example_id: outcome.example_id,
@@ -385,7 +411,7 @@ defmodule Cupel.Evals do
       status: outcome.status,
       error: outcome.error,
       duration_us: outcome.duration_us,
-      inserted_at: DateTime.utc_now()
+      inserted_at: now(opts)
     }
 
     opts =
@@ -492,8 +518,9 @@ defmodule Cupel.Evals do
   defp summary_query(experiment_id, scopes, opts, config) do
     p = Migration.quote_ident(config.prefix)
 
-    # The timestamps are UTC without a time zone, so "now" is the database's clock read in
-    # UTC: no application clock is read, and a session time zone cannot shift it.
+    # The timestamps are timestamptz, so they compare with now() directly: no application
+    # clock is read, and the session's TimeZone cannot shift the comparison (a naive
+    # `now() AT TIME ZONE 'UTC'` would be read back in the session's zone).
     sql = """
     WITH x AS (
       SELECT id, dataset_id, started_at, finished_at FROM #{p}.cupel_experiments
@@ -517,7 +544,7 @@ defmodule Cupel.Evals do
        ) m),
       (SELECT finished_at FROM x),
       coalesce((SELECT max(inserted_at) FROM r), (SELECT started_at FROM x))
-        < (now() AT TIME ZONE 'UTC') - make_interval(secs => $3::float8)
+        < now() - make_interval(secs => $3::float8)
     """
 
     timeout = Keyword.get(opts, :timeout, @read_timeout)
@@ -545,8 +572,8 @@ defmodule Cupel.Evals do
     end
   end
 
+  # Postgrex decodes a timestamptz as a DateTime in UTC.
   defp utc(nil), do: nil
-  defp utc(%NaiveDateTime{} = at), do: DateTime.from_naive!(at, "Etc/UTC")
   defp utc(%DateTime{} = at), do: at
 
   # The stopped threshold in seconds, from :stopped_after in ms.
@@ -790,7 +817,8 @@ defmodule Cupel.Evals do
   end
 
   # The dataset name, the result count and the stalled flag, from one lateral aggregate
-  # over the experiment's results (the unique (experiment_id, example_id) index).
+  # over the experiment's results (the unique (experiment_id, example_id) index). The
+  # columns are timestamptz, compared with now() as summary/2 does.
   defp with_activity(query, opts) do
     activity =
       from(r in Result,
@@ -809,7 +837,7 @@ defmodule Cupel.Evals do
           result_count: a.n,
           stalled:
             fragment(
-              "coalesce(?, ?) < (now() AT TIME ZONE 'UTC') - make_interval(secs => ?::float8)",
+              "coalesce(?, ?) < now() - make_interval(secs => ?::float8)",
               a.last,
               x.started_at,
               ^stopped_after(opts)

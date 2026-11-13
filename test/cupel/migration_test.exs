@@ -131,7 +131,9 @@ defmodule Cupel.MigrationTest do
     assert defs["cupel_spans_trace_id_span_id_index"] =~ "(trace_id, span_id)"
     assert defs["cupel_spans_scope_started_at_index"] =~ "(scope, started_at)"
     assert defs["cupel_spans_started_at_index"] =~ "(started_at)"
-    assert map_size(defs) == 4
+    # G21: Store.usage/1 reads kind = $1 AND started_at >= $2.
+    assert defs["cupel_spans_kind_started_at_index"] =~ "(kind, started_at)"
+    assert map_size(defs) == 5
 
     # AC-1.2.6
     assert Migration.migrated_version(Repo, prefix) == 1

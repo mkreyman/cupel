@@ -201,6 +201,10 @@ defmodule Cupel.MigrationV2Test do
     assert defs["cupel_results_experiment_id_example_id_index"] =~
              ~r/UNIQUE INDEX .*\(experiment_id, example_id\)/
 
+    # G21: the ON DELETE CASCADE from cupel_examples looks results up by example_id.
+    assert defs["cupel_results_example_id_index"] =~ ~r/INDEX .*\(example_id\)/
+    refute defs["cupel_results_example_id_index"] =~ "UNIQUE"
+
     assert foreign_keys(prefix) == [
              {"cupel_examples", "dataset_id", "cupel_datasets", "CASCADE"},
              {"cupel_experiments", "dataset_id", "cupel_datasets", "CASCADE"},

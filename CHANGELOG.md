@@ -199,3 +199,18 @@ All notable changes to this project are documented in this file. The format foll
 - A truncated struct, tuple or other value that is not plain JSON is stored as a marker
   without a `"head"`, so content a redactor left unchanged never reaches storage; a plain
   JSON value's head is the start of its JSON (review #6, finding 7).
+- An experiment's Running and Stopped status no longer depends on the database session's
+  `TimeZone`: `Cupel.Evals.summary/2`, `list_experiments/1` and `get_experiment/2` compare
+  the timestamptz columns with `now()` directly (gap analysis, G18).
+- Resuming a finished experiment that still has examples without a result clears its
+  `finished_at` when the run starts, so the screen reads Running until the run sets it
+  again at the end (gap analysis, G19).
+- `mix cupel.eval` exits 1 with the message when the eval's `scorers/0` raises (a bad
+  `Cupel.Scorers.Judge` option) instead of crashing with a stacktrace (gap analysis, G20).
+- Migration version 1 adds the index `(kind, started_at)` on `cupel_spans` for the usage
+  read, and version 2 adds `(example_id)` on `cupel_results` for the cascade from a deleted
+  example (gap analysis, G21).
+- `mix cupel.eval --instance NAME` runs the eval against the Cupel instance started with
+  that `name:`; without it the instance named `Cupel` runs it (gap analysis, G22).
+- An eval result's `inserted_at` reads the run's `:now` clock, as the experiment's
+  `started_at` and `finished_at` do (gap analysis, G23).

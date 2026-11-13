@@ -301,6 +301,76 @@ defmodule Cupel.EvalsTest do
     assert :counters.get(v3, 1) in 4..8
   end
 
+  # G19: resuming a finished experiment that has missing examples clears finished_at while
+  # it runs, so the screen reads Running, and sets it again at the end.
+  test "a resumed run clears finished_at while it runs and sets it at the end", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    t2 = ~U[2026-01-02 10:00:00.000000Z]
+    task = fn input -> {:ok, input["q"]} end
+
+    assert {:ok, first} = Evals.run(ds.id, task, [], name: "r", config: cfg, now: fn -> t1 end)
+    assert first.finished_at == t1
+    assert [%{finished_at: ^t1}] = experiments(ds.id, "r")
+
+    add!(ds, cfg, %{"q" => "b"})
+    test = self()
+
+    during = fn input ->
+      [x] = experiments(ds.id, "r")
+      send(test, {:during, x.finished_at})
+      {:ok, input["q"]}
+    end
+
+    assert {:ok, resumed} =
+             Evals.run(ds.id, during, [], name: "r", config: cfg, now: fn -> t2 end)
+
+    assert_received {:during, nil}
+    assert resumed.finished_at == t2
+    assert resumed.stats == %{run: 1, skipped: 1, errors: 0, timeouts: 0}
+    assert [%{finished_at: ^t2, started_at: ^t1}] = experiments(ds.id, "r")
+  end
+
+  # G19: a run with nothing missing never clears finished_at, so a finished experiment
+  # never reads Running for a rerun that stores nothing.
+  test "a rerun with nothing to do keeps the experiment finished throughout", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    task = fn input -> {:ok, input["q"]} end
+    assert {:ok, _} = Evals.run(ds.id, task, [], name: "n", config: cfg, now: fn -> t1 end)
+
+    test = self()
+
+    clock = fn ->
+      [x] = experiments(ds.id, "n")
+      send(test, {:finished_at, x.finished_at})
+      t1
+    end
+
+    assert {:ok, again} = Evals.run(ds.id, task, [], name: "n", config: cfg, now: clock)
+    assert again.stats.run == 0
+    refute_received {:finished_at, nil}
+  end
+
+  # G23: a result's inserted_at reads the run's :now clock, as started_at and finished_at do.
+  test "result inserted_at uses the injected clock", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    add!(ds, cfg, %{"q" => "b"})
+    at = ~U[2025-06-01 12:00:00.000000Z]
+
+    assert {:ok, x} =
+             Evals.run(ds.id, fn i -> {:ok, i["q"]} end, [],
+               name: "clock",
+               config: cfg,
+               now: fn -> at end
+             )
+
+    assert [%{inserted_at: ^at}, %{inserted_at: ^at}] = results(x.id)
+  end
+
   test "examples are read in keyset pages", %{cfg: cfg} do
     ds = dataset!(cfg)
     for q <- ~w(a b c d e), do: add!(ds, cfg, %{"q" => q})
