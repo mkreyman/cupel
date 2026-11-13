@@ -106,8 +106,13 @@ end
 ```
 
 ```sh
-mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME]
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME] \
+  [--fail-on-error] [--min-score helpful=0.8]
 ```
+
+In CI, `--fail-on-error` exits 2 when an example errored or timed out, and each
+`--min-score SCORER=X` exits 2 when that scorer's mean is below X; without them the task
+exits 0 even when examples fail.
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass

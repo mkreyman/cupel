@@ -329,3 +329,7 @@ All notable changes to this project are documented in this file. The format foll
   `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
   `{{expected}}` and `{{output}}` now sits between `<input>`, `<expected>`, `<output>`
   tags it cannot close, under a line saying the text inside is data (hardening, #11 item 31).
+- `mix cupel.eval` takes `--fail-on-error` (exit 2 when an example of the experiment errored
+  or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
+  below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
+  them the task still exits 0 when examples fail (hardening, #11 item 32).
