@@ -34,6 +34,7 @@ the README's `## Design principles`, names table and hub-file table are binding.
   following the README `## Lanes` protocol (`git pull --no-rebase` before push, post the SHA on
   the loopctl channel key `lane:cupel:epic-1-<lane>`).
 - Each story appends to `CHANGELOG.md` under `## Unreleased`.
+- Elixir 1.20 / OTP 28 (`.tool-versions`; `mix.exs` requires `~> 1.20`, CI runs the same pair).
 - Test database: `DATABASE_URL` (default `postgres://postgres:postgres@localhost/cupel_test`).
   `test/test_helper.exs` creates and migrates it from `test/support/migrations`.
 - Fast ladder while working: `mix format`, `mix compile --warnings-as-errors`, targeted
