@@ -329,3 +329,8 @@ All notable changes to this project are documented in this file. The format foll
 - README, `docs/DESIGN.md` and `Cupel.Redactor` say that redactors run in the recording
   process with no time limit, beside the promise that a request never waits on the
   database (hardening, #11 item 46).
+- An eval result's error and a scorer's error store the shape of the term a task or
+  scorer failed on (a `MatchError`, a non-string `{:error, reason}`, a throw, an exit, a
+  non-JSON output), never its values; a string reason or an exception's own message is
+  kept, cut to 1 KB. The judge's raised-error text is built the same way
+  (hardening, #11 item 2).

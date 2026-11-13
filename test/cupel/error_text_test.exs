@@ -60,6 +60,26 @@ defmodule Cupel.ErrorTextTest do
     end
   end
 
+  describe "message/3 and reason/1" do
+    test "message/3 is the banner without its prefix" do
+      {kind, reason, st} = caught(fn -> {:ok, _} = Enum.random([{:error, @ssn}]) end)
+
+      assert ErrorText.message(kind, reason, st) ==
+               "no match of right hand side value: {:error, <binary>}"
+
+      assert ErrorText.message(:error, %RuntimeError{message: "boom"}, []) == "boom"
+      assert ErrorText.message(:throw, {:x, @ssn}, []) == "{:x, <binary>}"
+      assert ErrorText.message(:exit, {:x, @ssn}, []) == "{:x, <binary>}"
+    end
+
+    test "reason/1 keeps a string reason, cut to 1 KB, and shapes any other term" do
+      assert ErrorText.reason("rate limited") == "rate limited"
+      assert ErrorText.reason(String.duplicate("x", 5_000)) =~ "(truncated, 5000 bytes)"
+      assert ErrorText.reason({:lookup_failed, @ssn}) == "{:lookup_failed, <binary>}"
+      assert ErrorText.reason(:rate_limited) == ":rate_limited"
+    end
+  end
+
   describe "banner/3" do
     test "an exception with its own message keeps the module and the message" do
       assert banner(fn -> raise "boom" end) == "** (RuntimeError) boom"

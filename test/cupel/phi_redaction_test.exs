@@ -380,8 +380,70 @@ defmodule Cupel.PhiRedactionTest do
       assert ok.scores["reason"]["score"] == 0.5
       assert ok.scores["boom"]["error"] =~ "[REDACTED]"
 
+      # A non-string reason is stored as its shape before any redactor sees it (#11 item 2).
       [err] = Repo.all(from_results(x.id, :error))
-      assert err.error =~ "[REDACTED]"
+      assert err.error == "{:lookup_failed, <binary>}"
+    end
+
+    # Hardening #11 item 2, eval class: with DropKeys only, a task's or a scorer's failure
+    # is stored as the shape of the value, never the value.
+    test "eval error text shows shapes, never the values a task or scorer handled" do
+      plain = config([])
+      {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
+
+      for q <- ["raise", "error", "other", "throw", "exit", "not_json"] do
+        {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => q}}, config: plain)
+      end
+
+      cfg = config(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+      record = Enum.random([%{"ssn" => @ssn}])
+
+      task = fn
+        %{"q" => "raise"} -> {:ok, _} = Enum.random([{:error, record}])
+        %{"q" => "error"} -> {:error, {:lookup_failed, @ssn}}
+        %{"q" => "other"} -> {:found, @ssn}
+        %{"q" => "throw"} -> throw({:found, record})
+        %{"q" => "exit"} -> exit({:found, @ssn})
+        %{"q" => "not_json"} -> {:ok, {:tuple, @ssn}}
+      end
+
+      assert {:ok, x} = Evals.run(ds.id, task, [], name: "e", config: cfg)
+
+      errors = x.id |> from_results(:error) |> Repo.all() |> Enum.map(& &1.error)
+      assert length(errors) == 6
+      for error <- errors, do: refute(error =~ @ssn, error)
+
+      assert "no match of right hand side value: {:error, %{<binary> => <binary>}}" in errors
+      assert "{:lookup_failed, <binary>}" in errors
+    end
+
+    test "scorer error text shows shapes, never the values" do
+      plain = config([])
+      {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
+      {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => "x"}}, config: plain)
+      cfg = config(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+
+      scorers = [
+        FunScorer.new(name: "err", fun: fn _ex, _out -> {:error, {:bad, @ssn}} end),
+        FunScorer.new(name: "other", fun: fn _ex, _out -> {:odd, @ssn} end),
+        FunScorer.new(name: "nan", fun: fn _ex, _out -> {:ok, @ssn, %{}} end),
+        FunScorer.new(name: "details", fun: fn _ex, _out -> {:ok, 1, [@ssn]} end),
+        FunScorer.new(
+          name: "raise",
+          fun: fn _ex, _out -> Map.fetch!(Enum.random([%{"ssn" => @ssn}]), "x") end
+        )
+      ]
+
+      assert {:ok, x} =
+               Evals.run(ds.id, fn _ -> {:ok, "out"} end, scorers, name: "s", config: cfg)
+
+      [result] = Repo.all(from_results(x.id, :ok))
+
+      for {_name, %{"error" => error}} <- result.scores, do: refute(error =~ @ssn, error)
+      assert map_size(result.scores) == 5
+      assert result.scores["details"]["error"] == "scorer details are not a map: [<binary>]"
+      assert result.scores["err"]["error"] == "{:bad, <binary>}"
+      assert result.scores["nan"]["error"] =~ "not a number: <binary>"
     end
 
     test "a result whose redactor fails is stored as an error with no content" do

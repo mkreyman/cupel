@@ -29,6 +29,23 @@ defmodule Cupel.ErrorText do
   def banner(:exit, reason, _stacktrace), do: "** (exit) " <> bound(exit_text(reason))
 
   @doc false
+  # The banner's text without its `** (Kind) ` prefix: an exception's message (shaped for
+  # the value-quoting built-ins), or the shape of a thrown value or an exit reason. What an
+  # eval result or a scorer error stores.
+  @spec message(:error | :exit | :throw, term(), Exception.stacktrace()) :: String.t()
+  def message(:error, reason, stacktrace), do: bound(message(normalize(reason, stacktrace)))
+  def message(:throw, value, _stacktrace), do: shape(value)
+  def message(:exit, reason, _stacktrace), do: bound(exit_text(reason))
+
+  @doc false
+  # The reason of an `{:error, reason}` a task or scorer returned: a string is its author's
+  # own message and is kept (cut to 1 KB), like an exception's message; any other term is
+  # shaped.
+  @spec reason(term()) :: String.t()
+  def reason(text) when is_binary(text), do: bound(text)
+  def reason(term), do: shape(term)
+
+  @doc false
   @spec stacktrace(Exception.stacktrace()) :: String.t()
   def stacktrace(stacktrace) when is_list(stacktrace) do
     frames = Enum.map(stacktrace, &arity_only/1)
