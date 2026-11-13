@@ -647,6 +647,542 @@ body.cupel {
   }
 }
 
+/* Buttons (datasets screens, the add form). Every one is a 44 px target. */
+.cupel-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 16px;
+  font: inherit;
+  font-weight: 500;
+  color: var(--cupel-text);
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cupel-button:hover {
+  background: var(--cupel-bg);
+}
+
+.cupel-button-primary {
+  color: #fff;
+  background: var(--cupel-accent);
+  border-color: var(--cupel-accent);
+}
+
+.cupel-button-primary:hover {
+  background: var(--cupel-accent);
+  filter: brightness(1.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  .cupel-button-primary {
+    color: #1c1c1a;
+  }
+}
+
+.cupel-button-danger {
+  color: var(--cupel-error);
+}
+
+.cupel-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.cupel-page-info {
+  color: var(--cupel-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.cupel-muted {
+  color: var(--cupel-muted);
+}
+
+/* A table of datasets or examples; one labelled card per row on a phone. */
+.cupel-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  font-size: 14px;
+  table-layout: auto;
+}
+
+.cupel-table th,
+.cupel-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--cupel-border);
+  vertical-align: top;
+}
+
+.cupel-table th {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-muted);
+  white-space: nowrap;
+}
+
+.cupel-table tbody tr:hover {
+  background: var(--cupel-bg);
+}
+
+.cupel-table .cupel-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cupel-table td {
+  overflow-wrap: anywhere;
+}
+
+.cupel-table .cupel-cell-name a {
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.cupel-table .cupel-cell-input code,
+.cupel-table .cupel-cell-expected code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cupel-table .cupel-cell-source a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  white-space: nowrap;
+}
+
+.cupel-table .cupel-cell-actions {
+  text-align: right;
+  vertical-align: middle;
+}
+
+/* One dataset: the heading with its facts, and "Run experiment" beside it. */
+.cupel-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 24px;
+  margin: 0 0 16px;
+}
+
+.cupel-page-head h1 {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.cupel-page-head p {
+  margin: 0 0 8px;
+}
+
+.cupel-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.cupel-facts dt {
+  color: var(--cupel-muted);
+}
+
+.cupel-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cupel-panel {
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-panel p {
+  margin: 0 0 6px;
+}
+
+.cupel-copy-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.cupel-copy-row .cupel-pre {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+/* Add to dataset, in the span panel. */
+.cupel-add-to-dataset {
+  margin: 16px 0 0;
+}
+
+.cupel-add-to-dataset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.cupel-added-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
+
+.cupel-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 12px 0 0;
+  padding: 12px;
+  background: var(--cupel-bg);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-add-form .cupel-field input,
+.cupel-add-form .cupel-field select {
+  background: var(--cupel-surface);
+  min-height: 44px;
+}
+
+.cupel-field-error {
+  color: var(--cupel-error);
+  font-size: 13px;
+}
+
+.cupel-field input[aria-invalid="true"] {
+  border-color: var(--cupel-error);
+}
+
+@media (max-width: 720px) {
+  .cupel-table,
+  .cupel-table tbody {
+    display: block;
+    border: 0;
+    background: none;
+  }
+
+  .cupel-table thead {
+    display: none;
+  }
+
+  .cupel-table tr.cupel-row {
+    display: block;
+    margin: 0 0 10px;
+    padding: 8px 12px;
+    background: var(--cupel-surface);
+    border: 1px solid var(--cupel-border);
+    border-radius: var(--cupel-radius);
+  }
+
+  .cupel-table td {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    gap: 8px;
+    padding: 4px 0;
+    border: 0;
+    font-size: 14px;
+  }
+
+  .cupel-table td[data-label]::before {
+    content: attr(data-label);
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--cupel-muted);
+  }
+
+  .cupel-table td:empty,
+  .cupel-table td.cupel-cell-blank {
+    display: none;
+  }
+
+  .cupel-table .cupel-num {
+    text-align: left;
+  }
+
+  .cupel-table .cupel-cell-name a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 15px;
+  }
+
+  .cupel-table td.cupel-cell-actions {
+    display: block;
+    text-align: left;
+  }
+
+  .cupel-table .cupel-cell-actions .cupel-button {
+    width: 100%;
+  }
+
+  .cupel-page-head > .cupel-button {
+    width: 100%;
+  }
+
+  .cupel-copy-row {
+    flex-direction: column;
+  }
+
+  .cupel-add-form,
+  .cupel-add-form .cupel-field,
+  .cupel-add-form .cupel-button,
+  .cupel-add-to-dataset-actions .cupel-button {
+    width: 100%;
+    flex-basis: 100%;
+  }
+}
+
+/* Experiments (US-1.17): the list, one experiment's results, and the compare table. */
+.cupel-run-status {
+  margin: 12px 0;
+  font-weight: 600;
+}
+
+.cupel-run-status.cupel-run-running,
+.cupel-status.cupel-run-running {
+  color: var(--cupel-info);
+}
+
+.cupel-status.cupel-run-running {
+  background: var(--cupel-info-soft);
+  border-color: var(--cupel-info);
+}
+
+.cupel-run-status.cupel-run-stopped,
+.cupel-status.cupel-run-stopped {
+  color: var(--cupel-error);
+}
+
+.cupel-summary dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-summary dl > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 96px;
+}
+
+.cupel-summary dt {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-muted);
+  overflow-wrap: anywhere;
+}
+
+.cupel-summary dd {
+  margin: 0;
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cupel-summary-n {
+  font-size: 13px;
+  color: var(--cupel-muted);
+}
+
+.cupel-compare-with {
+  align-items: flex-end;
+}
+
+.cupel-compare-with select {
+  min-height: 44px;
+}
+
+.cupel-cards .cupel-cell-input,
+.cupel-cards .cupel-cell-output {
+  font-family: var(--cupel-mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  min-width: 12ch;
+}
+
+.cupel-cards .cupel-cell-error {
+  color: var(--cupel-error);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cupel-score-label {
+  display: none;
+}
+
+.cupel-score-reason,
+.cupel-score-error {
+  display: block;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--cupel-muted);
+}
+
+.cupel-score-error {
+  color: var(--cupel-error);
+}
+
+.cupel-compare th[scope="colgroup"] {
+  text-align: center;
+  border-left: 1px solid var(--cupel-border);
+}
+
+.cupel-compare .cupel-compare-a {
+  border-left: 1px solid var(--cupel-border);
+}
+
+.cupel-compare-means th,
+.cupel-compare-means td {
+  font-weight: 600;
+  background: var(--cupel-bg);
+}
+
+.cupel-compare tbody th {
+  font-family: var(--cupel-mono);
+  font-size: 13px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--cupel-text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.cupel-compare-wrap {
+  margin-top: 12px;
+}
+
+.cupel-diff-up {
+  color: #2f7a35;
+  font-weight: 600;
+}
+
+.cupel-diff-down {
+  color: var(--cupel-error);
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cupel-diff-up {
+    color: #86d08c;
+  }
+}
+
+/* The compare table needs a desktop: below 1024 px only the message shows. */
+.cupel-compare-desktop-only {
+  display: none;
+}
+
+@media (max-width: 1023.98px) {
+  .cupel-compare-wrap {
+    display: none;
+  }
+
+  .cupel-compare-desktop-only {
+    display: block;
+  }
+}
+
+/* Phone width: each experiment and each result is a card. */
+@media (max-width: 720px) {
+  .cupel-cards tr.cupel-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 12px;
+    row-gap: 4px;
+    margin: 0 0 10px;
+    padding: 6px 12px 10px;
+    background: var(--cupel-surface);
+    border: 1px solid var(--cupel-border);
+    border-radius: var(--cupel-radius);
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-name {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-status {
+    order: 2;
+  }
+
+  .cupel-cards tr.cupel-experiment::after {
+    content: "";
+    order: 2;
+    flex-basis: 100%;
+  }
+
+  .cupel-cards tr.cupel-experiment td {
+    order: 3;
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-results::after {
+    content: " results";
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-input,
+  .cupel-cards tr.cupel-result .cupel-cell-output {
+    flex-basis: 100%;
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-score {
+    text-align: left;
+  }
+
+  .cupel-cards .cupel-score-label {
+    display: inline;
+    color: var(--cupel-muted);
+    margin-right: 4px;
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-error {
+    flex-basis: 100%;
+  }
+
+  .cupel-compare-with .cupel-button {
+    width: 100%;
+  }
+}
+
 /* The 403 page. */
 .cupel-forbidden-wrap {
   max-width: 560px;

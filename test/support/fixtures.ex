@@ -67,6 +67,71 @@ defmodule Cupel.Fixtures do
     [root | children]
   end
 
+  @doc """
+  Attributes for `Cupel.Datasets.create_dataset/2`: a unique name, no scope and no
+  description unless `attrs` override them.
+  """
+  @spec dataset(keyword() | map()) :: map()
+  def dataset(attrs \\ []) do
+    Map.merge(
+      %{scope: nil, name: "dataset-#{System.unique_integer([:positive])}", description: nil},
+      Map.new(attrs)
+    )
+  end
+
+  @doc "Attributes for `Cupel.Datasets.add_example/3`; `attrs` override any key."
+  @spec example(keyword() | map()) :: map()
+  def example(attrs \\ []) do
+    n = System.unique_integer([:positive])
+
+    Map.merge(
+      %{input: %{"q" => "question #{n}"}, expected: %{"value" => "answer #{n}"}, metadata: %{}},
+      Map.new(attrs)
+    )
+  end
+
+  @doc """
+  A cupel_experiments row for `Repo.insert_all(Cupel.Experiment, [row])`: `:dataset_id`
+  must be given; a unique name, started now.
+  """
+  @spec experiment(keyword() | map()) :: map()
+  def experiment(attrs \\ []) do
+    now = DateTime.utc_now()
+
+    Map.merge(
+      %{
+        scope: nil,
+        name: "experiment-#{System.unique_integer([:positive])}",
+        task_version: nil,
+        metadata: %{},
+        started_at: now,
+        finished_at: nil,
+        inserted_at: now,
+        updated_at: now
+      },
+      Map.new(attrs)
+    )
+  end
+
+  @doc """
+  A cupel_results row for `Repo.insert_all(Cupel.Result, [row])`: `:experiment_id` and
+  `:example_id` must be given; an ok result with output "ok" and no scores.
+  """
+  @spec result(keyword() | map()) :: map()
+  def result(attrs \\ []) do
+    Map.merge(
+      %{
+        output: %{"value" => "ok"},
+        scores: %{},
+        status: :ok,
+        error: nil,
+        duration_us: 1_000,
+        inserted_at: DateTime.utc_now()
+      },
+      Map.new(attrs)
+    )
+  end
+
   @doc "A random lowercase hex id of `bytes` bytes (16 for a trace id, 8 for a span id)."
   @spec hex_id(pos_integer()) :: String.t()
   def hex_id(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)

@@ -172,7 +172,9 @@ defmodule Cupel.MigrationTest do
     # Ecto refuses a table prefix that differs from the migrator's, so the migrator runs
     # without one; the sandbox rolls the new schema and the schema_migrations row back.
     migrate(SiblingPrefix, nil)
-    assert Migration.migrated_version(Repo, "cupel_new_prefix_test") == 1
+    # With no :version, up applies every version this release ships.
+    assert Migration.migrated_version(Repo, "cupel_new_prefix_test") ==
+             Migration.current_version()
   end
 
   test "migrated_version/2 is 0 for a table without a version comment", %{prefix: prefix} do

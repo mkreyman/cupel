@@ -34,6 +34,17 @@ defmodule Cupel.FixturesTest do
     assert span.attributes == %{}
   end
 
+  test "dataset/1 and example/1 build attribute maps with unique values and overrides" do
+    a = dataset()
+    b = dataset(scope: "t1")
+    assert a.name != b.name
+    assert {a.scope, a.description, b.scope} == {nil, nil, "t1"}
+
+    ex = example(metadata: %{"k" => 1})
+    assert %{input: %{}, expected: %{"value" => _}, metadata: %{"k" => 1}} = ex
+    assert example().input != example().input
+  end
+
   test "config/1 merges overrides over the test repo" do
     assert config().repo == Cupel.Test.Repo
     assert config(repo: Other).repo == Other

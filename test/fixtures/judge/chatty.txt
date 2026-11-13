@@ -1,0 +1,1 @@
+Here is my verdict: {"score": 0.5, "reason": "partly right"} Thanks.

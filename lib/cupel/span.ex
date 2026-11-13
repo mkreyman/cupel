@@ -162,21 +162,25 @@ defmodule Cupel.Span do
     if json?(value), do: {:ok, value}, else: invalid(field)
   end
 
-  # What Postgrex's Jason encoding can write into jsonb. Postgres refuses \u0000 inside a
-  # jsonb string, so a NUL byte is refused here as in text columns.
-  defp json?(value) when is_binary(value), do: text?(value)
-  defp json?(value) when is_number(value) or is_boolean(value) or is_nil(value), do: true
-  defp json?(value) when is_atom(value), do: value |> Atom.to_string() |> text?()
-  defp json?(value) when is_list(value), do: Enum.all?(value, &json?/1)
+  @doc """
+  True when `value` is a term Postgrex's Jason encoding can write into jsonb. Postgres
+  refuses \\u0000 inside a jsonb string, so a NUL byte is refused here as in text columns.
+  The one check for jsonb written by `to_row/1` and by `Cupel.Datasets`.
+  """
+  @spec json?(term()) :: boolean()
+  def json?(value) when is_binary(value), do: text?(value)
+  def json?(value) when is_number(value) or is_boolean(value) or is_nil(value), do: true
+  def json?(value) when is_atom(value), do: value |> Atom.to_string() |> text?()
+  def json?(value) when is_list(value), do: Enum.all?(value, &json?/1)
 
-  defp json?(%Decimal{} = value), do: not (Decimal.inf?(value) or Decimal.nan?(value))
+  def json?(%Decimal{} = value), do: not (Decimal.inf?(value) or Decimal.nan?(value))
 
-  defp json?(%module{}) when module in [DateTime, NaiveDateTime, Date, Time], do: true
+  def json?(%module{}) when module in [DateTime, NaiveDateTime, Date, Time], do: true
 
-  defp json?(value) when is_map(value) and not is_struct(value),
+  def json?(value) when is_map(value) and not is_struct(value),
     do: Enum.all?(value, fn {k, v} -> json_key?(k) and json?(v) end)
 
-  defp json?(_), do: false
+  def json?(_), do: false
 
   defp json_key?(key) when is_binary(key), do: text?(key)
   defp json_key?(key) when is_atom(key), do: key |> Atom.to_string() |> text?()

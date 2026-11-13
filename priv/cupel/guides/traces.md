@@ -25,7 +25,8 @@ examples, `get_trace` for one of them.
 - `scope`: the tenant or area the trace belongs to; set on the root, inherited by children.
 - `model`, `provider`, `input_tokens`, `output_tokens`, `cost` (USD, a decimal string; blank
   when the app has no price for the model).
-- `status` (`ok` or `error`) and `error`, the error text.
+- `status` (`ok` or `error`) and `error`, the error text. The error text can quote the
+  content, so tool results show it only when the app sets `mcp_include_content`.
 - `started_at` and the duration (`duration_ms` in tool results).
 - `input`, `output`, `attributes`: the content. Redacted before storage, and left out of
   tool results unless the app sets `mcp_include_content`.

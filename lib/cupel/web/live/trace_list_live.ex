@@ -28,7 +28,6 @@ defmodule Cupel.Web.TraceListLive do
   @param_keys ~w(scope model status range q page)
 
   @no_traces "No traces yet. Cupel records a trace the first time your app calls `Cupel.trace/3` or an instrumented LLM client."
-  @no_scopes "Your access to Cupel covers no scopes, so there is nothing to show here. Ask whoever runs this app to grant you a scope."
   @no_match "No traces match these filters."
   @stale "No traces in the last 30 days."
 
@@ -391,7 +390,7 @@ defmodule Cupel.Web.TraceListLive do
     """
   end
 
-  defp no_scopes, do: @no_scopes
+  defp no_scopes, do: Load.no_scopes_message()
   defp no_traces, do: @no_traces
   defp no_match, do: @no_match
   defp stale, do: @stale

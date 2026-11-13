@@ -9,6 +9,11 @@ defmodule Cupel.Web.Load do
   @timeout "Cupel could not load this page in time. Narrow the time range and try again."
   @unavailable "Cupel could not reach the database. Try again in a moment."
   @timeout_no_range "Cupel could not load this page in time. Try again in a moment."
+  @no_scopes "Your access to Cupel covers no scopes, so there is nothing to show here. Ask whoever runs this app to grant you a scope."
+
+  @doc "The empty-state text for a viewer whose scopes are `[]` (README fixed strings)."
+  @spec no_scopes_message() :: String.t()
+  def no_scopes_message, do: @no_scopes
 
   @doc "The flash for a timeout on a screen with a time range."
   @spec timeout_message() :: String.t()

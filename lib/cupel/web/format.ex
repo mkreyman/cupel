@@ -15,6 +15,11 @@ defmodule Cupel.Web.Format do
       String.trim_trailing(base, "/") <>
         "/traces/" <> URI.encode(trace_id, &URI.char_unreserved?/1)
 
+  @doc "The dashboard path of one dataset under the mount path `base`."
+  @spec dataset_path(String.t(), pos_integer()) :: String.t()
+  def dataset_path(base, id) when is_integer(id),
+    do: String.trim_trailing(base, "/") <> "/datasets/" <> Integer.to_string(id)
+
   @doc "A duration in microseconds: ms with one decimal below 1 s, else s with two."
   @spec duration(non_neg_integer() | nil) :: String.t()
   def duration(nil), do: ""

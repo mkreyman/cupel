@@ -46,8 +46,12 @@ defmodule Cupel.Router do
 
   @doc """
   Defines the dashboard routes under `path`: the trace list at `path`, one trace at
-  `path/traces/:trace_id`, the `path/forbidden` page and the asset routes, all in one
+  `path/traces/:trace_id`, the datasets at `path/datasets` and one dataset at
+  `path/datasets/:id`, the `path/forbidden` page and the asset routes, all in one
   `live_session`. See the module documentation for the options.
+
+  The experiments screens are `path/experiments`, `path/experiments/:id` and
+  `path/experiments/compare?a=:id&b=:id`.
   """
   defmacro cupel_dashboard(path, opts \\ []) do
     opts =
@@ -75,6 +79,12 @@ defmodule Cupel.Router do
           get "/forbidden", Cupel.Web.Forbidden, access, as: :"#{session_name}_forbidden"
           live "/", Cupel.Web.TraceListLive, :index, route_opts
           live "/traces/:trace_id", Cupel.Web.TraceDetailLive, :show, route_opts
+          live "/datasets", Cupel.Web.DatasetListLive, :index, route_opts
+          live "/datasets/:id", Cupel.Web.DatasetLive, :show, route_opts
+          live "/experiments", Cupel.Web.ExperimentListLive, :index, route_opts
+          # Before /experiments/:id, so "compare" is never read as an id.
+          live "/experiments/compare", Cupel.Web.ExperimentCompareLive, :compare, route_opts
+          live "/experiments/:id", Cupel.Web.ExperimentLive, :show, route_opts
         end
       end
     end
@@ -84,7 +94,8 @@ defmodule Cupel.Router do
 
   @doc """
   Mounts Cupel's MCP endpoint at `path`, so a coding agent (Claude Code, Codex) can search
-  traces, read one trace and total token use and cost:
+  traces, read one trace, total token use and cost, add spans to datasets and compare
+  experiments:
 
       scope "/" do
         pipe_through [:api, :require_api_token]
@@ -97,7 +108,9 @@ defmodule Cupel.Router do
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
 
-  The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`. A mount
+  The tools are `search_traces`, `get_trace`, `usage_summary`, the eval tools
+  `list_datasets`, `add_span_to_dataset` (the only one that writes), `list_experiments`,
+  `experiment_summary` and `compare_experiments`, and `load_guide`. A mount
   with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
   `describe_tables` and `query_sql` (read-only SQL over Cupel's tables): every viewer
   there already sees every scope. No other mount lists them.

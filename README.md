@@ -21,8 +21,8 @@ end
 ```
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
-Call `up` and `down` from `up/0` and `down/0`, not from `change/0`; a later Cupel release adds
-a migration that calls `up(version: 2)`:
+Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
+version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -31,7 +31,17 @@ defmodule MyApp.Repo.Migrations.AddCupel do
   def up, do: Cupel.Migration.up(version: 1)
   def down, do: Cupel.Migration.down(version: 1)
 end
+
+defmodule MyApp.Repo.Migrations.AddCupelEvals do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 2)
+  def down, do: Cupel.Migration.down(version: 2)
+end
 ```
+
+`up(version: 2)` also applies version 1 when it is missing, and `down(version: 2)` removes
+only the eval tables.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
 give Cupel the same `prefix:` option.
@@ -44,6 +54,31 @@ children = [
   {Cupel, repo: MyApp.Repo}
 ]
 ```
+
+## Evals
+
+Keep examples in a dataset (`Cupel.Datasets`, often copied from real spans), then declare
+an eval and run it:
+
+```elixir
+defmodule MyApp.TicketEval do
+  use Cupel.Eval,
+    dataset: {"acme", "support-tickets"},
+    scorers: [Cupel.Scorers.ExactMatch, {Cupel.Scorers.Contains, case_sensitive: true}],
+    task_version: "prompt-v2"
+
+  @impl Cupel.Eval
+  def task(%{"q" => q}), do: MyApp.Assistant.answer(q)
+end
+```
+
+```sh
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000]
+```
+
+Each example's result is stored as it finishes, so running the same command again resumes
+the experiment and runs only the examples without a result. Change `task_version` (or pass
+`--name`) to start a new experiment.
 
 ## Connecting a coding agent (MCP)
 
@@ -58,11 +93,14 @@ scope "/" do
 end
 ```
 
-The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`, which
-returns a markdown guide (`traces` or `evals`) on which tool answers which question. Span
-input and output stay out of tool results unless you start Cupel with
-`mcp_include_content: true`, and each result is capped at `mcp_max_result_bytes`
-(default 32,768).
+The trace tools are `search_traces`, `get_trace` and `usage_summary`. The eval tools are
+`list_datasets`, `add_span_to_dataset` (the only tool that writes: it copies a span into a
+dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, which by
+default returns only the examples whose scores changed between two experiments.
+`load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
+question. Span input and output, and example inputs, expected values and outputs, stay out
+of tool results unless you start Cupel with `mcp_include_content: true`, and each result
+is capped at `mcp_max_result_bytes` (default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with:
 

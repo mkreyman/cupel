@@ -1,0 +1,162 @@
+defmodule Cupel.Scorers.Judge do
+  @moduledoc false
+
+  # An LLM-judge scorer over a function the host supplies, so Cupel ships no HTTP client
+  # and holds no API key. The rubric's {{input}}, {{expected}} and {{output}} are replaced,
+  # in one pass, by the JSON of the unwrapped values, a fixed format instruction is
+  # appended, and judge_fn's answer is parsed for {"score": 0..1, "reason": "..."}.
+  #
+  # judge_fn runs in a Task.async task (so $callers carries the caller's test stubs) and
+  # is killed after :timeout. The task wraps judge_fn in try/rescue/catch and always
+  # returns {:returned, value} or {:raised, message}, so it never crashes and its link can
+  # never take the eval worker down with it. The raw answer is not stored: it may quote
+  # the example's content.
+
+  @behaviour Cupel.Scorer
+
+  alias Cupel.Example
+
+  @format ~s(Answer with one JSON object and nothing else: {"score": <a number from 0 to 1>, "reason": "<one sentence>"})
+  @placeholder ~r/\{\{(input|expected|output)\}\}/
+  @fence ~r/```(?:json)?\s*(.*?)\s*```/s
+  @keys [:judge_fn, :rubric, :timeout, :name]
+
+  @doc """
+  Validates `opts` and returns the scorer entry `{Cupel.Scorers.Judge, opts}`: `:judge_fn`
+  (required, `fn prompt -> {:ok, answer} | {:error, reason} end`), `:rubric` (required, a
+  string with `{{input}}`, `{{expected}}` and `{{output}}` placeholders), `:timeout` (ms,
+  default 30,000) and `:name` (default `"judge"`). Raises `ArgumentError` naming the
+  missing or invalid option, at the place the eval is declared.
+  """
+  @spec new(keyword()) :: {module(), keyword()}
+  def new(opts) do
+    unless is_list(opts) and Keyword.keyword?(opts) do
+      raise ArgumentError, "Cupel.Scorers.Judge options must be a keyword list"
+    end
+
+    for {key, _} <- opts, key not in @keys do
+      raise ArgumentError, "Cupel.Scorers.Judge does not take the option #{inspect(key)}"
+    end
+
+    opts = Keyword.put_new(opts, :timeout, 30_000)
+    Enum.each(@keys, &check!(&1, opts[&1]))
+    {__MODULE__, opts}
+  end
+
+  defp check!(:judge_fn, fun) when is_function(fun, 1), do: :ok
+
+  defp check!(:judge_fn, _),
+    do: raise(ArgumentError, "Cupel.Scorers.Judge needs :judge_fn, a function of one argument")
+
+  defp check!(:rubric, rubric) when is_binary(rubric), do: :ok
+  defp check!(:rubric, _), do: raise(ArgumentError, "Cupel.Scorers.Judge needs :rubric, a string")
+
+  defp check!(:timeout, ms) when is_integer(ms) and ms > 0, do: :ok
+
+  defp check!(:timeout, _),
+    do:
+      raise(ArgumentError, "Cupel.Scorers.Judge option :timeout must be a positive integer (ms)")
+
+  defp check!(:name, name) when is_nil(name) or (is_binary(name) and name != ""), do: :ok
+
+  defp check!(:name, _),
+    do: raise(ArgumentError, "Cupel.Scorers.Judge option :name must be a non-empty string")
+
+  @impl Cupel.Scorer
+  def name(opts), do: Keyword.get(opts, :name) || "judge"
+
+  @impl Cupel.Scorer
+  def score(%Example{} = example, output, opts) do
+    prompt = render(opts[:rubric], example, output)
+
+    case judge(opts[:judge_fn], prompt, opts[:timeout]) do
+      {:returned, {:ok, answer}} when is_binary(answer) -> parse(answer)
+      {:returned, {:error, reason}} -> {:error, {:judge_failed, reason}}
+      {:returned, other} -> {:error, {:bad_judge_return, inspect(other)}}
+      {:raised, message} -> {:error, {:judge_raised, message}}
+      :timeout -> {:error, :judge_timeout}
+    end
+  end
+
+  ## Prompt
+
+  defp render(rubric, example, output) do
+    values = %{
+      "input" => Example.unwrap(example.input),
+      "expected" => Example.unwrap(example.expected),
+      "output" => unwrap(output)
+    }
+
+    Regex.replace(@placeholder, rubric, fn _, key -> encode(values[key]) end) <>
+      "\n\n" <> @format
+  end
+
+  defp unwrap(output) when is_map(output) and not is_struct(output), do: Example.unwrap(output)
+  defp unwrap(output), do: output
+
+  defp encode(value) do
+    case Jason.encode(value) do
+      {:ok, json} -> json
+      {:error, _} -> inspect(value)
+    end
+  rescue
+    # Jason raises Protocol.UndefinedError for a term it has no encoder for (a pid).
+    Protocol.UndefinedError -> inspect(value)
+  end
+
+  ## The call
+
+  defp judge(judge_fn, prompt, timeout) do
+    task = Task.async(fn -> guarded(judge_fn, prompt) end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, reply} -> reply
+      # A reply that raced the shutdown, or a task that died anyway: neither is an answer.
+      _ -> :timeout
+    end
+  end
+
+  defp guarded(judge_fn, prompt) do
+    {:returned, judge_fn.(prompt)}
+  rescue
+    e -> {:raised, Exception.message(e)}
+  catch
+    kind, reason -> {:raised, Exception.format_banner(kind, reason)}
+  end
+
+  ## Parsing
+
+  defp parse(answer) do
+    with {:ok, json} <- object_text(strip_fence(answer)),
+         {:ok, %{"score" => score} = verdict} when is_number(score) <- Jason.decode(json),
+         true <- score >= 0 and score <= 1 do
+      {:ok, score / 1, %{"reason" => reason(verdict["reason"])}}
+    else
+      _ -> {:error, :unparseable_judgement}
+    end
+  end
+
+  defp strip_fence(answer) do
+    case Regex.run(@fence, answer, capture: :all_but_first) do
+      [inner] -> inner
+      nil -> answer
+    end
+  end
+
+  # From the first "{" to the last "}".
+  defp object_text(text) do
+    with {first, _} <- :binary.match(text, "{"),
+         [_ | _] = matches <- :binary.matches(text, "}"),
+         {last, _} = List.last(matches),
+         true <- last > first do
+      {:ok, binary_part(text, first, last - first + 1)}
+    else
+      _ -> :error
+    end
+  end
+
+  # Jason.decode/1 gives valid UTF-8, but an escaped "\u0000" decodes to a NUL byte, which
+  # jsonb refuses; it becomes U+FFFD so the score is still stored.
+  defp reason(reason) when is_binary(reason), do: String.replace(reason, <<0>>, "�")
+  defp reason(_), do: ""
+end

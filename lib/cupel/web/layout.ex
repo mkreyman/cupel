@@ -16,7 +16,11 @@ defmodule Cupel.Web.Layout do
   """
   @spec nav_items() :: [{String.t(), String.t(), atom()}]
   def nav_items do
-    [{"Traces", "/", :traces}]
+    [
+      {"Traces", "/", :traces},
+      {"Datasets", "/datasets", :datasets},
+      {"Experiments", "/experiments", :experiments}
+    ]
   end
 
   @doc "The URL of a navigation `path` under the mount `base`."

@@ -91,8 +91,75 @@ All notable changes to this project are documented in this file. The format foll
   `statement_timeout` and `search_path`; any other mount refuses both.
   `mix cupel.gen.skill [--force]` writes `.claude/skills/cupel/SKILL.md` with the same
   guides (US-1.21).
+- Migration version 2 (`Cupel.Migration.up(version: 2)` in a second host migration):
+  `cupel_datasets`, `cupel_examples`, `cupel_experiments` and `cupel_results`, idempotent,
+  with `down(version: 2)` removing only those tables. `Cupel.Datasets`: datasets with a
+  name unique per scope, paginated `list_datasets/1` (with example counts) and
+  `count_datasets/1`, `get_dataset/2`, `get_dataset_by_name/3`, `add_example/3`,
+  paginated `list_examples/2` and `count_examples/2`, `delete_example/2`, and
+  `copy_span_to_dataset/4`, which copies a stored span's input and output into a dataset
+  once (a repeat or a racing copy returns the existing example) and only into a dataset of
+  the span's scope. Every function honours the viewer's `:scopes` and returns
+  `{:error, :timeout}` or `{:error, :unavailable}` instead of raising (US-1.13).
+- Evals: `Cupel.Evals.run/4` runs a task over a dataset's examples (at most
+  `eval_concurrency`, 4, at once; each killed after `eval_timeout_ms`, 60 s, covering task
+  and scorers) and stores one result per example as it finishes, so an error, raise, exit
+  or timeout never stops the run and running again with the same name resumes it; two
+  overlapping runs store each example once. `Cupel.Evals.summary/2` (counts and the mean
+  per scorer), `Cupel.Evals.score_example/3`, the `[:cupel, :eval, :example]` event, the
+  `Cupel.Scorer` behaviour and the built-in `Cupel.Scorers.ExactMatch`, `Contains` and
+  `JsonMatch`. Hosts declare evals with `use Cupel.Eval, dataset: ..., scorers: [...],
+  task_version: ...` (options checked at compile time) and run them with
+  `mix cupel.eval MyApp.SomeEval [--name N] [--concurrency C] [--timeout MS]` (US-1.14).
+  Two scorers with the same name are refused, by `run/4` and at compile time, since the
+  second would overwrite the first one's score; `score_example/3` returns `{:ok, scores}` and
+  refuses such a list, or an entry that is not a scorer, the same way.
+- `Cupel.Scorers.Judge`: an LLM-judge scorer over a host-supplied `judge_fn`, with a rubric
+  whose `{{input}}`, `{{expected}}` and `{{output}}` are filled in one pass; parses
+  `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge
+  that does not answer within 30 s, and turns a judge error, raise, throw or exit into a
+  score error without failing the result. No dependency is added (US-1.15).
+- Datasets screens: `<mount>/datasets` lists the datasets the viewer's scopes allow, 50 a
+  page, and `<mount>/datasets/:id` shows a dataset's examples, deletes one added by
+  mistake, and "Run experiment" shows the `use Cupel.Eval` line and the `mix cupel.eval`
+  command with copy buttons. On the trace detail screen, "Add to dataset" copies the
+  selected span into a dataset of its scope, or into a new one named in the form; a repeat
+  adds nothing. A "Datasets" link joins the navigation (US-1.16).
+- The experiments screens: `/experiments` lists the experiments the viewer's scopes allow,
+  newest first, 50 per page, with a dataset filter; `/experiments/:id` shows the summary
+  over all results, the run status (Finished, Running, or Stopped after 5 minutes with no
+  new result, re-read every 2 s while Running) and the results 50 per page with each
+  scorer's score and reason; `/experiments/compare?a=&b=` puts two experiments of one
+  dataset side by side with B - A per example and per mean, and refuses two datasets.
+  Comparing needs a screen 1024 px wide. New reads `Cupel.Evals.list_experiments/1`,
+  `count_experiments/1`, `get_experiment/2`, `list_results/2`, `count_results/2` and
+  `compare/3`; `summary/2` also returns `finished_at` and `stalled` (option
+  `:stopped_after`), measured with the database's clock (US-1.17).
+- MCP eval tools on every mount: `list_datasets`, `add_span_to_dataset` (copies a stored
+  span into a dataset by id, or by name in the span's own scope, creating it when absent;
+  a repeat returns the existing example), `list_experiments`, `experiment_summary` and
+  `compare_experiments`, which by default returns only the examples where some scorer's
+  score differs (at most `limit`, 20 by default, 50 at most). One call scans at most 995
+  examples; `next_after` is set when the dataset continues past the scan, and passing it
+  back as `after` resumes there. Example content, stored error text and scorer details
+  follow `mcp_include_content`. Tool arguments may now be booleans. The `evals` guide
+  describes the loop, and `initialize` points to it (US-1.20).
 
 ### Fixed
+
+- `Cupel.Datasets.add_example/3` refuses a struct (a date, time or decimal) or an explicit
+  `nil` as `input`, `expected` or `metadata` with `{:error, changeset}`, so a dataset never
+  holds a row it cannot read back; a dataset deleted while a span is copied into it is
+  `{:error, :not_found}` (review #7, findings 1 to 3).
+- An eval run stores a task's or a scorer's error message that holds a NUL byte or invalid
+  UTF-8 with those bytes replaced, instead of failing the insert or raising; the judge's
+  reason gets the same treatment; a score past the float range is that scorer's error,
+  never a raise (review #7, findings 4 and 5).
+- `compare_experiments` pages by example id with a bounded scan per call and does not read
+  input, expected or output when content is off (review #7, findings 6 and 8).
+- Without `mcp_include_content`, `compare_experiments` omits stored error text and scorer
+  details, and `get_trace` omits span error text, since a redactor such as `HashContent`
+  leaves error text in clear (review #7, finding 7).
 
 - OpenTelemetry ingest moves every attribute that carries prompt, completion, message,
   tool or document text (OpenInference and GenAI conventions) out of `attributes` into

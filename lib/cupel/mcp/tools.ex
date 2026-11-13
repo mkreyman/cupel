@@ -5,10 +5,12 @@ defmodule Cupel.MCP.Tools do
   # additionalProperties false), the {module, function} handler and the list a too-large
   # result is cut by. `tools/1` builds the list from the mount's options, so a later story
   # adds its tools by mount type. The trace tools read through Cupel.Store with the viewer's
-  # scopes and the instance's dashboard_query_timeout; no tool writes.
+  # scopes and the instance's dashboard_query_timeout; the only tool that writes is
+  # add_span_to_dataset (Cupel.MCP.Tools.Evals).
 
   alias Cupel.InternalError
   alias Cupel.MCP.Tools.Dev
+  alias Cupel.MCP.Tools.Evals
   alias Cupel.MCP.Tools.Guide
   alias Cupel.Store
   alias Cupel.Web.Load
@@ -40,13 +42,14 @@ defmodule Cupel.MCP.Tools do
   @internal "Cupel hit an internal error running this tool. Try again in a moment."
 
   @doc """
-  The tools of a mount with access options `mount`: the trace tools and load_guide on
-  every mount, and the SQL tools (Cupel.MCP.Tools.Dev) only on a dev mount.
+  The tools of a mount with access options `mount`: the trace tools, the eval tools
+  (Cupel.MCP.Tools.Evals) and load_guide on every mount, and the SQL tools
+  (Cupel.MCP.Tools.Dev) only on a dev mount.
   """
   @spec tools(map()) :: [tool()]
   def tools(mount) do
     dev = if dev_mount?(mount), do: Dev.tools(), else: []
-    trace_tools() ++ Guide.tools(mount) ++ dev
+    trace_tools() ++ Evals.tools() ++ Guide.tools(mount) ++ dev
   end
 
   @doc """
@@ -191,13 +194,13 @@ defmodule Cupel.MCP.Tools do
     end
   end
 
-  defp one_or_all(spans, truncated, nil, _content?),
-    do: {:ok, %{spans: Enum.map(spans, &span_row/1), truncated: truncated}}
+  defp one_or_all(spans, truncated, nil, content?),
+    do: {:ok, %{spans: Enum.map(spans, &span_row(&1, content?)), truncated: truncated}}
 
   defp one_or_all(spans, _truncated, span_id, content?) do
     case Enum.find(spans, &(&1.span_id == span_id)) do
       nil -> {:tool_error, @not_visible}
-      span -> {:ok, %{span: Map.merge(span_row(span), content(span, content?))}}
+      span -> {:ok, %{span: Map.merge(span_row(span, content?), content(span, content?))}}
     end
   end
 
@@ -238,7 +241,9 @@ defmodule Cupel.MCP.Tools do
     }
   end
 
-  defp span_row(span) do
+  # The error text can quote the content and Cupel.Redactor.HashContent leaves it in clear,
+  # so without mcp_include_content a non-nil error is the omitted marker.
+  defp span_row(span, content?) do
     %{
       span_id: span.span_id,
       parent_span_id: span.parent_span_id,
@@ -246,7 +251,7 @@ defmodule Cupel.MCP.Tools do
       kind: span.kind,
       model: span.model,
       status: span.status,
-      error: span.error,
+      error: span.error && if(content?, do: span.error, else: @omitted),
       input_tokens: span.input_tokens,
       output_tokens: span.output_tokens,
       cost: decimal(span.cost),
@@ -340,6 +345,9 @@ defmodule Cupel.MCP.Tools do
   defp check(value, %{type: "string", enum: values}) do
     if value in values, do: :ok, else: {:error, "must be one of #{Enum.join(values, ", ")}"}
   end
+
+  defp check(value, %{type: "boolean"}) when is_boolean(value), do: :ok
+  defp check(_value, %{type: "boolean"}), do: {:error, "must be a boolean"}
 
   defp check(value, %{type: "string"}) when is_binary(value), do: :ok
   defp check(_value, %{type: "string"}), do: {:error, "must be a string"}

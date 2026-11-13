@@ -1,0 +1,31 @@
+defmodule Cupel.Scorers.Contains do
+  @moduledoc false
+
+  # True when the output string contains the expected string, case-insensitively unless
+  # opts[:case_sensitive] is true. A value that is not a string scores false with the
+  # reason in details.
+
+  @behaviour Cupel.Scorer
+
+  alias Cupel.Example
+
+  @impl Cupel.Scorer
+  def score(%Example{expected: expected}, output, opts) do
+    case {unwrap(output), Example.unwrap(expected)} do
+      {out, exp} when is_binary(out) and is_binary(exp) ->
+        {:ok, contains?(out, exp, Keyword.get(opts, :case_sensitive, false)), %{}}
+
+      {out, _} when not is_binary(out) ->
+        {:ok, false, %{"error" => "output is not a string"}}
+
+      _ ->
+        {:ok, false, %{"error" => "expected is not a string"}}
+    end
+  end
+
+  defp contains?(out, exp, true), do: String.contains?(out, exp)
+  defp contains?(out, exp, _), do: String.contains?(String.downcase(out), String.downcase(exp))
+
+  defp unwrap(output) when is_map(output) and not is_struct(output), do: Example.unwrap(output)
+  defp unwrap(output), do: output
+end

@@ -111,7 +111,18 @@ defmodule Cupel.MCPDevTest do
       assert {false, %{"prefix" => "public", "tables" => tables}} =
                call_tool(dev(conn), "/dev-mcp", "describe_tables", %{})
 
-      assert [%{"name" => "cupel_spans", "columns" => columns, "indexes" => indexes}] = tables
+      # Version 2 (US-1.13) adds the four eval tables beside cupel_spans.
+      assert Enum.map(tables, & &1["name"]) == [
+               "cupel_datasets",
+               "cupel_examples",
+               "cupel_experiments",
+               "cupel_results",
+               "cupel_spans"
+             ]
+
+      assert %{"columns" => columns, "indexes" => indexes} =
+               Enum.find(tables, &(&1["name"] == "cupel_spans"))
+
       assert %{"name" => "trace_id", "type" => "text", "nullable" => false} in columns
       assert %{"name" => "cost", "type" => "numeric", "nullable" => true} in columns
 
