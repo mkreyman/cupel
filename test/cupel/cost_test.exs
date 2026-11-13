@@ -137,13 +137,18 @@ defmodule Cupel.CostTest do
   test "no warning without tokens or without a model" do
     model = "quiet-#{System.unique_integer([:positive])}"
 
+    # capture_log sees every process's lines, and async writer tests log "No price for
+    # model" too, so only lines carrying this process's pid count.
+    tag = "pid=#{:erlang.pid_to_list(self())}"
+
     log =
-      capture_log(fn ->
+      capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
         assert {_, warned} = Cost.apply(%{model: model, cost: nil}, %{}, MapSet.new())
         assert warned == MapSet.new()
         assert {_, ^warned} = Cost.apply(%{model: nil, input_tokens: 3, cost: nil}, %{}, warned)
       end)
 
-    refute log =~ "No price for model"
+    own = log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
+    refute Enum.any?(own, &(&1 =~ "No price for model"))
   end
 end

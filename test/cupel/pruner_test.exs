@@ -120,6 +120,19 @@ defmodule Cupel.PrunerTest do
       assert Pruner.prune(Repo, cutoff: @cutoff) == {:ok, %{deleted: 0, batches: 1}}
     end
 
+    # TC-1.9.2 (AC-1.9.2): a statement never deletes more than its batch, whatever join the
+    # planner picks. A nested loop rescans the id query once per outer row, and a rescan of
+    # `LIMIT n FOR UPDATE SKIP LOCKED` skips the rows this statement already deleted and
+    # returns the next n, so an inlined subquery deleted every old row in one statement.
+    test "a batch stays bounded under a nested-loop plan" do
+      Repo.query!("SET LOCAL enable_hashjoin = off")
+      Repo.query!("SET LOCAL enable_mergejoin = off")
+      insert!(for i <- 1..6, do: span(started_at: at(-i)))
+
+      assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2) ==
+               {:ok, %{deleted: 6, batches: 4}}
+    end
+
     # TC-1.9.3 (AC-1.9.3)
     test "a trace straddling the cutoff keeps its newer spans" do
       [root | children] =
@@ -337,14 +350,18 @@ defmodule Cupel.PrunerTest do
 
       pid = start_pruner(config)
 
+      # capture_log sees every process's lines, and other async tests log too (the
+      # no-redactor warning), so only lines from this test or the pruner count.
+      tags = ["pid=#{:erlang.pid_to_list(self())}", "pid=#{:erlang.pid_to_list(pid)}"]
+
       log =
-        capture_log(fn ->
+        capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
           send(pid, :prune)
           :sys.get_state(pid)
         end)
 
       assert Process.alive?(pid)
-      assert log == ""
+      assert log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tags)) == []
 
       assert_received {:pruner_run, %{deleted: 0},
                        %{name: ^inst, result: {:error, %DBConnection.ConnectionError{}}}}

@@ -174,7 +174,10 @@ defmodule Cupel.CrashIsolationTest do
     span = span(%{})
     assert Writer.enqueue(span, server: writer, instance: name) == :ok
     assert Writer.flush(writer) == :ok
-    assert {:ok, [stored]} = Cupel.Store.get_trace(span.trace_id, config: config(name: name))
+
+    assert {:ok, %{spans: [stored]}} =
+             Cupel.Store.get_trace(span.trace_id, config: config(name: name))
+
     assert stored.span_id == span.span_id
 
     assert Supervisor.which_children(host) == host_children

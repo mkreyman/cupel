@@ -23,9 +23,11 @@ All notable changes to this project are documented in this file. The format foll
   failing redactor fails the span instead of letting it through unredacted, and an instance
   started with no redactor logs one warning (US-1.4).
 - `Cupel.Store`: idempotent chunked `insert_all/2`, paginated `list_traces/1` and
-  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`; a viewer's
+  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`, which
+  returns at most `:max_spans` spans (default 2,000) and says when it truncated; a viewer's
   `:scopes` restrict every read, and database failures return `{:error, :timeout}` or
-  `{:error, :unavailable}` instead of raising (US-1.3).
+  `{:error, :unavailable}` instead of raising, and a call with no `:config` while no
+  instance is started returns `{:error, :not_started}` (US-1.3).
 - `Cupel.Writer`: one buffered writer per instance that redacts each span once, inserts in
   batches (100 spans or 1 s), retries with jittered backoff (`Cupel.Backoff`), drops the
   oldest spans past its 10,000-span bound, and drains on shutdown; `Writer.enqueue/2` never
@@ -44,6 +46,13 @@ All notable changes to this project are documented in this file. The format foll
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
   `[:cupel, :pruner, :run]` (US-1.9).
+- The trace list at the dashboard's mount root: one row per trace with its models, status,
+  tokens, cost, latency, start time and scope, counted over the viewer's scopes only;
+  filters for scope, model, status, time range and name kept in the URL; 50 per page; empty
+  states that tell "nothing recorded yet" from "nothing matches" from "nothing recent"; the
+  no-redactor banner; and a flash that keeps the last rows when the database is slow or
+  unreachable. At phone width each trace is a card. `Cupel.Store` gains a `:name` filter
+  and `trace_totals/2`; `mix dev` installs Cupel's tables and seeds demo traces (US-1.11).
 - `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry traces exporter that stores GenAI and
   OpenInference spans (ReqLLM, LangChain, agent_obs) as Cupel spans through the instance's
   writer, with the scope read from a configurable attribute (`"cupel.scope"`). It compiles

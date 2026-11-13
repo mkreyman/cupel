@@ -103,7 +103,7 @@ How the lanes share one branch:
 | configuration | `Cupel.Config` (`lib/cupel/config.ex`): `validate!/1` returns `%Cupel.Config{}` (each story adds its keys to `@schema`); read with `Cupel.Config.get/1` by instance name (stored once in `:persistent_term` under `{Cupel.Config, name}` at start), `get/0` = `get(Cupel)`, so tests start their own named instance |
 | migration | `Cupel.Migration` (`lib/cupel/migration.ex`): `up(version: n)` / `down(version: n)`; idempotent (`create_if_not_exists`, `IF NOT EXISTS`) |
 | span schema | `Cupel.Span` (`lib/cupel/span.ex`), table `cupel_spans` |
-| store | `Cupel.Store` (`lib/cupel/store.ex`): `insert_all/1,2`, `list_traces/1`, `count_traces/1`, `get_trace/2`, `trace_totals/2` (1.11); every function takes `opts[:config]` (default `Config.get/0`); database failures return `{:error, :timeout \| :unavailable}` |
+| store | `Cupel.Store` (`lib/cupel/store.ex`): `insert_all/1,2`, `list_traces/1`, `count_traces/1`, `get_trace/2` (returns `{:ok, %{spans: spans, truncated: boolean}}`, at most `opts[:max_spans]` spans, default 2,000), `trace_totals/2` (1.11); every function takes `opts[:config]` (default: the instance started as `Cupel`); failures return `{:error, :not_started \| :timeout \| :unavailable}` |
 | redaction | `Cupel.Redactor` behaviour (`redact(span_map, opts) :: span_map`); `Redactor.run/2` returns `{:ok, map} \| {:error, {module, reason}}`, and a span whose redaction fails is dropped, never stored unredacted; built-ins `Cupel.Redactor.DropKeys`, `.Mask`, `.HashContent`; config key `:redactors` |
 | writer | `Cupel.Writer` (`lib/cupel/writer.ex`), one per node, registered under `Cupel.Writer`; entry point `Writer.enqueue(span_map, opts \\ [])`, which never raises when no writer runs |
 | instrumentation | `Cupel.trace/3`, `Cupel.span/3`, `Cupel.record_llm_call/1`, `Cupel.annotate/1` (sets model, tokens and output on the current span), `Cupel.Context` (`current/0`, `attach/1`); a `:sink` option on 1.6 and 1.7 lets a test capture spans without a writer, and their `:instance` option (default `Cupel`, inherited from the parent context like `:scope`) picks the named instance's writer and its `writer_buffer_size` mailbox bound for the default sink |
@@ -215,8 +215,8 @@ and a review finding against one is fixed in the story that broke it.
    and scorers are pure functions over plain maps, unit-tested without a process or a database.
    Processes exist only for runtime concerns: the writer (batching), the pruner (schedule) and an
    eval run (concurrency). No process is started for code organisation.
-5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Router`,
-   `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
+5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Context`,
+   `Cupel.Router`, `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
    `Cupel.Datasets`, `Cupel.Evals` and `Cupel.OpenTelemetry.Exporter` is
    `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.

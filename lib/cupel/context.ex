@@ -1,17 +1,28 @@
 defmodule Cupel.Context do
-  @moduledoc false
+  @moduledoc """
+  The trace context of the calling process: the span currently open, its trace, its scope
+  and the Cupel instance it reports to.
 
-  # The trace context of the calling process: the span currently open, its trace, scope
-  # and instance. Open spans are a stack in the process dictionary under :"$cupel_context",
-  # innermost first, so the context is per process and never read from another one. Work
-  # handed to another process carries the context as a value and calls attach/1 there:
-  #
-  #     ctx = Cupel.Context.current()
-  #
-  #     Task.async(fn ->
-  #       Cupel.Context.attach(ctx)
-  #       Cupel.span("tool.search", [kind: :tool], fn -> search(query) end)
-  #     end)
+  `Cupel.trace/3` and `Cupel.span/3` keep the context in the calling process only, so a
+  span opened in another process (a `Task`, a GenServer call, a pooled worker) starts a
+  new trace unless that process is given the context. Read it with `current/0` where the
+  work is handed off, pass it as a value, and call `attach/1` first thing in the other
+  process:
+
+      ctx = Cupel.Context.current()
+
+      Task.async(fn ->
+        Cupel.Context.attach(ctx)
+        Cupel.span("tool.search", [kind: :tool], fn -> search(query) end)
+      end)
+
+  Spans opened after `attach/1` are children of the span that was current when `ctx` was
+  read, in the same trace and scope. `attach(nil)` clears the context. Neither function
+  raises.
+  """
+
+  # Open spans are a stack in the process dictionary under :"$cupel_context", innermost
+  # first, so the context is per process and never read from another one.
 
   @key :"$cupel_context"
 
@@ -88,7 +99,8 @@ defmodule Cupel.Context do
     :ok
   end
 
-  @doc "A random lowercase hex id of `bytes` bytes, never all zeros."
+  # A random lowercase hex id of `bytes` bytes, never all zeros.
+  @doc false
   @spec new_id(8 | 16) :: String.t()
   def new_id(bytes) do
     id = bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)

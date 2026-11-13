@@ -5,8 +5,12 @@
 #   /cupel         allow_dev: true, so every viewer sees every scope (dev only)
 #   /cupel-locked  no resolver, so every viewer gets the 403 page
 #
-# Seed data comes with the screen stories (US-1.11, US-1.12). PORT overrides 4040 and
-# DATABASE_URL the demo database.
+# On boot it installs Cupel's tables and seeds traces (US-1.11): 120 traces over the last
+# 7 days in scopes "acme" and "globex", unless some trace already started in that window.
+# CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
+# one trace 40 days old (the "No traces in the last 30 days" state). No redactor is
+# configured, so the trace list shows its banner. PORT overrides 4040 and DATABASE_URL the
+# demo database.
 
 Logger.configure(level: :info)
 
@@ -31,6 +35,135 @@ Application.put_env(:cupel, DemoWeb.Endpoint,
 
 defmodule Demo.Repo do
   use Ecto.Repo, otp_app: :cupel, adapter: Ecto.Adapters.Postgres
+end
+
+defmodule Demo.Migration do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 1)
+  def down, do: Cupel.Migration.down(version: 1)
+end
+
+defmodule Demo.Seed do
+  # Demo traces: an agent root, an LLM call and a tool call, about one in ten with a failed
+  # tool call. Deterministic per index, so the screens look the same on every machine.
+
+  @names [
+    "support-agent",
+    "Ticket Creator",
+    "summarize-thread",
+    "triage-email",
+    "billing-assistant"
+  ]
+  @models [
+    {"gpt-4o", "openai", "0.0000025", "0.00001"},
+    {"claude-sonnet-4-5", "anthropic", "0.000003", "0.000015"}
+  ]
+
+  def run(mode, now \\ DateTime.utc_now())
+
+  def run("none", _now), do: :ok
+
+  def run("old", now) do
+    insert(trace(0, DateTime.add(now, -40, :day)))
+  end
+
+  def run(_mode, now) do
+    week_ago = DateTime.add(now, -7, :day)
+
+    case Cupel.Store.count_traces(from: week_ago) do
+      {:ok, 0} ->
+        # Spread over the week, newest first; the first eight inside the last hour.
+        spans =
+          Enum.flat_map(0..119, fn i ->
+            seconds = if i < 8, do: i * 420, else: div(i * 7 * 86_400, 120)
+            trace(i, DateTime.add(now, -seconds, :second))
+          end)
+
+        insert(spans)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp insert(spans) do
+    {:ok, %{inserted: n}} = Cupel.Store.insert_all(spans)
+    IO.puts("Cupel demo: seeded #{n} spans")
+  end
+
+  defp trace(i, started_at) do
+    trace_id = id(16)
+    root_id = id(8)
+    {model, provider, in_price, out_price} = Enum.at(@models, rem(i, 2))
+    input_tokens = 400 + rem(i * 137, 2_600)
+    output_tokens = 60 + rem(i * 53, 900)
+
+    cost =
+      Decimal.add(
+        Decimal.mult(Decimal.new(in_price), input_tokens),
+        Decimal.mult(Decimal.new(out_price), output_tokens)
+      )
+
+    llm_us = 300_000 + rem(i * 7_919, 2_400_000)
+    tool_us = 2_000 + rem(i * 311, 90_000)
+    error? = rem(i, 10) == 7
+
+    base = %{
+      trace_id: trace_id,
+      scope: if(rem(i, 3) == 2, do: "globex", else: "acme"),
+      model: nil,
+      provider: nil,
+      input: nil,
+      output: nil,
+      input_tokens: nil,
+      output_tokens: nil,
+      cost: nil,
+      status: :ok,
+      error: nil,
+      attributes: %{}
+    }
+
+    [
+      Map.merge(base, %{
+        span_id: root_id,
+        parent_span_id: nil,
+        kind: :agent,
+        name: Enum.at(@names, rem(i, length(@names))),
+        started_at: started_at,
+        duration_us: llm_us + tool_us + 1_500
+      }),
+      Map.merge(base, %{
+        span_id: id(8),
+        parent_span_id: root_id,
+        scope: nil,
+        kind: :llm,
+        name: "chat #{model}",
+        model: model,
+        provider: provider,
+        input: [%{"role" => "user", "content" => "Customer #{i} asks about their invoice."}],
+        output: %{"role" => "assistant", "content" => "Here is what I found for customer #{i}."},
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        cost: cost,
+        started_at: DateTime.add(started_at, 1, :millisecond),
+        duration_us: llm_us
+      }),
+      Map.merge(base, %{
+        span_id: id(8),
+        parent_span_id: root_id,
+        scope: nil,
+        kind: :tool,
+        name: "create_ticket",
+        status: if(error?, do: :error, else: :ok),
+        error: if(error?, do: "ticket service returned 503"),
+        started_at: DateTime.add(started_at, div(llm_us, 1000) + 2, :millisecond),
+        duration_us: tool_us
+      })
+    ]
+  end
+
+  defp id(bytes), do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 end
 
 defmodule DemoWeb.Redirect do
@@ -99,6 +232,11 @@ Task.async(fn ->
   ]
 
   {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)
+
+  # Install Cupel's tables (idempotent), then seed.
+  Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
+  Demo.Seed.run(System.get_env("CUPEL_DEMO_SEED", "week"))
+
   IO.puts("Cupel demo: http://localhost:#{port}/cupel")
   Process.sleep(:infinity)
 end)

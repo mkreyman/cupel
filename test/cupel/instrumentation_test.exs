@@ -274,7 +274,10 @@ defmodule Cupel.InstrumentationTest do
   end
 
   # TC-1.6.7
-  test "the default sink with no writer running never raises" do
+  # No test starts an instance under the default name Cupel, so neither its config nor its
+  # writer exists here: design principle 6, the span is dropped and the call returns.
+  test "the default sink with no instance started never raises" do
+    assert Cupel.Config.fetch(Cupel) == :error
     refute Process.whereis(Cupel.Writer)
     assert Cupel.trace("t", [], fn -> :v end) == :v
     assert Cupel.span("s", [], fn -> :w end) == :w

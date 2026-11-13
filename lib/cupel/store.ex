@@ -11,7 +11,8 @@ defmodule Cupel.Store do
   # :model and :status filters look only at spans the viewer can see. Any other :scopes
   # value is treated as an empty list, so a bad value never widens what a viewer sees.
   #
-  # Database failures come back as {:error, :timeout | :unavailable}; nothing raises.
+  # Database failures come back as {:error, :timeout | :unavailable}, and a call with no
+  # :config while no instance is started as {:error, :not_started}; nothing raises.
 
   import Ecto.Query
 
@@ -24,35 +25,41 @@ defmodule Cupel.Store do
   @chunk_size 1_000
   @page_size 50
   @max_page_size 200
+  @max_spans 2_000
 
-  @type error :: {:error, :timeout | :unavailable}
+  @typedoc """
+  `:not_started` when no `:config` is given and no instance runs under `Cupel`;
+  `:timeout` when the query ran past its timeout; `:unavailable` for any other database
+  or connection failure.
+  """
+  @type error :: {:error, :not_started | :timeout | :unavailable}
   @type scopes :: :all | [String.t()]
+  @type trace :: %{spans: [Span.t()], truncated: boolean()}
 
   @doc """
   Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
   each idempotent, so a retry after a partial success writes only what is missing. Spans
   `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. Options: `:config`
-  (default `Cupel.Config.get/0`), `:timeout` per chunk (default 15,000 ms).
+  (default: the instance started as `Cupel`, else `{:error, :not_started}`), `:timeout`
+  per chunk (default 15,000 ms).
   """
   @spec insert_all([map()], keyword()) ::
           {:ok, %{inserted: non_neg_integer(), invalid: non_neg_integer()}} | error()
   def insert_all(spans, opts \\ []) when is_list(spans) do
     {rows, invalid} = to_rows(spans)
 
-    case rows do
-      [] ->
-        {:ok, %{inserted: 0, invalid: invalid}}
+    with [_ | _] <- rows,
+         {:ok, config} <- config(opts) do
+      repo_opts =
+        repo_opts(opts, config, @insert_timeout) ++
+          [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
 
-      rows ->
-        config = config(opts)
-
-        repo_opts =
-          repo_opts(opts, config, @insert_timeout) ++
-            [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
-
-        wrap(fn ->
-          {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
-        end)
+      wrap(fn ->
+        {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
+      end)
+    else
+      [] -> {:ok, %{inserted: 0, invalid: invalid}}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -72,25 +79,24 @@ defmodule Cupel.Store do
   `:offset` (default 0), `:timeout` (default 5,000 ms), and the filters `:scope` (the
   root's scope), `:from` (inclusive) and `:to` (exclusive) on the root's `started_at`,
   `:model` (some visible span of the trace used it) and `:status` (`:error` when some
-  visible span errored, `:ok` when none did). A filter given as `nil` is not applied.
+  visible span errored, `:ok` when none did) and `:name` (the root's name contains it,
+  case-insensitively). A filter given as `nil` is not applied.
   """
   @spec list_traces(keyword()) :: {:ok, [Span.t()]} | error()
   def list_traces(opts \\ []) do
-    case scopes(opts) do
-      [] ->
-        {:ok, []}
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        opts
+        |> traces_query(scopes)
+        |> order_by([span: s], desc: s.started_at, desc: s.id)
+        |> limit(^limit(opts))
+        |> offset(^offset(opts))
 
-      scopes ->
-        config = config(opts)
-
-        query =
-          opts
-          |> traces_query(scopes)
-          |> order_by([span: s], desc: s.started_at, desc: s.id)
-          |> limit(^limit(opts))
-          |> offset(^offset(opts))
-
-        wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+      wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+    else
+      :none -> {:ok, []}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -100,53 +106,122 @@ defmodule Cupel.Store do
   """
   @spec count_traces(keyword()) :: {:ok, non_neg_integer()} | error()
   def count_traces(opts \\ []) do
-    case scopes(opts) do
-      [] ->
-        {:ok, 0}
-
-      scopes ->
-        config = config(opts)
-        query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
-        wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
+      wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
     end
   end
 
   @doc """
-  Returns every span of `trace_id` the viewer can see, in start order (`started_at` then
-  `id`, ascending), or `{:error, :not_found}` when there is none. Options: `:config`,
-  `:scopes`, `:timeout`.
+  Returns the spans of `trace_id` the viewer can see, in start order (`started_at` then
+  `id`, ascending), as `{:ok, %{spans: spans, truncated: truncated}}`, or
+  `{:error, :not_found}` when there is none.
+
+  At most `:max_spans` spans (default 2,000) are read, so one runaway trace never loads
+  unbounded rows; `truncated` is true when the trace has more visible spans than that, and
+  `spans` then holds the first `:max_spans` in start order. Options: `:config`, `:scopes`,
+  `:max_spans`, `:timeout`.
   """
-  @spec get_trace(String.t(), keyword()) :: {:ok, [Span.t()]} | {:error, :not_found} | error()
+  @spec get_trace(String.t(), keyword()) :: {:ok, trace()} | {:error, :not_found} | error()
   def get_trace(trace_id, opts \\ [])
 
   def get_trace(trace_id, opts) when is_binary(trace_id) do
-    case scopes(opts) do
-      [] ->
-        {:error, :not_found}
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(s in Span,
+          as: :span,
+          where: s.trace_id == ^trace_id,
+          order_by: [asc: s.started_at, asc: s.id]
+        )
+        |> visible_spans(scopes)
+        # One row past the cap tells a full trace from a truncated one.
+        |> limit(^(max_spans(opts) + 1))
 
-      scopes ->
-        config = config(opts)
-
-        query =
-          from(s in Span,
-            as: :span,
-            where: s.trace_id == ^trace_id,
-            order_by: [asc: s.started_at, asc: s.id]
-          )
-          |> visible_spans(scopes)
-
-        wrap(fn ->
-          query
-          |> config.repo.all(repo_opts(opts, config, @read_timeout))
-          |> found()
-        end)
+      wrap(fn ->
+        query
+        |> config.repo.all(repo_opts(opts, config, @read_timeout))
+        |> found(max_spans(opts))
+      end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
     end
   end
 
   def get_trace(_trace_id, _opts), do: {:error, :not_found}
 
-  defp found([]), do: {:error, :not_found}
-  defp found(spans), do: {:ok, spans}
+  defp found([], _max), do: {:error, :not_found}
+
+  defp found(spans, max) do
+    {kept, rest} = Enum.split(spans, max)
+    {:ok, %{spans: kept, truncated: rest != []}}
+  end
+
+  @typedoc "One trace's totals over the spans the viewer can see."
+  @type totals :: %{
+          models: [String.t()],
+          total_tokens: non_neg_integer(),
+          cost: Decimal.t() | nil,
+          error?: boolean()
+        }
+
+  @doc """
+  Totals per trace for `trace_ids` (a page of at most a few hundred), in one grouped query
+  over the spans the viewer can see (`:scopes`, as `get_trace/2`): the distinct models in
+  name order, input plus output tokens, the summed cost (`nil` when every visible span's
+  cost is `nil`) and whether any visible span errored. A trace with no visible span is
+  absent from the map. Options: `:config`, `:scopes`, `:timeout`.
+  """
+  @spec trace_totals([String.t()], keyword()) :: {:ok, %{String.t() => totals()}} | error()
+  def trace_totals(trace_ids, opts \\ [])
+
+  def trace_totals([], _opts), do: {:ok, %{}}
+
+  def trace_totals(trace_ids, opts) when is_list(trace_ids) do
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(s in Span,
+          as: :span,
+          where: s.trace_id in ^trace_ids,
+          group_by: s.trace_id,
+          select: {
+            s.trace_id,
+            fragment("array_agg(DISTINCT ?) FILTER (WHERE ? IS NOT NULL)", s.model, s.model),
+            type(
+              sum(coalesce(s.input_tokens, 0) + coalesce(s.output_tokens, 0)),
+              :integer
+            ),
+            sum(s.cost),
+            fragment("bool_or(?)", s.status == ^:error)
+          }
+        )
+        |> visible_spans(scopes)
+
+      wrap(fn ->
+        rows = config.repo.all(query, repo_opts(opts, config, @read_timeout))
+        {:ok, Map.new(rows, &totals_row/1)}
+      end)
+    else
+      :none -> {:ok, %{}}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp totals_row({trace_id, models, tokens, cost, error?}) do
+    {trace_id,
+     %{
+       models: Enum.sort(models || []),
+       total_tokens: tokens || 0,
+       cost: cost,
+       error?: error? == true
+     }}
+  end
 
   ## Queries
 
@@ -158,7 +233,17 @@ defmodule Cupel.Store do
     |> filter_to(opts[:to])
     |> filter_model(opts[:model], scopes)
     |> filter_status(opts[:status], scopes)
+    |> filter_name(opts[:name])
   end
+
+  # The root's name contains `name`, case-insensitively; LIKE's wildcards and its escape
+  # character in the search text match themselves.
+  defp filter_name(query, name) when is_binary(name) and name != "" do
+    pattern = "%" <> String.replace(name, ["\\", "%", "_"], &("\\" <> &1)) <> "%"
+    where(query, [span: s], ilike(s.name, ^pattern))
+  end
+
+  defp filter_name(query, _), do: query
 
   defp restrict_roots(query, :all), do: query
   defp restrict_roots(query, scopes), do: where(query, [span: s], s.scope in ^scopes)
@@ -229,8 +314,23 @@ defmodule Cupel.Store do
 
   defp config(opts) do
     case Keyword.get(opts, :config) do
-      %Config{} = config -> config
-      _ -> Config.get()
+      %Config{} = config -> {:ok, config}
+      _ -> default_config()
+    end
+  end
+
+  defp default_config do
+    case Config.fetch(Cupel) do
+      {:ok, config} -> {:ok, config}
+      :error -> {:error, :not_started}
+    end
+  end
+
+  # :none when the viewer can see no scope at all, so the read answers without a query.
+  defp visible_scopes(opts) do
+    case scopes(opts) do
+      [] -> :none
+      scopes -> {:ok, scopes}
     end
   end
 
@@ -249,6 +349,13 @@ defmodule Cupel.Store do
     end
   end
 
+  defp max_spans(opts) do
+    case Keyword.get(opts, :max_spans) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @max_spans
+    end
+  end
+
   defp offset(opts) do
     case Keyword.get(opts, :offset) do
       n when is_integer(n) and n >= 0 -> n
@@ -259,7 +366,19 @@ defmodule Cupel.Store do
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
   # :raise), with the instance's prefix.
-  @store_opts [:config, :scopes, :scope, :from, :to, :model, :status, :limit, :offset]
+  @store_opts [
+    :config,
+    :scopes,
+    :scope,
+    :from,
+    :to,
+    :model,
+    :status,
+    :name,
+    :limit,
+    :offset,
+    :max_spans
+  ]
 
   defp repo_opts(opts, config, default_timeout) do
     opts

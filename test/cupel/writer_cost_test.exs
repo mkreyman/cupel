@@ -72,7 +72,10 @@ defmodule Cupel.WriterCostTest do
        name: writer,
        task_supervisor: task_sup,
        insert_fun: insert,
-       send_after: fn _, _, _ -> make_ref() end}
+       send_after: fn pid, msg, _ ->
+         send(test, {:timer, pid, msg})
+         make_ref()
+       end}
     )
 
     Writer.enqueue(
@@ -86,20 +89,13 @@ defmodule Cupel.WriterCostTest do
     )
 
     assert_receive {:attempt, [first]}
-    # A :retry sent while the failed insert is still in flight is a no-op; wait for it to settle.
-    wait_settled(writer)
-    send(writer, :retry)
+    # Fire the retry the writer itself scheduled after the failed insert, so the retry
+    # never races the writer's handling of that failure.
+    assert_receive {:timer, pid, {:retry, _} = retry}
+    send(pid, retry)
     assert_receive {:attempt, [second]}
     assert Decimal.equal?(first.cost, Decimal.new(1))
     assert first.cost == second.cost
     assert first.input == %{}
-  end
-
-  # A stats call is handled after every message already in the writer's mailbox.
-  defp wait_settled(writer) do
-    case Writer.stats(writer) do
-      %{in_flight: 0} -> :ok
-      _ -> wait_settled(writer)
-    end
   end
 end

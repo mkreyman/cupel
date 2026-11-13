@@ -43,7 +43,10 @@ defmodule Cupel.InstrumentationWriterTest do
 
     assert Cupel.Writer.flush(writer) == :ok
     assert {:ok, [root]} = Cupel.Store.list_traces(config: config(name: inst), scopes: ["t1"])
-    assert {:ok, [^root, llm]} = Cupel.Store.get_trace(root.trace_id, config: config(name: inst))
+
+    assert {:ok, %{spans: [^root, llm], truncated: false}} =
+             Cupel.Store.get_trace(root.trace_id, config: config(name: inst))
+
     assert llm.parent_span_id == root.span_id
     assert {llm.model, llm.input_tokens, llm.scope} == {"m", 3, "t1"}
   end

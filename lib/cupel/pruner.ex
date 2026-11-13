@@ -83,11 +83,15 @@ defmodule Cupel.Pruner do
         lock: "FOR UPDATE SKIP LOCKED"
       )
 
+    # A MATERIALIZED CTE runs once per statement. As a plain subquery, a nested-loop plan
+    # rescans it per outer row, and each rescan of LIMIT ... SKIP LOCKED skips the rows this
+    # statement already deleted and returns the next ones: one "batch" then deletes them all.
     query =
       from(s in Span,
-        join: d in subquery(ids),
+        join: d in "cupel_prune_ids",
         on: s.trace_id == d.trace_id and s.span_id == d.span_id
       )
+      |> with_cte("cupel_prune_ids", as: ^ids, materialized: true)
 
     {deleted, _} = repo.delete_all(query, repo_opts)
     {:ok, deleted}

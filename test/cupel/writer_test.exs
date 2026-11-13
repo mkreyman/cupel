@@ -243,9 +243,8 @@ defmodule Cupel.WriterTest do
 
       Writer.enqueue(span(%{output: "hello"}), server: writer)
       assert_receive {:attempt, [first]}
-      # The failure has settled once its retry is scheduled; a :retry sent before that finds
-      # the insert still in flight and is a no-op.
-      assert_receive {:scheduled, {:retry, _}, _}
+      # A :retry that arrives while the insert still runs is ignored.
+      wait_settled(writer)
       send(writer, :retry)
       assert_receive {:attempt, [second]}
       assert first.output == second.output
