@@ -119,6 +119,16 @@ All notable changes to this project are documented in this file. The format foll
   `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge
   that does not answer within 30 s, and turns a judge error, raise, throw or exit into a
   score error without failing the result. No dependency is added (US-1.15).
+- The experiments screens: `/experiments` lists the experiments the viewer's scopes allow,
+  newest first, 50 per page, with a dataset filter; `/experiments/:id` shows the summary
+  over all results, the run status (Finished, Running, or Stopped after 5 minutes with no
+  new result, re-read every 2 s while Running) and the results 50 per page with each
+  scorer's score and reason; `/experiments/compare?a=&b=` puts two experiments of one
+  dataset side by side with B - A per example and per mean, and refuses two datasets.
+  Comparing needs a screen 1024 px wide. New reads `Cupel.Evals.list_experiments/1`,
+  `count_experiments/1`, `get_experiment/2`, `list_results/2`, `count_results/2` and
+  `compare/3`; `summary/2` also returns `finished_at` and `stalled` (option
+  `:stopped_after`), measured with the database's clock (US-1.17).
 
 ### Fixed
 

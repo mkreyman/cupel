@@ -647,6 +647,240 @@ body.cupel {
   }
 }
 
+/* Experiments (US-1.17): the list, one experiment's results, and the compare table. */
+.cupel-run-status {
+  margin: 12px 0;
+  font-weight: 600;
+}
+
+.cupel-run-status.cupel-run-running,
+.cupel-status.cupel-run-running {
+  color: var(--cupel-info);
+}
+
+.cupel-status.cupel-run-running {
+  background: var(--cupel-info-soft);
+  border-color: var(--cupel-info);
+}
+
+.cupel-run-status.cupel-run-stopped,
+.cupel-status.cupel-run-stopped {
+  color: var(--cupel-error);
+}
+
+.cupel-summary dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-summary dl > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 96px;
+}
+
+.cupel-summary dt {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-muted);
+  overflow-wrap: anywhere;
+}
+
+.cupel-summary dd {
+  margin: 0;
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cupel-summary-n {
+  font-size: 13px;
+  color: var(--cupel-muted);
+}
+
+.cupel-compare-with {
+  align-items: flex-end;
+}
+
+.cupel-compare-with select {
+  min-height: 44px;
+}
+
+.cupel-button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 0 20px;
+  border-radius: var(--cupel-radius);
+  border: 1px solid var(--cupel-accent);
+  background: var(--cupel-accent);
+  color: var(--cupel-surface);
+  cursor: pointer;
+}
+
+.cupel-cell-input,
+.cupel-cell-output {
+  font-family: var(--cupel-mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  min-width: 12ch;
+}
+
+.cupel-cell-error {
+  color: var(--cupel-error);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cupel-score-label {
+  display: none;
+}
+
+.cupel-score-reason,
+.cupel-score-error {
+  display: block;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--cupel-muted);
+}
+
+.cupel-score-error {
+  color: var(--cupel-error);
+}
+
+.cupel-compare th[scope="colgroup"] {
+  text-align: center;
+  border-left: 1px solid var(--cupel-border);
+}
+
+.cupel-compare .cupel-compare-a {
+  border-left: 1px solid var(--cupel-border);
+}
+
+.cupel-compare-means th,
+.cupel-compare-means td {
+  font-weight: 600;
+  background: var(--cupel-bg);
+}
+
+.cupel-compare tbody th {
+  font-family: var(--cupel-mono);
+  font-size: 13px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--cupel-text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.cupel-compare-wrap {
+  margin-top: 12px;
+}
+
+.cupel-diff-up {
+  color: #2f7a35;
+  font-weight: 600;
+}
+
+.cupel-diff-down {
+  color: var(--cupel-error);
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cupel-diff-up {
+    color: #86d08c;
+  }
+}
+
+/* The compare table needs a desktop: below 1024 px only the message shows. */
+.cupel-compare-desktop-only {
+  display: none;
+}
+
+@media (max-width: 1023.98px) {
+  .cupel-compare-wrap {
+    display: none;
+  }
+
+  .cupel-compare-desktop-only {
+    display: block;
+  }
+}
+
+/* Phone width: each experiment and each result is a card. */
+@media (max-width: 720px) {
+  .cupel-cards tr.cupel-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 12px;
+    row-gap: 4px;
+    margin: 0 0 10px;
+    padding: 6px 12px 10px;
+    background: var(--cupel-surface);
+    border: 1px solid var(--cupel-border);
+    border-radius: var(--cupel-radius);
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-name {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-status {
+    order: 2;
+  }
+
+  .cupel-cards tr.cupel-experiment::after {
+    content: "";
+    order: 2;
+    flex-basis: 100%;
+  }
+
+  .cupel-cards tr.cupel-experiment td {
+    order: 3;
+  }
+
+  .cupel-cards tr.cupel-experiment .cupel-cell-results::after {
+    content: " results";
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-input,
+  .cupel-cards tr.cupel-result .cupel-cell-output {
+    flex-basis: 100%;
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-score {
+    text-align: left;
+  }
+
+  .cupel-cards .cupel-score-label {
+    display: inline;
+    color: var(--cupel-muted);
+    margin-right: 4px;
+  }
+
+  .cupel-cards tr.cupel-result .cupel-cell-error {
+    flex-basis: 100%;
+  }
+
+  .cupel-compare-with .cupel-button {
+    width: 100%;
+  }
+}
+
 /* The 403 page. */
 .cupel-forbidden-wrap {
   max-width: 560px;

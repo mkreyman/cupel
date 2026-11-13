@@ -17,6 +17,7 @@ defmodule Cupel.Result do
           status: :ok | :error | :timeout | nil,
           error: String.t() | nil,
           duration_us: non_neg_integer() | nil,
+          example: Cupel.Example.t() | nil,
           inserted_at: DateTime.t() | nil
         }
 
@@ -28,6 +29,8 @@ defmodule Cupel.Result do
     field :status, Ecto.Enum, values: [:ok, :error, :timeout]
     field :error, :string
     field :duration_us, :integer
+    # Virtual: the result's example, filled by Cupel.Evals.list_results/2.
+    field :example, :any, virtual: true
     timestamps(type: :utc_datetime_usec, updated_at: false)
   end
 end

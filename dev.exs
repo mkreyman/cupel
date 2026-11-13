@@ -73,6 +73,10 @@ defmodule Cupel.Dev.DemoEval do
 
   @impl Cupel.Eval
   def task(%{"q" => q}) do
+    # CUPEL_DEMO_EVAL_SLEEP_MS slows each example down, so the experiment screen's
+    # Running status can be watched counting up (US-1.17).
+    if ms = System.get_env("CUPEL_DEMO_EVAL_SLEEP_MS"), do: Process.sleep(String.to_integer(ms))
+
     case Map.fetch(@answers, q) do
       {:ok, answer} -> {:ok, answer}
       :error -> {:error, :model_refused}
@@ -118,7 +122,44 @@ defmodule Demo.EvalSeed do
       end
     end
 
+    seed_experiments(dataset)
     :ok
+  end
+
+  # Two finished experiments on the dataset for the experiments screens (US-1.17):
+  # "baseline" fails the angry customer; "escalation-fix" fixes it and breaks the invoice
+  # question, so the compare screen shows one gain and one loss. A run of an existing name
+  # resumes it, so a reboot stores nothing new.
+  @baseline %{
+    "printer offline" => "Ticket created: printer",
+    "password reset" => "Ticket created: password",
+    "vpn drops" => "Ticket created: vpn",
+    "invoice question" => "Routed to billing"
+  }
+
+  defp seed_experiments(dataset) do
+    fixed =
+      @baseline
+      |> Map.put("angry customer", "Escalated to a human")
+      |> Map.put("invoice question", "Routed to sales")
+
+    for {name, version, answers} <- [
+          {"baseline", "rules-v1", @baseline},
+          {"escalation-fix", "rules-v2", fixed}
+        ] do
+      task = fn %{"q" => q} ->
+        case Map.fetch(answers, q) do
+          {:ok, answer} -> {:ok, answer}
+          :error -> {:error, :model_refused}
+        end
+      end
+
+      {:ok, _} =
+        Cupel.Evals.run(dataset.id, task, [Cupel.Scorers.ExactMatch, Cupel.Scorers.Contains],
+          name: name,
+          task_version: version
+        )
+    end
   end
 end
 
@@ -479,9 +520,10 @@ Task.async(fn ->
   Demo.Seed.run(System.get_env("CUPEL_DEMO_SEED", "week"))
   Demo.EvalSeed.run()
 
-  # CUPEL_DEMO_EVAL=<module>: run that eval as mix cupel.eval would, then exit (US-1.14).
+  # CUPEL_DEMO_EVAL="<module> [--name N]": run that eval as mix cupel.eval would, then
+  # exit (US-1.14).
   if eval = System.get_env("CUPEL_DEMO_EVAL") do
-    code = Cupel.Evals.CLI.run([eval], config: Cupel.Config.get(), shell: Mix.shell())
+    code = Cupel.Evals.CLI.run(String.split(eval), config: Cupel.Config.get(), shell: Mix.shell())
     System.stop(code)
     Process.sleep(:infinity)
   end

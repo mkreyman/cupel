@@ -48,6 +48,9 @@ defmodule Cupel.Router do
   Defines the dashboard routes under `path`: the trace list at `path`, one trace at
   `path/traces/:trace_id`, the `path/forbidden` page and the asset routes, all in one
   `live_session`. See the module documentation for the options.
+
+  The experiments screens are `path/experiments`, `path/experiments/:id` and
+  `path/experiments/compare?a=:id&b=:id`.
   """
   defmacro cupel_dashboard(path, opts \\ []) do
     opts =
@@ -75,6 +78,10 @@ defmodule Cupel.Router do
           get "/forbidden", Cupel.Web.Forbidden, access, as: :"#{session_name}_forbidden"
           live "/", Cupel.Web.TraceListLive, :index, route_opts
           live "/traces/:trace_id", Cupel.Web.TraceDetailLive, :show, route_opts
+          live "/experiments", Cupel.Web.ExperimentListLive, :index, route_opts
+          # Before /experiments/:id, so "compare" is never read as an id.
+          live "/experiments/compare", Cupel.Web.ExperimentCompareLive, :compare, route_opts
+          live "/experiments/:id", Cupel.Web.ExperimentLive, :show, route_opts
         end
       end
     end

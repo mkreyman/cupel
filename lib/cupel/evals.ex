@@ -23,6 +23,7 @@ defmodule Cupel.Evals do
   import Ecto.Query
 
   alias Cupel.Config
+  alias Cupel.Dataset
   alias Cupel.Datasets
   alias Cupel.Example
   alias Cupel.Experiment
@@ -34,6 +35,9 @@ defmodule Cupel.Evals do
 
   @page_size 500
   @read_timeout 5_000
+  @stopped_after 300_000
+  @list_page_size 50
+  @max_page_size 200
   @int8_max 9_223_372_036_854_775_807
 
   @typedoc """
@@ -49,7 +53,9 @@ defmodule Cupel.Evals do
           done: non_neg_integer(),
           errors: non_neg_integer(),
           timeouts: non_neg_integer(),
-          means: %{optional(String.t()) => {float(), pos_integer()}}
+          means: %{optional(String.t()) => {float(), pos_integer()}},
+          finished_at: DateTime.t() | nil,
+          stalled: boolean()
         }
 
   @doc """
@@ -165,7 +171,7 @@ defmodule Cupel.Evals do
 
   defp start(dataset, task_fun, run_opts, opts, config) do
     experiment = experiment!(dataset, run_opts, opts, config)
-    skipped = count_results(experiment.id, config)
+    skipped = stored_count(experiment.id, config)
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
@@ -203,7 +209,7 @@ defmodule Cupel.Evals do
     config.repo.one(query, repo_opts(config))
   end
 
-  defp count_results(experiment_id, config) do
+  defp stored_count(experiment_id, config) do
     query = from(r in Result, where: r.experiment_id == ^experiment_id, select: count(r.id))
     config.repo.one(query, repo_opts(config))
   end
@@ -446,9 +452,12 @@ defmodule Cupel.Evals do
   @doc """
   Counts an experiment's examples (those of its dataset), stored results, errors and
   timeouts, and per scorer name the mean score over its ok results that hold one, as
-  `{mean, scored}`, in one query. Returns `{:error, :not_found}` when the experiment does
-  not exist or its scope is outside `opts[:scopes]`. Options: `:config`, `:scopes`,
-  `:timeout`.
+  `{mean, scored}`, in one query. It also returns the experiment's `finished_at` and
+  `stalled`: true when no result was stored within `:stopped_after` ms (default 300,000)
+  of the database's clock, the start counting as the first activity, so a screen tells a
+  running experiment from one whose process went away without reading an application
+  clock. Returns `{:error, :not_found}` when the experiment does not exist or its scope
+  is outside `opts[:scopes]`. Options: `:config`, `:scopes`, `:timeout`, `:stopped_after`.
   """
   @spec summary(term(), keyword()) :: {:ok, summary()} | {:error, :not_found} | error()
   def summary(experiment_id, opts \\ []) do
@@ -465,12 +474,15 @@ defmodule Cupel.Evals do
   defp summary_query(experiment_id, scopes, opts, config) do
     p = Migration.quote_ident(config.prefix)
 
+    # The timestamps are UTC without a time zone, so "now" is the database's clock read in
+    # UTC: no application clock is read, and a session time zone cannot shift it.
     sql = """
     WITH x AS (
-      SELECT id, dataset_id FROM #{p}.cupel_experiments
+      SELECT id, dataset_id, started_at, finished_at FROM #{p}.cupel_experiments
       WHERE id = $1 AND ($2::text[] IS NULL OR scope = ANY($2::text[]))
     ), r AS (
-      SELECT status, scores FROM #{p}.cupel_results WHERE experiment_id = (SELECT id FROM x)
+      SELECT status, scores, inserted_at FROM #{p}.cupel_results
+      WHERE experiment_id = (SELECT id FROM x)
     )
     SELECT
       (SELECT count(*) FROM x),
@@ -484,11 +496,14 @@ defmodule Cupel.Evals do
          FROM r, jsonb_each(r.scores) AS s
          WHERE r.status = 'ok' AND jsonb_typeof(s.value->'score') = 'number'
          GROUP BY s.key
-       ) m)
+       ) m),
+      (SELECT finished_at FROM x),
+      coalesce((SELECT max(inserted_at) FROM r), (SELECT started_at FROM x))
+        < (now() AT TIME ZONE 'UTC') - make_interval(secs => $3::float8)
     """
 
     timeout = Keyword.get(opts, :timeout, @read_timeout)
-    params = [experiment_id, if(scopes == :all, do: nil, else: scopes)]
+    params = [experiment_id, if(scopes == :all, do: nil, else: scopes), stopped_after(opts)]
 
     case config.repo.query(sql, params, timeout: timeout) do
       # Store.guard maps the exception to :timeout or :unavailable.
@@ -498,16 +513,286 @@ defmodule Cupel.Evals do
       {:ok, %{rows: [[0 | _]]}} ->
         {:error, :not_found}
 
-      {:ok, %{rows: [[1, examples, done, errors, timeouts, means]]}} ->
+      {:ok, %{rows: [[1, examples, done, errors, timeouts, means, finished_at, stalled]]}} ->
         {:ok,
          %{
            examples: examples,
            done: done,
            errors: errors,
            timeouts: timeouts,
-           means: Map.new(means, fn {name, [mean, n]} -> {name, {mean / 1, n}} end)
+           means: Map.new(means, fn {name, [mean, n]} -> {name, {mean / 1, n}} end),
+           finished_at: utc(finished_at),
+           stalled: stalled == true
          }}
     end
+  end
+
+  defp utc(nil), do: nil
+  defp utc(%NaiveDateTime{} = at), do: DateTime.from_naive!(at, "Etc/UTC")
+  defp utc(%DateTime{} = at), do: at
+
+  # The stopped threshold in seconds, from :stopped_after in ms.
+  defp stopped_after(opts) do
+    case Keyword.get(opts, :stopped_after) do
+      ms when is_integer(ms) and ms >= 0 -> ms / 1000
+      _ -> @stopped_after / 1000
+    end
+  end
+
+  ## Reading experiments and results (the dashboard's and the MCP tools' reads)
+
+  @doc """
+  Lists experiments newest first (`started_at`, then `id`, descending), each with its
+  `dataset_name`, `result_count` and `stalled` (true when no result was stored within
+  `:stopped_after` ms, default 300,000, of the database's clock; the start counts as the
+  first activity). Options: `:config`, `:scopes` (filtering on the experiment's scope),
+  `:timeout`, `:limit` (default 50, at most 200), `:offset`, `:stopped_after` and the
+  filter `:dataset_id`, which narrows what `:scopes` allows and never widens it.
+  """
+  @spec list_experiments(keyword()) :: {:ok, [Experiment.t()]} | error()
+  def list_experiments(opts \\ []) do
+    with {:ok, query} <- experiments_query(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(x in query,
+          order_by: [desc: x.started_at, desc: x.id],
+          limit: ^limit(opts),
+          offset: ^offset(opts)
+        )
+
+      Store.guard(fn ->
+        {:ok, config.repo.all(with_activity(query, opts), read_opts(opts, config))}
+      end)
+    else
+      :none -> {:ok, []}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  @doc "Counts the experiments `list_experiments/1` matches, ignoring `:limit` and `:offset`."
+  @spec count_experiments(keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_experiments(opts \\ []) do
+    with {:ok, query} <- experiments_query(opts),
+         {:ok, config} <- config(opts) do
+      query = select(query, [x], count(x.id))
+      Store.guard(fn -> {:ok, config.repo.one(query, read_opts(opts, config))} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  @doc """
+  Returns the experiment with `id`, filled as `list_experiments/1` fills it, or
+  `{:error, :not_found}` when there is none or its scope is outside `opts[:scopes]`.
+  """
+  @spec get_experiment(term(), keyword()) ::
+          {:ok, Experiment.t()} | {:error, :not_found} | error()
+  def get_experiment(id, opts \\ []) do
+    with :ok <- valid_id(id),
+         {:ok, query} <- visible_experiments(opts),
+         {:ok, config} <- config(opts) do
+      query = query |> where([x], x.id == ^id) |> with_activity(opts)
+
+      Store.guard(fn -> query |> config.repo.one(read_opts(opts, config)) |> found() end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  @doc """
+  Lists the results of experiment `experiment_id` by example id, each with its `example`,
+  or `{:ok, []}` when the experiment does not exist or its scope is outside
+  `opts[:scopes]`. Options: `:config`, `:scopes`, `:timeout`, `:limit` (default 50, at
+  most 200), `:offset`.
+  """
+  @spec list_results(term(), keyword()) :: {:ok, [Result.t()]} | error()
+  def list_results(experiment_id, opts \\ []) do
+    with :ok <- valid_id(experiment_id),
+         {:ok, query} <- results_query(experiment_id, opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from([r, e] in query,
+          order_by: [asc: r.example_id],
+          limit: ^limit(opts),
+          offset: ^offset(opts),
+          select: %{r | example: e}
+        )
+
+      Store.guard(fn -> {:ok, config.repo.all(query, read_opts(opts, config))} end)
+    else
+      :none -> {:ok, []}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  @doc "Counts the results `list_results/2` returns, ignoring `:limit` and `:offset`."
+  @spec count_results(term(), keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_results(experiment_id, opts \\ []) do
+    with :ok <- valid_id(experiment_id),
+         {:ok, query} <- results_query(experiment_id, opts),
+         {:ok, config} <- config(opts) do
+      query = select(query, [r], count(r.id))
+      Store.guard(fn -> {:ok, config.repo.one(query, read_opts(opts, config))} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  @typedoc """
+  One row of `compare/3`: an example of the shared dataset and each experiment's result
+  for it, `nil` where that experiment has none.
+  """
+  @type compare_row :: %{example: Example.t(), a: Result.t() | nil, b: Result.t() | nil}
+
+  @doc """
+  Puts experiments `a_id` and `b_id` side by side: one row per example of their shared
+  dataset, by example id, paged by `:limit` (default 50, at most 200) and `:offset`.
+
+  Returns `{:error, :not_found}` when either experiment does not exist or its scope is
+  outside `opts[:scopes]`, and `{:error, :different_datasets}` when they ran on different
+  datasets. Options: `:config`, `:scopes`, `:timeout`, `:limit`, `:offset`.
+  """
+  @spec compare(term(), term(), keyword()) ::
+          {:ok, [compare_row()]} | {:error, :not_found | :different_datasets} | error()
+  def compare(a_id, b_id, opts \\ []) do
+    with :ok <- valid_id(a_id),
+         :ok <- valid_id(b_id),
+         {:ok, experiments} <- visible_experiments(opts),
+         {:ok, config} <- config(opts) do
+      Store.guard(fn -> compare_rows(a_id, b_id, experiments, opts, config) end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp compare_rows(a_id, b_id, experiments, opts, config) do
+    pair =
+      from(x in experiments, where: x.id in ^[a_id, b_id], select: {x.id, x.dataset_id})
+
+    found = Map.new(config.repo.all(pair, read_opts(opts, config)))
+
+    case {Map.fetch(found, a_id), Map.fetch(found, b_id)} do
+      {{:ok, dataset_id}, {:ok, dataset_id}} ->
+        query =
+          from(e in Example,
+            left_join: ra in Result,
+            on: ra.example_id == e.id and ra.experiment_id == ^a_id,
+            left_join: rb in Result,
+            on: rb.example_id == e.id and rb.experiment_id == ^b_id,
+            where: e.dataset_id == ^dataset_id,
+            order_by: [asc: e.id],
+            limit: ^limit(opts),
+            offset: ^offset(opts),
+            select: %{example: e, a: ra, b: rb}
+          )
+
+        {:ok, config.repo.all(query, read_opts(opts, config))}
+
+      {{:ok, _}, {:ok, _}} ->
+        {:error, :different_datasets}
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  # The experiments the caller may see, or :none when that is none at all.
+  defp visible_experiments(opts) do
+    query = from(x in Experiment, as: :experiment)
+
+    case scopes(opts) do
+      {:ok, :all} -> {:ok, query}
+      {:ok, scopes} -> {:ok, where(query, [x], x.scope in ^scopes)}
+      :none -> :none
+    end
+  end
+
+  defp found(nil), do: {:error, :not_found}
+  defp found(row), do: {:ok, row}
+
+  defp experiments_query(opts) do
+    with {:ok, query} <- visible_experiments(opts) do
+      dataset_filter(query, Keyword.fetch(opts, :dataset_id))
+    end
+  end
+
+  # The :dataset_id filter narrows what :scopes allows; an id that is not one sees nothing.
+  defp dataset_filter(query, :error), do: {:ok, query}
+
+  defp dataset_filter(query, {:ok, id}) do
+    with :ok <- valid_id(id), do: {:ok, where(query, [x], x.dataset_id == ^id)}
+  end
+
+  # The dataset name, the result count and the stalled flag, from one lateral aggregate
+  # over the experiment's results (the unique (experiment_id, example_id) index).
+  defp with_activity(query, opts) do
+    activity =
+      from(r in Result,
+        where: r.experiment_id == parent_as(:experiment).id,
+        select: %{n: count(r.id), last: max(r.inserted_at)}
+      )
+
+    from(x in query,
+      join: d in Dataset,
+      on: d.id == x.dataset_id,
+      left_lateral_join: a in subquery(activity),
+      on: true,
+      select: %{
+        x
+        | dataset_name: d.name,
+          result_count: a.n,
+          stalled:
+            fragment(
+              "coalesce(?, ?) < (now() AT TIME ZONE 'UTC') - make_interval(secs => ?::float8)",
+              a.last,
+              x.started_at,
+              ^stopped_after(opts)
+            )
+      }
+    )
+  end
+
+  # The results of a visible experiment, joined to their examples.
+  defp results_query(experiment_id, opts) do
+    with {:ok, experiments} <- visible_experiments(opts) do
+      ids = select(experiments, [x], x.id)
+
+      {:ok,
+       from(r in Result,
+         join: e in Example,
+         on: e.id == r.example_id,
+         where: r.experiment_id == ^experiment_id and r.experiment_id in subquery(ids)
+       )}
+    end
+  end
+
+  defp limit(opts) do
+    case Keyword.get(opts, :limit) do
+      n when is_integer(n) and n > 0 -> min(n, @max_page_size)
+      _ -> @list_page_size
+    end
+  end
+
+  defp offset(opts) do
+    case Keyword.get(opts, :offset) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 0
+    end
+  end
+
+  # The reads use the instance's prefix and the caller's :timeout (default 5,000 ms).
+  defp read_opts(opts, config) do
+    timeout =
+      case Keyword.get(opts, :timeout) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @read_timeout
+      end
+
+    [prefix: config.prefix, timeout: timeout]
   end
 
   ## Options
