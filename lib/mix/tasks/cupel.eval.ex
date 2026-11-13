@@ -17,7 +17,10 @@ defmodule Mix.Tasks.Cupel.Eval do
   instance is not started, or the database fails. After a run it exits 2 when
   `--fail-on-error` is given and an example of the experiment errored or timed out, or
   when a scorer's mean is below its `--min-score SCORER=X` (X from 0 to 1, repeatable; a
-  scorer with no scored example fails it). Otherwise it exits 0, even when examples
+  scorer with no scored example fails it). With either flag it also exits 2 when the
+  experiment is still unfinished after the run (another run of it holds some examples, or
+  examples were added during the run), naming how many have no result, because its counts
+  and means then cover only part of the dataset. Otherwise it exits 0, even when examples
   failed, so a CI step needs one of the two flags to fail on a broken eval.
 
   It starts the host application, so the Cupel instance in its supervision tree provides
