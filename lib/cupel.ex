@@ -11,11 +11,34 @@ defmodule Cupel do
 
   Every option is validated at start; a bad option fails the boot with an error that
   names it. Cupel reads no application environment.
+
+  ## Recording spans
+
+  Wrap a step in `trace/3` (a new trace) or `span/3` (a child of the current span), fill
+  the open span with `annotate/1`, or record a finished call with `record_llm_call/1`:
+
+      Cupel.trace("support.reply", [kind: :agent, scope: tenant_id], fn ->
+        Cupel.span("llm.chat", [kind: :llm], fn ->
+          {:ok, reply} = MyApp.LLM.chat(messages)
+          Cupel.annotate(model: reply.model, input_tokens: reply.usage.input, output: reply.text)
+          reply
+        end)
+      end)
+
+  The calling process only sends each span to the writer; it never waits on the database.
+  The trace follows work handed to another process when that process attaches the context:
+
+      ctx = Cupel.Context.current()
+      Task.async(fn -> Cupel.Context.attach(ctx); Cupel.span("tool", [kind: :tool], fun) end)
   """
 
   use Supervisor
 
   alias Cupel.Config
+  alias Cupel.Context
+
+  @span_fields [:model, :provider, :input, :output, :input_tokens, :output_tokens, :cost]
+  @kinds [:llm, :tool, :agent, :chain, :retriever, :embedding, :other]
 
   require Logger
 
@@ -80,4 +103,296 @@ defmodule Cupel do
 
     Supervisor.init(children, strategy: :one_for_one)
   end
+
+  ## Instrumentation
+
+  @typedoc """
+  Options of `trace/3` and `span/3`: `:kind` (default `:chain`), `:scope` and `:instance`
+  (inherited from the parent span; default nil and `Cupel`), `:input`, `:model`,
+  `:provider`, `:attributes` (a map) and `:sink` (a 1-arity function that receives the
+  span map; default the writer of `:instance`).
+  """
+  @type span_opts :: keyword()
+
+  @doc """
+  Runs `fun` as the root span of a new trace and returns its value unchanged. The span is
+  sent when `fun` returns or fails; a raise, throw or exit is recorded as an error span and
+  then propagates with its original stacktrace.
+
+      Cupel.trace("agent.run", [kind: :agent, scope: account_id], fn -> run_agent(input) end)
+  """
+  @spec trace(String.t(), span_opts(), (-> result)) :: result when result: term()
+  def trace(name, opts, fun) when is_function(fun, 0), do: run_span(name, opts, nil, fun)
+
+  @doc """
+  Runs `fun` as a child of the current span (`Cupel.Context.current/0`) and returns its
+  value unchanged; with no current span it starts a new trace, as `trace/3` does.
+
+      Cupel.span("tool.lookup_order", [kind: :tool, input: %{"id" => id}], fn ->
+        Orders.get(id)
+      end)
+  """
+  @spec span(String.t(), span_opts(), (-> result)) :: result when result: term()
+  def span(name, opts, fun) when is_function(fun, 0),
+    do: run_span(name, opts, Context.current(), fun)
+
+  @doc """
+  Merges `fields` into the innermost span this process has open: `:model`, `:provider`,
+  `:input`, `:output`, `:input_tokens`, `:output_tokens` and `:cost` set those fields, any
+  other key goes into the span's attributes under its string name. Returns `:ok`, and does
+  nothing outside a span.
+
+      Cupel.annotate(model: "claude-sonnet-4-5", input_tokens: 812, temperature: 0.2)
+  """
+  @spec annotate(keyword() | map()) :: :ok
+  def annotate(fields) when is_list(fields) or is_map(fields) do
+    case Context.stack() do
+      [%{fields: %{} = current} = entry | rest] ->
+        Context.put_stack([%{entry | fields: merge_fields(current, fields)} | rest])
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  def annotate(_fields), do: :ok
+
+  @doc """
+  Records an LLM call that already finished, as one span of kind `:llm`, parented on the
+  current span when there is one and a new trace otherwise. `fields` needs `:model`; it
+  may carry `:provider`, `:input`, `:output`, `:input_tokens`, `:output_tokens`, `:cost`,
+  `:duration_us` (default 0), `:started_at` (default now minus the duration), `:error`
+  (which makes the status `:error`), `:name` (default `"llm"`), `:scope`, `:instance`,
+  `:sink`; any other key goes into the attributes. Returns `:ok`, or
+  `{:error, {:missing, :model}}` without sending anything.
+
+      Cupel.record_llm_call(%{model: "gpt-5", input_tokens: 120, output_tokens: 40, duration_us: 950_000})
+  """
+  @spec record_llm_call(map() | keyword()) :: :ok | {:error, {:missing, :model}}
+  def record_llm_call(fields) when is_list(fields) or is_map(fields) do
+    fields = Map.new(fields)
+
+    case Map.get(fields, :model) do
+      nil -> {:error, {:missing, :model}}
+      _model -> send_llm_call(fields)
+    end
+  rescue
+    _ -> {:error, {:missing, :model}}
+  end
+
+  def record_llm_call(_fields), do: {:error, {:missing, :model}}
+
+  defp send_llm_call(fields) do
+    parent = Context.current()
+    {scope, instance} = inherit(fields, parent)
+    duration_us = non_neg_int(Map.get(fields, :duration_us))
+
+    started_at =
+      case Map.get(fields, :started_at) do
+        %DateTime{} = at -> at
+        _ -> DateTime.add(now(), -duration_us, :microsecond)
+      end
+
+    {error, status} =
+      case Map.get(fields, :error) do
+        nil -> {nil, :ok}
+        text when is_binary(text) -> {text, :error}
+        other -> {inspect(other), :error}
+      end
+
+    known = @span_fields ++ [:duration_us, :started_at, :error, :name, :scope, :instance, :sink]
+
+    span =
+      fields
+      |> Map.take(@span_fields)
+      |> Map.merge(%{
+        trace_id: if(parent, do: parent.trace_id, else: Context.new_id(16)),
+        span_id: Context.new_id(8),
+        parent_span_id: parent && parent.span_id,
+        scope: scope,
+        kind: :llm,
+        name: to_string(Map.get(fields, :name, "llm")),
+        status: status,
+        error: error,
+        started_at: started_at,
+        duration_us: duration_us,
+        attributes: fields |> Map.drop(known) |> string_keys()
+      })
+
+    deliver(span, Map.get(fields, :sink), instance)
+  end
+
+  defp run_span(name, opts, parent, fun) do
+    {scope, instance} = inherit(Map.new(opts), parent)
+    trace_id = if parent, do: parent.trace_id, else: Context.new_id(16)
+
+    ctx = %Context{
+      trace_id: trace_id,
+      span_id: Context.new_id(8),
+      scope: scope,
+      instance: instance
+    }
+
+    previous = Context.stack()
+    :ok = Context.put_stack([%{ctx: ctx, fields: %{}} | previous])
+
+    run = %{
+      name: name,
+      opts: opts,
+      parent: parent,
+      ctx: ctx,
+      previous: previous,
+      started_at: now(),
+      started: System.monotonic_time()
+    }
+
+    try do
+      result = fun.()
+      finish(run, :ok, nil)
+      result
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        finish(run, :error, {Exception.format_banner(kind, reason), stacktrace})
+        :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  defp finish(run, status, error) do
+    %{name: name, opts: opts, parent: parent, ctx: ctx, previous: previous} = run
+    %{started_at: started_at, started: started} = run
+
+    annotated =
+      case Context.stack() do
+        [%{ctx: ^ctx, fields: %{} = fields} | _] -> fields
+        _ -> %{}
+      end
+
+    :ok = Context.put_stack(previous)
+
+    duration_us =
+      System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
+
+    {error_text, error_attrs} =
+      case error do
+        nil ->
+          {nil, %{}}
+
+        {banner, stacktrace} ->
+          {banner, %{"exception.stacktrace" => format_stacktrace(stacktrace)}}
+      end
+
+    base = %{
+      trace_id: ctx.trace_id,
+      span_id: ctx.span_id,
+      parent_span_id: parent && parent.span_id,
+      scope: ctx.scope,
+      kind: kind(Keyword.get(opts, :kind)),
+      name: to_string(name),
+      model: nil,
+      provider: nil,
+      input: nil,
+      output: nil,
+      input_tokens: nil,
+      output_tokens: nil,
+      cost: nil,
+      status: status,
+      error: error_text,
+      started_at: started_at,
+      duration_us: max(duration_us, 0),
+      attributes: opts |> Keyword.get(:attributes, %{}) |> string_keys()
+    }
+
+    span =
+      base
+      |> Map.merge(Map.new(Keyword.take(opts, [:input, :model, :provider])))
+      |> merge_fields(annotated)
+      |> Map.update!(:attributes, &Map.merge(&1, error_attrs))
+
+    deliver(span, Keyword.get(opts, :sink), ctx.instance)
+  rescue
+    _ -> :ok
+  end
+
+  # :scope and :instance come from the options when given, else from the parent context.
+  defp inherit(fields, parent), do: {scope(fields, parent), instance(fields, parent)}
+
+  defp scope(fields, parent) do
+    case Map.fetch(fields, :scope) do
+      {:ok, scope} when is_binary(scope) or is_nil(scope) -> scope
+      _ -> parent && parent.scope
+    end
+  end
+
+  defp instance(fields, parent) do
+    case Map.get(fields, :instance) do
+      instance when is_atom(instance) and not is_nil(instance) -> instance
+      _ when is_nil(parent) -> Cupel
+      _ -> parent.instance
+    end
+  end
+
+  # Known span fields replace the span's, every other key goes into its attributes.
+  defp merge_fields(span, fields) do
+    Enum.reduce(fields, span, fn
+      {:attributes, %{} = attrs}, acc ->
+        Map.update(acc, :attributes, string_keys(attrs), &Map.merge(&1, string_keys(attrs)))
+
+      {key, value}, acc when key in @span_fields ->
+        Map.put(acc, key, value)
+
+      {key, value}, acc ->
+        Map.update(
+          acc,
+          :attributes,
+          %{to_string(key) => value},
+          &Map.put(&1, to_string(key), value)
+        )
+    end)
+  end
+
+  defp deliver(span, sink, instance) do
+    sink = if is_function(sink, 1), do: sink, else: default_sink(instance)
+    sink.(span)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  # The writer of the span's instance, its mailbox bounded by that instance's buffer size.
+  defp default_sink(instance) do
+    fn span ->
+      bound =
+        case Config.fetch(instance) do
+          {:ok, config} -> [max_queue: config.writer_buffer_size]
+          :error -> []
+        end
+
+      Cupel.Writer.enqueue(
+        span,
+        [instance: instance, server: Module.concat(instance, "Writer")] ++ bound
+      )
+    end
+  end
+
+  defp kind(kind) when kind in @kinds, do: kind
+  defp kind(_), do: :chain
+
+  defp string_keys(%{} = map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
+  defp string_keys(_), do: %{}
+
+  defp non_neg_int(n) when is_integer(n) and n >= 0, do: n
+  defp non_neg_int(_), do: 0
+
+  defp format_stacktrace(stacktrace) do
+    Exception.format_stacktrace(stacktrace)
+  rescue
+    _ -> inspect(stacktrace)
+  end
+
+  defp now, do: DateTime.utc_now()
 end

@@ -21,6 +21,7 @@ defmodule Cupel.Writer do
 
   alias Cupel.Backoff
   alias Cupel.Config
+  alias Cupel.Cost
   alias Cupel.Redactor
 
   @default_max_queue 10_000
@@ -123,7 +124,9 @@ defmodule Cupel.Writer do
        failures: 0,
        backoff_ms: nil,
        retry_ref: nil,
-       flush_ref: nil
+       flush_ref: nil,
+       # Models already warned about as unpriced (Cupel.Cost), once per writer.
+       warned: MapSet.new()
      }}
   end
 
@@ -131,10 +134,12 @@ defmodule Cupel.Writer do
   def handle_cast({:span, span}, state) do
     case Redactor.run(span, state.config.redactors) do
       {:ok, redacted} ->
+        # Priced once, after redaction and before buffering, so a retry never reprices.
+        {priced, warned} = Cost.apply(redacted, state.config.prices, state.warned)
         was_empty = state.len == 0
 
         state =
-          %{state | queue: :queue.in(redacted, state.queue), len: state.len + 1}
+          %{state | queue: :queue.in(priced, state.queue), len: state.len + 1, warned: warned}
           |> trim()
           |> schedule_tick_if(was_empty)
 
