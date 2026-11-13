@@ -96,6 +96,11 @@ defmodule Cupel.Router do
   they mean for `cupel_dashboard/2`. It answers JSON-RPC 2.0 POSTs (MCP 2025-06-18,
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
+
+  The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`. A mount
+  with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
+  `describe_tables` and `query_sql` (read-only SQL over Cupel's tables): every viewer
+  there already sees every scope. No other mount lists them.
   """
   defmacro cupel_mcp(path, opts \\ []) do
     opts =

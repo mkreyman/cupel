@@ -58,14 +58,30 @@ scope "/" do
 end
 ```
 
-The tools are `search_traces`, `get_trace` and `usage_summary`. Span input and output
-stay out of tool results unless you start Cupel with `mcp_include_content: true`, and
-each result is capped at `mcp_max_result_bytes` (default 32,768).
+The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`, which
+returns a markdown guide (`traces` or `evals`) on which tool answers which question. Span
+input and output stay out of tool results unless you start Cupel with
+`mcp_include_content: true`, and each result is capped at `mcp_max_result_bytes`
+(default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with:
 
 ```sh
 claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
+```
+
+A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
+`describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
+(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout), and the
+`sql` guide. Every viewer of such a mount already sees every scope; a router compiled
+in any other environment never lists these tools.
+
+To teach Claude Code about Cupel without an MCP round trip, write a skill holding the
+same guides:
+
+```sh
+mix cupel.gen.skill          # writes .claude/skills/cupel/SKILL.md
+mix cupel.gen.skill --force  # overwrites it
 ```
 
 On a production host, send the header your API pipeline expects:

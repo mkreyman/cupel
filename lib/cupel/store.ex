@@ -489,6 +489,13 @@ defmodule Cupel.Store do
 
   ## Errors
 
+  @doc false
+  # Runs `fun` (raw SQL against an instance's repo, as the MCP dev tools do) with the
+  # store's error rule: a timeout is {:error, :timeout}, any other database or connection
+  # failure {:error, :unavailable}.
+  @spec guard((-> result)) :: result | {:error, :timeout | :unavailable} when result: term()
+  def guard(fun), do: wrap(fun)
+
   # db_connection 2.10.2 / postgrex 0.22.4: a query past its :timeout makes the pool
   # disconnect and Postgrex cancel the statement, so the caller sees a Postgrex.Error with
   # code :query_canceled (a statement_timeout gives the same code); on an owned (sandbox)

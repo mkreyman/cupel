@@ -2,11 +2,13 @@ defmodule Cupel.MCP.Tools do
   @moduledoc false
 
   # The MCP tools, as data: name, description, inputSchema (JSON Schema with
-  # additionalProperties false), the handler and the list a too-large result is cut by.
-  # `tools/1` builds the list from the mount's options, so a later story adds its tools by
-  # mount type. Every handler reads through Cupel.Store with the viewer's scopes and the
-  # instance's dashboard_query_timeout; none writes.
+  # additionalProperties false), the {module, function} handler and the list a too-large
+  # result is cut by. `tools/1` builds the list from the mount's options, so a later story
+  # adds its tools by mount type. The trace tools read through Cupel.Store with the viewer's
+  # scopes and the instance's dashboard_query_timeout; no tool writes.
 
+  alias Cupel.MCP.Tools.Dev
+  alias Cupel.MCP.Tools.Guide
   alias Cupel.Store
   alias Cupel.Web.Load
 
@@ -18,17 +20,43 @@ defmodule Cupel.MCP.Tools do
           name: String.t(),
           description: String.t(),
           inputSchema: map(),
-          handler: atom(),
+          handler: {module(), atom()},
           list_key: atom() | nil
         }
 
-  @type context :: %{config: Cupel.Config.t(), scopes: Store.scopes(), now: DateTime.t()}
+  @typedoc "The viewer's request: config, scopes, the clock, and the mount (added by call/4)."
+  @type context :: %{
+          required(:config) => Cupel.Config.t(),
+          required(:scopes) => Store.scopes(),
+          required(:now) => DateTime.t(),
+          optional(:mount) => map()
+        }
 
-  @type outcome :: {:ok, map(), atom() | nil} | {:tool_error, String.t()}
+  @typedoc "A payload is a map encoded as JSON, or `{:text, markdown}` returned as is."
+  @type outcome :: {:ok, map() | {:text, String.t()}, atom() | nil} | {:tool_error, String.t()}
 
-  @doc "The tools of a mount with access options `mount`."
+  @dev_only "query_sql and describe_tables exist only on a dev mount."
+
+  @doc """
+  The tools of a mount with access options `mount`: the trace tools and load_guide on
+  every mount, and the SQL tools (Cupel.MCP.Tools.Dev) only on a dev mount.
+  """
   @spec tools(map()) :: [tool()]
-  def tools(_mount) do
+  def tools(mount) do
+    dev = if dev_mount?(mount), do: Dev.tools(), else: []
+    trace_tools() ++ Guide.tools(mount) ++ dev
+  end
+
+  @doc """
+  True when the mount lets every viewer in through `allow_dev: true` in `:dev` with no
+  resolver (Cupel.Web.Auth's dev rule): every viewer there already sees every scope, so
+  raw SQL bypasses nothing. A mount compiled in any other env is never a dev mount.
+  """
+  @spec dev_mount?(map()) :: boolean()
+  def dev_mount?(%{resolver: nil, allow_dev: true, env: :dev}), do: true
+  def dev_mount?(_mount), do: false
+
+  defp trace_tools do
     [
       %{
         name: "search_traces",
@@ -45,7 +73,7 @@ defmodule Cupel.MCP.Tools do
             "limit" => %{type: "integer", minimum: 1, maximum: 50, default: 20},
             "offset" => %{type: "integer", minimum: 0, default: 0}
           }),
-        handler: :search_traces,
+        handler: {__MODULE__, :search_traces},
         list_key: :traces
       },
       %{
@@ -61,7 +89,7 @@ defmodule Cupel.MCP.Tools do
             },
             ["trace_id"]
           ),
-        handler: :get_trace,
+        handler: {__MODULE__, :get_trace},
         list_key: :spans
       },
       %{
@@ -74,7 +102,7 @@ defmodule Cupel.MCP.Tools do
             "since" => since_schema(),
             "group_by" => %{type: "string", enum: ["model", "name", "scope"], default: "model"}
           }),
-        handler: :usage_summary,
+        handler: {__MODULE__, :usage_summary},
         list_key: :rows
       }
     ]
@@ -92,12 +120,15 @@ defmodule Cupel.MCP.Tools do
   @spec call(map(), String.t(), map(), context()) :: outcome() | :unknown
   def call(mount, name, args, context) do
     case Enum.find(tools(mount), &(&1.name == name)) do
+      nil when name in ["query_sql", "describe_tables"] ->
+        {:tool_error, @dev_only}
+
       nil ->
         :unknown
 
-      tool ->
+      %{handler: {module, fun}} = tool ->
         with {:ok, args} <- validate(args, tool.inputSchema),
-             {:ok, payload} <- apply(__MODULE__, tool.handler, [args, context]) do
+             {:ok, payload} <- apply(module, fun, [args, Map.put(context, :mount, mount)]) do
           {:ok, payload, tool.list_key}
         end
     end
@@ -229,7 +260,10 @@ defmodule Cupel.MCP.Tools do
 
   ## Arguments
 
-  defp object(properties, required \\ []) do
+  @doc false
+  # An object schema with additionalProperties false; the tool modules build theirs here.
+  @spec object(map(), [String.t()]) :: map()
+  def object(properties, required \\ []) do
     schema = %{type: "object", properties: properties, additionalProperties: false}
     if required == [], do: schema, else: Map.put(schema, :required, required)
   end
@@ -314,10 +348,13 @@ defmodule Cupel.MCP.Tools do
     ]
   end
 
-  defp store_error({:error, :timeout}, :range), do: {:tool_error, Load.timeout_message()}
+  @doc false
+  # A store error as the tool error a viewer reads: the dashboard's flash text.
+  @spec store_error(term(), :range | :no_range) :: {:tool_error, String.t()}
+  def store_error({:error, :timeout}, :range), do: {:tool_error, Load.timeout_message()}
 
-  defp store_error({:error, :timeout}, :no_range),
+  def store_error({:error, :timeout}, :no_range),
     do: {:tool_error, Load.timeout_no_range_message()}
 
-  defp store_error(_error, _kind), do: {:tool_error, Load.unavailable_message()}
+  def store_error(_error, _kind), do: {:tool_error, Load.unavailable_message()}
 end

@@ -83,3 +83,11 @@ All notable changes to this project are documented in this file. The format foll
   (32 KiB), content is left out unless `:mcp_include_content` is true, store errors are
   tool errors, and each call emits `[:cupel, :mcp, :call]`. `Cupel.Store.usage/1` gives
   calls, errors, tokens, cost and p95 per model, name or scope (US-1.19).
+- MCP `load_guide` on every mount, serving the markdown guides shipped in
+  `priv/cupel/guides` (`traces`, `evals`; `sql` on a dev mount only). On a mount that
+  admits viewers through `allow_dev: true` in `:dev`, `describe_tables` lists Cupel's
+  tables with their columns and indexes and `query_sql` runs one `SELECT` (at most 500
+  rows, default 100) in a rolled-back `READ ONLY` transaction with the instance's
+  `statement_timeout` and `search_path`; any other mount refuses both.
+  `mix cupel.gen.skill [--force]` writes `.claude/skills/cupel/SKILL.md` with the same
+  guides (US-1.21).

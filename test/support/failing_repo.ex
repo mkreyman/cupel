@@ -76,6 +76,8 @@ defmodule Cupel.Test.FailingRepo do
   def aggregate(_queryable, _aggregate, _field, opts), do: fail!(opts)
   @spec query(String.t(), list(), keyword()) :: no_return()
   def query(_sql, _params \\ [], opts \\ []), do: fail!(opts)
+  @spec query!(String.t(), list(), keyword()) :: no_return()
+  def query!(_sql, _params \\ [], opts \\ []), do: fail!(opts)
   @spec transaction(term(), keyword()) :: no_return()
   def transaction(_fun_or_multi, opts \\ []), do: fail!(opts)
   @spec delete_all(term(), keyword()) :: no_return()

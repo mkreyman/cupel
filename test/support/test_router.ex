@@ -29,6 +29,16 @@ defmodule Cupel.Test.Router do
       config: {Cupel.Test.DashboardConfig, :build, []}
 
     cupel_mcp "/mcp-locked"
+
+    # A dev mount (US-1.21). The macro reads Mix.env, :test here, and would make it a
+    # locked mount, so the options are built for :dev directly.
+    forward "/dev-mcp",
+            Cupel.MCP.Plug,
+            Cupel.Router.__mcp_options__(
+              [allow_dev: true, config: {Cupel.Test.DashboardConfig, :build, []}],
+              :dev,
+              "/dev-mcp"
+            )
   end
 
   scope "/" do

@@ -14,7 +14,11 @@ defmodule Cupel.MCP.Result do
   bytes. `list_key` names the list that is cut to the rows that fit; nil when the payload
   has none, in which case a payload over the cap becomes a short note saying so.
   """
-  @spec encode(map(), atom() | nil, pos_integer()) :: String.t()
+  @spec encode(map() | {:text, String.t()}, atom() | nil, pos_integer()) :: String.t()
+  def encode({:text, text}, _list_key, max_bytes) do
+    if byte_size(text) <= max_bytes, do: text, else: too_large(max_bytes)
+  end
+
   def encode(payload, list_key, max_bytes) do
     payload = cut_strings(payload)
     text = Jason.encode!(payload)

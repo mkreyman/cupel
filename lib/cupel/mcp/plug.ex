@@ -24,7 +24,7 @@ defmodule Cupel.MCP.Plug do
 
   @instructions "Cupel holds this app's LLM traces. Start with usage_summary to see where " <>
                   "tokens and cost go, search_traces to find calls, and get_trace for one " <>
-                  "trace's spans."
+                  "trace's spans. load_guide explains the tools and what a span holds."
 
   @impl Plug
   def init(access), do: access
