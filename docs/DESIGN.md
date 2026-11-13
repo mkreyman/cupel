@@ -53,6 +53,12 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    an experiment runs a task function over a dataset and scores each output with
    scorers; a screen compares two experiments side by side. An LLM-judge scorer calls
    a function the host supplies, so Cupel needs no HTTP client.
+9. **MCP.** `cupel_mcp "/cupel/mcp"` in the host router serves the same data to a coding
+   agent (Claude Code, Codex) over MCP: search traces, read one trace, total tokens and
+   cost by model, and in release 2 build datasets from spans and compare experiments.
+   It uses the dashboard's resolver and scopes, keeps no session, returns size-capped
+   summaries, and leaves message content out unless the host turns it on. It offers no
+   SQL tool, because raw SQL would bypass the scope filter.
 
 ## Design principles
 
@@ -150,8 +156,8 @@ root span is the one with no parent.
 
 ## Releases
 
-- **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard.
-- **Release 2, evals:** datasets, experiments, scorers, eval screens.
+- **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard, MCP trace tools.
+- **Release 2, evals:** datasets, experiments, scorers, eval screens, MCP eval tools.
 
 HomeCareBilling is the first host. Moving HCB's three eval tools (`HomeCareBilling.Mcp.Eval`,
 `mix hcb.paper_capture.eval`, `HomeCareBilling.AI.ReplayLLM`) onto Cupel is an HCB

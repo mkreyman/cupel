@@ -1,0 +1,51 @@
+{
+  "id": "US-1.20",
+  "title": "Cupel MCP eval tools: a coding agent builds datasets from traces and reads experiment results",
+  "epic": {"id": "epic_1", "name": "Cupel v0 (traces, then evals)"},
+  "priority": "medium",
+  "phase": "release_2_evals",
+  "story": {"as_a": "developer of the host app working with a coding agent", "i_want_to": "let the agent add failing spans to a dataset and read experiment summaries and the examples where two experiments differ, over the same MCP endpoint", "so_that": "the agent can change a prompt or switch to a cheaper model, run `mix cupel.eval`, and show me what got better or worse before I ship"},
+  "rationale": "Choosing a cheaper model or a shorter prompt is the largest lever on token cost, and an eval is what makes that choice safe. US-1.19 gives the agent traces; this story closes the loop with the datasets and experiments of US-1.13, US-1.14 and US-1.17, through the same mount, resolver and size cap. The compare tool returns only examples whose scores differ by default, because the unchanged ones are the bulk of the bytes and tell the agent nothing.",
+  "acceptance_criteria": [
+    {"id": "AC-1.20.1", "description": "`tools/list` on a `cupel_mcp` mount adds `list_datasets`, `add_span_to_dataset`, `list_experiments`, `experiment_summary` and `compare_experiments` to US-1.19's three, each with a description and an `inputSchema` with `additionalProperties: false`, and `initialize`'s `instructions` gains the sentence in defaults."},
+    {"id": "AC-1.20.2", "description": "`list_datasets` (optional `limit` 1-50, default 20, and `offset`) returns `%{datasets: [%{id, name, scope, description, example_count}], total: n}` from `Cupel.Datasets.list_datasets/1` and `count_datasets/1` with the viewer's scopes."},
+    {"id": "AC-1.20.3", "description": "`add_span_to_dataset` with `trace_id`, `span_id` and either `dataset_id` or `dataset_name` copies the span through `Cupel.Datasets.copy_span_to_dataset/4`; a `dataset_name` that does not exist in the span's effective scope is created there first, and the tool returns `%{dataset_id, example_id, outcome: \"created\" | \"existing\"}`."},
+    {"id": "AC-1.20.4", "description": "`add_span_to_dataset` returns a tool error with the dashboard's text for `{:error, :span_not_found}` (\"This span is no longer stored, so it cannot be added.\") and for `{:error, :scope_mismatch}` (\"This span's trace changed since the page loaded. Reload the trace and try again.\"), writes nothing for either, and a `dataset_id` outside the viewer's scopes returns \"No dataset with that id is visible to you.\""},
+    {"id": "AC-1.20.5", "description": "`list_experiments` (optional `dataset_id`, `limit` 1-50 default 20, `offset`) returns `%{experiments: [%{id, name, dataset_id, task_version, status, started_at, results}], total: n}` newest first, from `Cupel.Evals.list_experiments/1` and `count_experiments/1` with the viewer's scopes."},
+    {"id": "AC-1.20.6", "description": "`experiment_summary` with `experiment_id` returns `Cupel.Evals.summary/2` as JSON: `examples`, `done`, `errors`, `timeouts` and `means` as `%{scorer => %{mean, scored}}`; an experiment outside the viewer's scopes returns \"No experiment with that id is visible to you.\""},
+    {"id": "AC-1.20.7", "description": "`compare_experiments` with `a_id`, `b_id` and `only_changed` (default true) returns `%{rows: [%{example_id, input, expected, a: %{output, scores}, b: %{output, scores}}], total: n}` from `Cupel.Evals.compare/3`, keeping only rows where some scorer's score differs between a and b when `only_changed` is true, with `input`, `expected` and outputs set to \"omitted: mcp_include_content is false\" when `mcp_include_content` is false; experiments over different datasets return \"These experiments ran on different datasets, so they cannot be compared.\""}
+  ],
+  "test_cases": [
+    {"id": "TC-1.20.1", "verifies": ["AC-1.20.1", "AC-1.20.2", "AC-1.20.5"], "name": "tool list and the two list tools, scope-filtered (ConnCase)", "type": "integration", "preconditions": ["datasets and experiments from Cupel.Fixtures.dataset/1 and experiment/1 in scopes \"acme\" and \"globex\"; a resolver returning scopes [\"acme\"]"], "steps": ["tools/list", "list_datasets", "list_experiments, then with the acme dataset_id"], "expected_results": ["eight tools", "only acme datasets, with example_count", "only acme experiments, newest first"]},
+    {"id": "TC-1.20.2", "verifies": ["AC-1.20.3", "AC-1.20.4"], "name": "add_span_to_dataset paths (DataCase)", "type": "integration", "preconditions": ["a stored trace in scope \"acme\" with an llm span; an acme dataset; a globex dataset"], "steps": ["add with dataset_id, then the same call again", "add with dataset_name \"new-ds\"", "add with a pruned span id", "add with the globex dataset_id"], "expected_results": ["created, then existing with the same example_id", "a new acme dataset named new-ds holds the example", "the span-not-found text and no new example", "the not-visible text and no new example"]},
+    {"id": "TC-1.20.3", "verifies": ["AC-1.20.6", "AC-1.20.7"], "name": "summary and compare (DataCase)", "type": "integration", "preconditions": ["one dataset with 5 examples; experiments a and b over it whose exact_match scores differ on 2 examples; an experiment c on another dataset"], "steps": ["experiment_summary(a)", "compare_experiments(a, b)", "compare_experiments(a, b, only_changed: false)", "compare_experiments(a, c)"], "expected_results": ["means match Cupel.Evals.summary/2", "2 rows, total 2", "5 rows", "the different-datasets text"]}
+  ],
+  "technical_notes": [
+    "Files: lib/cupel/mcp/tools/evals.ex (the five tool definitions as data); lib/cupel/mcp/tools.ex (provided by US-1.19) appends them to its list. Arguments, the byte cap, the 4_000-character cut, store-error texts and the `[:cupel, :mcp, :call]` event come from US-1.19's plug and result encoder unchanged.",
+    "Functions called: Cupel.Datasets list_datasets/1, count_datasets/1, get_dataset/2, get_dataset_by_name/3, create_dataset/2, copy_span_to_dataset/4 (provided by US-1.13); Cupel.Evals list_experiments/1, count_experiments/1, get_experiment/2, compare/3 (provided by US-1.17) and summary/2 (provided by US-1.14). Every call passes the viewer's scopes and timeout: dashboard_query_timeout.",
+    "The dataset_name path is the dashboard's new-dataset path: create_dataset(%{scope: effective_scope, name: name}); on the unique-name error, get_dataset_by_name(effective_scope, name). The effective scope is read from the stored span (US-1.3 AC-1.3.7), never from the tool arguments.",
+    "compare/3 pages by example id; the tool reads up to 200 rows a page until it has `limit` changed rows (default 20, maximum 50) or the dataset ends, and `total` counts the changed rows found. A score is compared as the float in scores[name][\"score\"]; a scorer present on one side only counts as changed."
+  ],
+  "dependencies": [
+    "US-1.13",
+    "US-1.14",
+    "US-1.17",
+    "US-1.19"
+  ],
+  "non_goals": [
+    "Starting an experiment from MCP: runs belong to the host's process and `mix cupel.eval` (README Failure design 5); the agent runs the mix task itself.",
+    "Deleting examples or datasets over MCP: the dashboard does it (US-1.16); not in v0.",
+    "SQL tools: US-1.19's non-goal holds."
+  ],
+  "failure_modes": {"partition": "AC-1.20.4: a Datasets or Evals call that cannot reach the database returns US-1.19's tool error text, never an HTTP 500, and the copy writes nothing.", "state": "AC-1.20.3: the only write is copy_span_to_dataset/4's insert into cupel_examples, keyed by (dataset_id, source_trace_id, source_span_id); the tool holds no state between calls.", "retry": "AC-1.20.3: a retried add_span_to_dataset returns outcome \"existing\" with the same example_id, because the insert is ON CONFLICT DO NOTHING on that key, so a retry never adds a second example.", "slow": "AC-1.20.7: every call passes dashboard_query_timeout, and compare stops paging when it has `limit` changed rows, so a large dataset with few changes ends with a bounded number of reads.", "reach": "AC-1.20.1: the tools run in the request process of whichever node receives the POST, as US-1.19's do; experiments themselves run where `mix cupel.eval` runs, and the tools only read their stored results."},
+  "definition_of_done": [
+    "On the demo host with seeded experiments: a Claude Code session adds an error span to a dataset, runs `mix cupel.eval` twice with two task versions, and compare_experiments returns only the examples whose scores changed, matching the compare screen."
+  ],
+  "defaults": [
+    "instructions sentence added: \"For evals, list_experiments then compare_experiments with only_changed to see what a change made better or worse.\" (owner may change).",
+    "compare_experiments only_changed default true; limit 20, maximum 50 (owner may change).",
+    "Any viewer the resolver lets in may add spans to datasets over MCP, as on the dashboard (owner may change)."
+  ],
+  "expected_size": {"insertions": 300, "files": 2},
+  "estimated_tokens": 220000
+}

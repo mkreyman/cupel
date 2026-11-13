@@ -31,27 +31,30 @@ external APIs name the package and version (e.g. `opentelemetry 1.7.0, :otel_exp
 | 1.16 | Datasets screen and "Add to dataset" on the trace detail screen | 1.12, 1.13 |
 | 1.17 | Experiments screen: list, results, two experiments side by side | 1.14, 1.10 |
 | 1.18 | Crash isolation: a fault in Cupel stops recording, never the host (release 1) | 1.1, 1.5, 1.6, 1.8, 1.9 |
+| 1.19 | MCP endpoint: `cupel_mcp/2`, trace and usage tools for coding agents (release 1) | 1.3, 1.10, 1.11 |
+| 1.20 | MCP eval tools: datasets from spans, experiment summaries, compare (release 2) | 1.13, 1.14, 1.17, 1.19 |
 
 Each story's `dependencies` field is the authority; this table mirrors it. No story waits on an
 event outside this epic.
 
-**Releases.** Release 1 (traces) is 1.1-1.12 and 1.18 on `epic/cupel-r1`. Release 2 (evals) is
-1.13-1.17 on `epic/cupel-r2`, cut from master after release 1 merges.
+**Releases.** Release 1 (traces) is 1.1-1.12, 1.18 and 1.19 on `epic/cupel-r1`. Release 2 (evals) is
+1.13-1.17 and 1.20 on `epic/cupel-r2`, cut from master after release 1 merges.
 
 **Hub files**
 
 | hub file | owner story | other stories that edit it |
 |---|---|---|
 | `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`, test-only `lazy_html`) |
-| `lib/cupel/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18 (each adds its keys) |
+| `lib/cupel/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18, 1.19 (each adds its keys) |
 | `lib/cupel.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the Guardian tree, the rescue boundary) |
 | `lib/cupel/migration.ex` | 1.2 | 1.13 (version 2) |
-| `lib/cupel/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter) |
+| `lib/cupel/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter), 1.19 (`usage/1`) |
 | `lib/cupel/web/load.ex` | 1.11 | 1.12 (the `:timeout_message` option), 1.16, 1.17 (callers) |
 | `lib/cupel/writer.ex` | 1.5 | 1.8 (the cost step), 1.18 (size checks, truncation after redaction) |
 | `lib/cupel/backoff.ex` | 1.5 | 1.18 (the Guardian's restart delay) |
 | `.github/workflows/ci.yml` | 1.1 | 1.7 (the no-optional-deps compile job), 1.10 (asset freshness, e2e setup) |
-| `lib/cupel/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17 |
+| `lib/cupel/router.ex` | 1.10 | 1.11, 1.12, 1.16, 1.17, 1.19 (`cupel_mcp/2`) |
+| `lib/cupel/mcp/tools.ex` | 1.19 | 1.20 (the eval tools) |
 | `lib/cupel/web/layout.ex` (navigation) | 1.10 | 1.16, 1.17 |
 | `dev.exs` (the demo host) | 1.10 | 1.11, 1.12, 1.14, 1.16, 1.17 (seed data) |
 | `config/test.exs` | 1.1 | 1.10 (`config :phoenix, :logger, false`) |
@@ -59,17 +62,17 @@ event outside this epic.
 
 ## Lanes
 
-From `scripts/lane_plan.py` over all 18 stories: serial 5.65M tokens, critical path 2.13M
-(1.1, 1.2, 1.3, 1.13, 1.14, 1.17), reached with 4 lanes. Release 2 is cut only after release 1
+From `scripts/lane_plan.py` over all 20 stories: serial 6.24M tokens, critical path 2.35M
+(1.1, 1.2, 1.3, 1.13, 1.14, 1.17, 1.20), makespan 2.37M with 4 lanes. Release 2 is cut only after release 1
 merges, so the lanes are planned per release:
 
 | release | lane | stories, in order | waits on another lane for |
 |---|---|---|---|
 | 1 | A: store | 1.1, 1.2, 1.3, 1.5, 1.6, 1.8 | 1.5 on 1.4 |
-| 1 | B: redaction, retention, screens | 1.4, 1.9, 1.11, 1.12 | 1.4 on 1.1; 1.9 on 1.2 and 1.3; 1.11 on 1.3 and 1.10 |
+| 1 | B: redaction, retention, screens, MCP | 1.4, 1.9, 1.11, 1.12, 1.19 | 1.4 on 1.1; 1.9 on 1.2 and 1.3; 1.11 on 1.3 and 1.10 |
 | 1 | C: dashboard, OpenTelemetry, crash isolation | 1.10, 1.7, 1.18 | 1.10 on 1.1; 1.7 on 1.5; 1.18 on 1.6, 1.8 and 1.9 |
 | 2 | A: evals | 1.13, 1.14, 1.15 | none |
-| 2 | B: eval screens | 1.16, 1.17 | 1.16 on 1.13; 1.17 on 1.14 |
+| 2 | B: eval screens, MCP eval tools | 1.16, 1.17, 1.20 | 1.16 on 1.13; 1.17 on 1.14 |
 
 The waits that cost time: every lane waits for 1.1 (the skeleton), so lanes B and C start once
 1.1 is pushed; lane C builds 1.10 while 1.2-1.5 land, then 1.7 after 1.5. A fourth lane in release 1
@@ -111,11 +114,12 @@ How the lanes share one branch:
 | dashboard config | `:dashboard_query_timeout` (5000 ms), `:dashboard_store` (default `Cupel.Store`; tests use `Cupel.Test.ScriptedStore`) |
 | dashboard helpers (1.11, used by 1.12 and 1.16) | `Cupel.Web.Load` (`lib/cupel/web/load.ex`): `result(socket, store_result, opts \\ [])`, `opts[:timeout_message]` replacing the timeout flash; `Cupel.Web.Format` (`lib/cupel/web/format.ex`) |
 | element ids (shared) | `cupel-nav-traces`, `cupel-nav-datasets` (1.16), `cupel-nav-experiments` (1.17), `flash-error`, `cupel-span-panel` (1.12) |
-| router macro | `Cupel.Router.cupel_dashboard(path, opts)` (`lib/cupel/router.ex`) |
+| router macro | `Cupel.Router.cupel_dashboard(path, opts)`, `Cupel.Router.cupel_mcp(path, opts)` (1.19) (`lib/cupel/router.ex`) |
+| MCP tools | `search_traces`, `get_trace`, `usage_summary` (1.19); `list_datasets`, `add_span_to_dataset`, `list_experiments`, `experiment_summary`, `compare_experiments` (1.20) |
 | resolver | `Cupel.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Cupel.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/cupel/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
-| telemetry events | `[:cupel, :writer, :flush]`, `[:cupel, :writer, :dropped]`, `[:cupel, :pruner, :run]`, `[:cupel, :eval, :example]`, `[:cupel, :internal_error]`, `[:cupel, :tree, :down]`, `[:cupel, :tree, :up]` (1.18), `[:cupel, :resolver, :error]` (1.10) |
+| telemetry events | `[:cupel, :writer, :flush]`, `[:cupel, :writer, :dropped]`, `[:cupel, :pruner, :run]`, `[:cupel, :eval, :example]`, `[:cupel, :internal_error]`, `[:cupel, :tree, :down]`, `[:cupel, :tree, :up]` (1.18), `[:cupel, :resolver, :error]` (1.10), `[:cupel, :mcp, :call]` (1.19) |
 | test helpers | `Cupel.Test.Repo`, `Cupel.Test.FailingRepo`, `TimeoutRepo`, `PagedFailingRepo` (1.3), `Cupel.DataCase`, `Cupel.ConnCase` (1.10), `Cupel.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
 | demo host | `dev.exs`, run with `mix dev`: a Phoenix endpoint on port 4040 with the dashboard at `/cupel` and seeded traces |
 | fixed strings | "No traces yet. Cupel records a trace the first time your app calls `Cupel.trace/3` or an instrumented LLM client." (1.11); "This trace has no spans, or they were pruned." (1.12); "Cupel needs a resolver before it can show this page." (1.10); "You do not have access to Cupel. Ask whoever runs this app to grant it." (1.10); "Cupel could not reach the database. Try again in a moment." (1.11); no-scopes string "Your access to Cupel covers no scopes, so there is nothing to show here. Ask whoever runs this app to grant you a scope." (1.11, 1.16, 1.17; owner may change) |
