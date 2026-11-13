@@ -509,3 +509,12 @@ All notable changes to this project are documented in this file. The format foll
 - The batch the writer is inserting counts against `max_writer_bytes` with its buffer, so
   an instance holds at most about twice `max_writer_bytes` during an outage, as documented,
   instead of three times (hardening, #12 review 13).
+- `query_sql`'s lexer turns each quoted identifier into a token naming it, so a `(`, `.`
+  or `AS` inside a quoted name (`"a as "`, `"a."`) no longer hides the calls written
+  between two quoted identifiers from the allow-list, attribute-notation and pg_catalog
+  checks; a quoted identifier with no closing quote, a `"` in a relation's alias and a NUL
+  byte are refused (hardening, #12 review 8, 9).
+- An error PostgreSQL raises while planning a `query_sql` statement comes back as its
+  SQLSTATE alone, unless it is a syntax or name error (class 42) or an unsupported feature
+  (0A): planning evaluates expressions before the checks finish, and a cast error had
+  carried a host table's contents to the agent (hardening, #12 review 8, 9).
