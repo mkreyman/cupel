@@ -422,8 +422,11 @@ defmodule Cupel do
     fn span ->
       bound =
         case Config.fetch(instance) do
-          {:ok, config} -> [max_queue: config.writer_buffer_size]
-          :error -> []
+          {:ok, config} ->
+            [max_queue: config.writer_buffer_size, max_writer_bytes: config.max_writer_bytes]
+
+          :error ->
+            []
         end
 
       Cupel.Writer.enqueue(

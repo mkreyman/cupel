@@ -68,4 +68,6 @@ All notable changes to this project are documented in this file. The format foll
   `[:cupel, :internal_error]`; enqueue drops a span over `:max_span_bytes` (1 MiB) as
   `:too_large` and refuses a writer over `:max_writer_bytes` (256 MiB) as `:overloaded`;
   the writer truncates input, output and attributes past `:max_field_bytes` (64 KiB) after
-  redaction (US-1.18).
+  redaction, and drops its oldest buffered spans as `:buffer_full` while the bytes it
+  counts for them (`:erlang.external_size/1`, so off-heap binaries included) exceed the
+  `:max_writer_bytes` option (US-1.18).

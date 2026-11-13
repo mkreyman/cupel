@@ -368,6 +368,47 @@ defmodule Cupel.CrashIsolationTest do
     assert_receive {:event, _, %{count: 1}, %{reason: :overloaded}}
   end
 
+  # Design principle 6: large string inputs are off-heap refc binaries, which
+  # Process.info(:memory) does not count, so the writer bounds its buffer by bytes it counts.
+  test "the buffer drops its oldest spans past max_writer_bytes, large binaries included" do
+    {name, writer} = start_writer(max_field_bytes: 10_000_000, max_writer_bytes: 1_000_000)
+    pid = Process.whereis(writer)
+
+    big = fn i -> span(%{name: "big#{i}", input: String.duplicate("x", 300_000)}) end
+
+    for i <- 1..3, do: Writer.enqueue(big.(i), server: writer, instance: name)
+    assert %{buffered: 3} = Writer.stats(writer)
+    refute_received {:event, _, _, %{reason: :buffer_full}}
+
+    # 900 KB is buffered, yet the writer's own memory stays far below the bound.
+    assert {:memory, memory} = Process.info(pid, :memory)
+    assert memory < 1_000_000
+
+    Writer.enqueue(big.(4), server: writer, instance: name)
+    assert %{buffered: 3} = Writer.stats(writer)
+    assert_receive {:event, _, %{count: 1}, %{reason: :buffer_full}}
+
+    # The oldest went; sending the rest empties the count, so the next spans fit again.
+    assert Writer.flush(writer) == :ok
+    assert_receive {:inserted, sent}
+    assert Enum.map(sent, & &1.name) == ["big2", "big3", "big4"]
+
+    for i <- 5..7, do: Writer.enqueue(big.(i), server: writer, instance: name)
+    assert %{buffered: 3} = Writer.stats(writer)
+    refute_received {:event, _, _, %{reason: :buffer_full}}
+
+    # One span past the whole bound is dropped too, with everything older than it.
+    Writer.enqueue(
+      span(%{name: "huge", input: String.duplicate("y", 1_100_000)}),
+      server: writer,
+      instance: name,
+      max_span_bytes: 2_000_000
+    )
+
+    assert %{buffered: 0} = Writer.stats(writer)
+    assert_receive {:event, _, %{count: 4}, %{reason: :buffer_full}}
+  end
+
   # TC-1.18.7
   test "truncation runs after redaction" do
     {_name, writer} =
