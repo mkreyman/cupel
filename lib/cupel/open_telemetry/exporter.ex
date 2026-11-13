@@ -21,7 +21,8 @@ if Code.ensure_loaded?(:otel_exporter) do
     `export/4` never raises and always returns `:ok`: a record that cannot be mapped or
     sent is skipped and reported as `[:cupel, :internal_error]` (measurements
     `%{count: 1}`, metadata `%{name: instance, function: :export, kind: kind, reason:
-    inspected_reason, span_name: name | nil}`). Nothing is logged.
+    shape, span_name: name | nil}`, the reason's shape such as `"ArgumentError"`, never the
+    record's values). Nothing is logged.
 
     ## Mapping
 
@@ -320,7 +321,7 @@ if Code.ensure_loaded?(:otel_exporter) do
         name: state.instance,
         function: :export,
         kind: kind,
-        reason: inspect(reason),
+        reason: Cupel.InternalError.describe(reason),
         span_name: span_name
       })
 

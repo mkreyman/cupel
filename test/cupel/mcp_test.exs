@@ -638,7 +638,8 @@ defmodule Cupel.MCPTest do
                |> call_tool("search_traces", %{})
 
       assert_receive {:internal_error, %{function: :search_traces, kind: :error, reason: reason}}
-      assert reason =~ "boom from the repo"
+      # The exception's module, never its message (gap analysis G2).
+      assert reason == "RuntimeError"
       assert_receive {:mcp_call, _, %{tool: "search_traces", outcome: :tool_error}}
     end
 
@@ -670,7 +671,9 @@ defmodule Cupel.MCPTest do
                |> call_tool("get_trace", %{"trace_id" => "t1", "span_id" => "s1"})
 
       assert_receive {:internal_error, %{function: :tools_call, kind: :error, reason: reason}}
-      assert reason =~ "not, :json"
+      # The exception's module, never the value it could not encode (gap analysis G2).
+      assert reason =~ ~r/^[A-Z][A-Za-z0-9_.]*$/
+      refute reason =~ "json"
       assert_receive {:mcp_call, _, %{tool: "get_trace", outcome: :tool_error}}
     end
 

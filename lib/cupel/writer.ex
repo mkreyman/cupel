@@ -1,10 +1,12 @@
 defmodule Cupel.Writer do
   @moduledoc false
 
-  # One buffered writer per instance and node. The host's process only casts a span here
-  # (enqueue/2 never waits and never raises); the writer redacts it once, buffers it, and
-  # sends batches to the insert function (Cupel.Store.insert_all/2) in a task, so it keeps
-  # receiving and enforcing its bound while the database is slow.
+  # One buffered writer per instance and node. The host's process redacts a span and casts
+  # it here (enqueue/2 never waits and never raises), so the writer never holds unredacted
+  # content, not in its mailbox, its state or a crash report (format_status/1 shows counts
+  # only). The writer bounds each span's fields, prices it, buffers it, and sends batches to
+  # the insert function (Cupel.Store.insert_all/2) in a task, so it keeps receiving and
+  # enforcing its bound while the database is slow.
   #
   # Bounded in three places: the caller drops when the writer's mailbox is past max_queue,
   # the buffer drops its oldest spans past writer_buffer_size spans or max_writer_bytes
@@ -14,9 +16,10 @@ defmodule Cupel.Writer do
   # buffer and subtracted when it leaves (sent or dropped). Process.info(:memory) is not
   # used for it because it does not count off-heap binaries, which is where large prompts
   # live. Failures
-  # back off through Cupel.Backoff with jitter; a retried batch is the same, already
-  # redacted spans, and Store.insert_all/2 is ON CONFLICT DO NOTHING, so a batch whose
-  # first attempt did commit is stored once.
+  # back off through Cupel.Backoff with jitter, each one emitting [:cupel, :writer,
+  # :insert_error]; a retried batch is the same, already redacted spans, and
+  # Store.insert_all/2 is ON CONFLICT DO NOTHING, so a batch whose first attempt did commit
+  # is stored once.
   #
   # Timers carry a ref of their own ({:flush, ref}, {:retry, ref}, {:insert_deadline, ref}),
   # so a stale one is ignored. The bare :flush and :retry messages start an attempt at once
@@ -29,6 +32,7 @@ defmodule Cupel.Writer do
   alias Cupel.Cost
   alias Cupel.InternalError
   alias Cupel.Redactor
+  alias Cupel.Redactor.Pipeline
 
   @default_max_queue 10_000
   @default_max_span_bytes 1_048_576
@@ -67,18 +71,21 @@ defmodule Cupel.Writer do
   end
 
   @doc """
-  Hands `span_map` to the writer and returns `:ok` at once. Options: `:server` (default
-  `Cupel.Writer`), `:instance` (default `Cupel`, for the telemetry metadata), `:max_queue`
-  (default 10,000 messages), `:max_span_bytes` (default 1 MiB, by
+  Redacts `span_map` in the calling process, hands it to the writer and returns `:ok`
+  without waiting on the writer. Options: `:server` (default `Cupel.Writer`), `:instance`
+  (default `Cupel`, for the telemetry metadata and to find the configuration), `:config`
+  (the `%Cupel.Config{}` whose `:redactors` run; default the configuration of `:instance`),
+  `:max_queue` (default 10,000 messages), `:max_span_bytes` (default 1 MiB, by
   `:erlang.external_size/1`) and `:max_writer_bytes` (default 256 MiB, compared with the
   writer process's `:memory`, its heap and mailbox; the writer bounds its buffer by
   `config.max_writer_bytes` on its own count, see `Cupel.Config`).
 
   The span is dropped before it is sent, emitting `[:cupel, :writer, :dropped]` with
-  `%{count: 1}`, with reason `:not_running` when no writer runs, `:too_large` when the
-  span is over `:max_span_bytes`, and `:overloaded` when the writer's mailbox is over
-  `:max_queue` or its memory over `:max_writer_bytes`. A fault inside enqueue emits
-  `[:cupel, :internal_error]`. Never raises.
+  `%{count: 1}`, with reason `:not_running` when no writer runs or no configuration is
+  found (so the redactors are unknown), `:too_large` when the span is over
+  `:max_span_bytes`, `:overloaded` when the writer's mailbox is over `:max_queue` or its
+  memory over `:max_writer_bytes`, and `:redactor_error` when a redactor fails. A fault
+  inside enqueue emits `[:cupel, :internal_error]`. Never raises.
   """
   @spec enqueue(term(), keyword()) :: :ok
   def enqueue(span_map, opts \\ []) do
@@ -110,11 +117,35 @@ defmodule Cupel.Writer do
             dropped(server, instance, 1, :overloaded)
 
           true ->
-            GenServer.cast(server, {:span, span_map})
+            redact_and_send(span_map, server, instance, opts)
         end
     end
 
     :ok
+  end
+
+  # Redaction runs here, in the caller's process, so the writer only ever receives a
+  # redacted span (gap analysis G2). Without a configuration the redactors are unknown, and
+  # an unredacted span is never sent: Cupel.init/1 stores the configuration before it starts
+  # the writer, so this happens only for a writer no instance started.
+  defp redact_and_send(span_map, server, instance, opts) do
+    case config(instance, opts) do
+      {:ok, config} ->
+        case Redactor.run(span_map, config.redactors) do
+          {:ok, redacted} -> GenServer.cast(server, {:span, redacted})
+          {:error, _} -> dropped(server, instance, 1, :redactor_error)
+        end
+
+      :error ->
+        dropped(server, instance, 1, :not_running)
+    end
+  end
+
+  defp config(instance, opts) do
+    case Keyword.get(opts, :config) do
+      %Config{} = config -> {:ok, config}
+      _ -> Config.fetch(instance)
+    end
   end
 
   @doc """
@@ -175,36 +206,64 @@ defmodule Cupel.Writer do
   end
 
   @impl GenServer
+  # The span arrives redacted (enqueue/2). Bounded here, after redaction, so a redactor
+  # always sees the whole value; priced once, after that and before buffering, so a retry
+  # never reprices.
   def handle_cast({:span, span}, state) do
-    case Redactor.run(span, state.config.redactors) do
-      {:ok, redacted} ->
-        # Truncated after redaction, so a redactor always sees the whole value; priced once,
-        # after that and before buffering, so a retry never reprices.
-        bounded = truncate_fields(redacted, state.config.max_field_bytes)
-        {priced, warned} = Cost.apply(bounded, state.config.prices, state.warned)
-        size = :erlang.external_size(priced)
-        was_empty = state.len == 0
+    bounded = Pipeline.bound(span, state.config.max_field_bytes)
+    {priced, warned} = Cost.apply(bounded, state.config.prices, state.warned)
+    size = :erlang.external_size(priced)
+    was_empty = state.len == 0
 
-        state =
-          %{
-            state
-            | queue: :queue.in({priced, size}, state.queue),
-              len: state.len + 1,
-              bytes: state.bytes + size,
-              warned: warned
-          }
-          |> trim()
-          |> schedule_tick_if(was_empty)
+    state =
+      %{
+        state
+        | queue: :queue.in({priced, size}, state.queue),
+          len: state.len + 1,
+          bytes: state.bytes + size,
+          warned: warned
+      }
+      |> trim()
+      |> schedule_tick_if(was_empty)
 
-        {:noreply, maybe_send_full(state)}
-
-      {:error, _} ->
-        emit_dropped(state, 1, :redactor_error)
-        {:noreply, state}
-    end
+    {:noreply, maybe_send_full(state)}
   end
 
   def handle_cast(_other, state), do: {:noreply, state}
+
+  # What :sys.get_status/1 and a crash report show: counts, never a span (defence in depth
+  # for a span a redactor passed through, or a deployment with no redactor).
+  @impl GenServer
+  def format_status(status) do
+    status
+    |> update_present(:state, &status_state/1)
+    |> update_present(:message, &status_message/1)
+  end
+
+  defp update_present(map, key, fun) do
+    case map do
+      %{^key => value} -> %{map | key => fun.(value)}
+      _ -> map
+    end
+  end
+
+  defp status_state(%{queue: _} = state) do
+    %{
+      name: state.name,
+      instance: state.config.name,
+      buffered: state.len,
+      buffered_bytes: state.bytes,
+      in_flight: if(state.in_flight, do: state.in_flight.count, else: 0),
+      failures: state.failures,
+      backoff_ms: state.backoff_ms
+    }
+  end
+
+  defp status_state(_other), do: :hidden
+
+  defp status_message({:"$gen_cast", {:span, _}}), do: {:"$gen_cast", {:span, :hidden}}
+  defp status_message({:span, _}), do: {:span, :hidden}
+  defp status_message(message), do: message
 
   @impl GenServer
   def handle_call(:stats, _from, state) do
@@ -374,12 +433,13 @@ defmodule Cupel.Writer do
 
         %{state | in_flight: nil, failures: 0, backoff_ms: nil}
 
-      _failure ->
+      failure ->
         failures = state.failures + 1
         %{writer_backoff_min_ms: min, writer_backoff_max_ms: max} = state.config
         backoff = Backoff.delay(failures, min: min, max: max, rand: state.rand)
         retry_ref = make_ref()
         state.send_after.(self(), {:retry, retry_ref}, backoff)
+        emit_insert_error(state, in_flight, failure, failures, backoff)
 
         %{
           state
@@ -473,6 +533,28 @@ defmodule Cupel.Writer do
     )
   end
 
+  # One event per failed insert attempt (gap analysis G6): the batch goes back to the buffer
+  # and is retried after backoff_ms. The reason is a kind, never the error's text, which
+  # can quote a row's values.
+  defp emit_insert_error(state, in_flight, failure, attempt, backoff) do
+    :telemetry.execute(
+      [:cupel, :writer, :insert_error],
+      %{count: in_flight.count, duration: System.monotonic_time() - in_flight.started},
+      Map.merge(metadata(state), %{
+        reason: failure_kind(failure),
+        attempt: attempt,
+        backoff_ms: backoff
+      })
+    )
+  end
+
+  defp failure_kind({:error, :timeout}), do: :timeout
+  defp failure_kind({:error, :no_task_supervisor}), do: :no_task_supervisor
+  defp failure_kind({:error, {:exit, _}}), do: :exit
+  defp failure_kind({:error, %module{__exception__: true}}), do: module
+  defp failure_kind({:error, reason}) when is_atom(reason), do: reason
+  defp failure_kind(_other), do: :bad_return
+
   defp dropped(server, instance, count, reason) do
     :telemetry.execute([:cupel, :writer, :dropped], %{count: count}, %{
       writer: server,
@@ -494,80 +576,5 @@ defmodule Cupel.Writer do
       _ ->
         nil
     end
-  end
-
-  ## Field bounds
-
-  # Each of input, output and attributes larger than max_field_bytes is replaced with a
-  # marker holding its size and a head, so one huge prompt never fills the buffer or a row.
-  # A non-binary's size is that of its inspect/2 text. Its head is the start of its JSON
-  # only when it is plain JSON (plain_json?/1); any other value (a struct, a tuple), which a
-  # redactor may have passed through unchanged and which the store would refuse whole, gets
-  # no head, so the marker never carries its content to storage.
-  defp truncate_fields(span, max) do
-    Enum.reduce([:input, :output, :attributes], span, fn key, acc ->
-      case acc do
-        %{^key => value} when not is_nil(value) -> %{acc | key => truncate(value, max)}
-        _ -> acc
-      end
-    end)
-  end
-
-  defp truncate(value, max) when is_binary(value) do
-    if byte_size(value) > max, do: marker(value, max), else: value
-  end
-
-  defp truncate(value, max) do
-    bytes = byte_size(inspect(value, limit: :infinity, printable_limit: :infinity))
-
-    cond do
-      bytes <= max -> value
-      plain_json?(value) -> json_marker(value, bytes, max)
-      true -> %{"cupel.truncated" => true, "bytes" => bytes}
-    end
-  end
-
-  # The head is copied, so the marker does not keep the whole original binary alive.
-  defp marker(binary, max) do
-    %{"cupel.truncated" => true, "bytes" => byte_size(binary), "head" => head(binary, max)}
-  end
-
-  defp json_marker(value, bytes, max) do
-    case Jason.encode(value) do
-      {:ok, json} -> %{"cupel.truncated" => true, "bytes" => bytes, "head" => head(json, max)}
-      {:error, _} -> %{"cupel.truncated" => true, "bytes" => bytes}
-    end
-  end
-
-  defp head(binary, max) do
-    binary |> binary_part(0, min(max, byte_size(binary))) |> utf8_prefix(3) |> :binary.copy()
-  end
-
-  # Maps with string or atom keys, lists, strings, numbers, booleans and nil, at any depth:
-  # the shapes every bundled redactor walks. No struct, tuple or other atom.
-  defp plain_json?(value)
-       when is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value),
-       do: true
-
-  defp plain_json?(list) when is_list(list), do: plain_list?(list)
-
-  defp plain_json?(map) when is_map(map) and not is_struct(map),
-    do: Enum.all?(map, fn {k, v} -> (is_binary(k) or is_atom(k)) and plain_json?(v) end)
-
-  defp plain_json?(_), do: false
-
-  # By hand rather than Enum.all?/2, which raises on an improper list.
-  defp plain_list?([]), do: true
-  defp plain_list?([head | tail]), do: plain_json?(head) and plain_list?(tail)
-  defp plain_list?(_improper_tail), do: false
-
-  # Drops the bytes of a character cut at the end (at most 3), so the head is valid UTF-8
-  # whenever the original was.
-  defp utf8_prefix(head, 0), do: head
-
-  defp utf8_prefix(head, tries) do
-    if String.valid?(head) or head == "",
-      do: head,
-      else: utf8_prefix(binary_part(head, 0, byte_size(head) - 1), tries - 1)
   end
 end

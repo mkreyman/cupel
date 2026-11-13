@@ -28,6 +28,8 @@ defmodule Cupel.Evals do
   alias Cupel.Example
   alias Cupel.Experiment
   alias Cupel.Migration
+  alias Cupel.Redactor
+  alias Cupel.Redactor.Pipeline
   alias Cupel.Result
   alias Cupel.Scorer
   alias Cupel.Span
@@ -238,8 +240,8 @@ defmodule Cupel.Evals do
     )
     |> Enum.reduce(zero, fn element, stats ->
       outcome = outcome(element, run_opts.timeout)
-      store!(experiment, outcome, config)
-      count(stats, outcome.status)
+      # The status stored, which a failed redaction turns into :error.
+      count(stats, store!(experiment, outcome, config))
     end)
   end
 
@@ -376,7 +378,10 @@ defmodule Cupel.Evals do
 
   # ON CONFLICT (experiment_id, example_id) DO NOTHING: an overlapping run that stored the
   # example first keeps its row. The event is emitted only for a row this run wrote.
+  # Returns the status stored.
   defp store!(experiment, outcome, config) do
+    outcome = redact_outcome(outcome, config)
+
     row = %{
       experiment_id: experiment.id,
       example_id: outcome.example_id,
@@ -385,7 +390,7 @@ defmodule Cupel.Evals do
       status: outcome.status,
       error: outcome.error,
       duration_us: outcome.duration_us,
-      inserted_at: DateTime.utc_now()
+      inserted_at: config.now.()
     }
 
     opts =
@@ -407,7 +412,62 @@ defmodule Cupel.Evals do
       {0, _} ->
         :ok
     end
+
+    outcome.status
   end
+
+  # Gap analysis G3: a result's output, error and every scorer's details and error are host
+  # content, so the instance's redactors run over them (as a span's :output, :error and
+  # :attributes %{"scores" => scores}), then each is bounded by max_field_bytes, as a span's
+  # fields are. A failed redaction stores the result as an error that names the redactor
+  # (code, not content) and holds no output or scores.
+  defp redact_outcome(outcome, config) do
+    span =
+      Pipeline.content_span(%{
+        name: "cupel.result",
+        output: outcome.output,
+        error: outcome.error,
+        attributes: %{"scores" => outcome.scores}
+      })
+
+    with {:ok, redacted} <- Redactor.run(span, config.redactors),
+         %{attributes: %{"scores" => scores}} when is_map(scores) <- redacted do
+      max = config.max_field_bytes
+
+      %{
+        outcome
+        | output: bound_value(redacted.output, max),
+          error: bound_text(redacted.error, max),
+          scores: Map.new(scores, fn {name, score} -> {name, bound_score(score, max)} end)
+      }
+    else
+      failure ->
+        %{
+          outcome
+          | status: :error,
+            output: nil,
+            scores: %{},
+            error: "Cupel could not redact this result (#{redactor_name(failure)})."
+        }
+    end
+  end
+
+  defp redactor_name({:error, {module, _reason}}), do: inspect(module)
+  defp redactor_name(_redacted), do: "a redactor removed its scores"
+
+  defp bound_value(nil, _max), do: nil
+  defp bound_value(value, max), do: Pipeline.value(value, max)
+
+  defp bound_text(text, max) when is_binary(text), do: Pipeline.text(text, max)
+  defp bound_text(other, _max), do: other
+
+  defp bound_score(%{"details" => details} = score, max),
+    do: %{score | "details" => Pipeline.value(details, max)}
+
+  defp bound_score(%{"error" => error} = score, max) when is_binary(error),
+    do: %{score | "error" => Pipeline.text(error, max)}
+
+  defp bound_score(score, _max), do: score
 
   ## Scoring
 

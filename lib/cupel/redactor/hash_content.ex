@@ -1,7 +1,7 @@
 defmodule Cupel.Redactor.HashContent do
   @moduledoc """
-  A `Cupel.Redactor` that replaces the text of the span's `:input` and `:output` with its
-  hash.
+  A `Cupel.Redactor` that replaces the text of the span's `:input`, `:output`, `:error`
+  and `:attributes` with its hash.
 
       {Cupel.Redactor.HashContent, salt: "a secret of your own"}
 
@@ -26,8 +26,34 @@ defmodule Cupel.Redactor.HashContent do
   Map keys, numbers, booleans, `nil`, atoms and `DateTime`, `NaiveDateTime`, `Date`,
   `Time` and `Decimal` values are left as they are. Any other struct becomes a plain map
   (`Map.from_struct/1`) whose strings are hashed like those of a map that is not a message. Atom keys
-  (`:role`, `:content`, `:parts`, `:type`) are treated like string keys. Other span fields
-  are never touched.
+  (`:role`, `:content`, `:parts`, `:type`) are treated like string keys.
+
+  `:error` (a string, which can quote the host's values: an exception message, an
+  inspected reason) is hashed whole.
+
+  In `:attributes`, every value is walked as above (so every string in it is hashed,
+  `"exception.stacktrace"` included, which prints a failed call's arguments) except the
+  values of these top-level keys, which name the call rather than carry its content and
+  stay readable:
+
+    * Cupel's own: `"cupel.remote_parent_span_id"`
+    * model and provider: `"gen_ai.request.model"`, `"gen_ai.response.model"`,
+      `"gen_ai.provider.name"`, `"gen_ai.system"`, `"gen_ai.operation.name"`,
+      `"gen_ai.output.type"`, `"llm.model_name"`, `"llm.provider"`, `"llm.system"`,
+      `"openinference.span.kind"`
+    * token counts and cost: `"gen_ai.usage.input_tokens"`, `"gen_ai.usage.output_tokens"`,
+      `"gen_ai.usage.prompt_tokens"`, `"gen_ai.usage.completion_tokens"`,
+      `"llm.token_count.prompt"`, `"llm.token_count.completion"`, `"llm.token_count.total"`,
+      `"llm.cost.prompt"`, `"llm.cost.completion"`, `"llm.cost.total"`
+    * finish reason and ids: `"gen_ai.response.finish_reasons"`, `"gen_ai.response.id"`,
+      `"finish_reason"`, `"stop_reason"`, `"request_id"`
+    * HTTP and error class: `"http.response.status_code"`, `"http.status_code"`,
+      `"error.type"`
+
+  An atom key matches by its string name. Numbers and booleans are never hashed, so a
+  numeric attribute under any key (a temperature, a token count) stays readable anyway.
+  The span's `:name`, `:model`, `:provider`, `:scope`, ids, kind, status, times, tokens and
+  cost are never touched.
 
   Without a salt, a short text can be guessed by hashing candidates. A host storing PHI
   should set `:salt`.
@@ -40,17 +66,75 @@ defmodule Cupel.Redactor.HashContent do
   # Values that hold no text; every other struct is walked like a map.
   @kept_structs [DateTime, NaiveDateTime, Date, Time, Decimal]
 
+  # Top-level attribute keys whose values identify the call, not its content (G1). Listed in
+  # the moduledoc; keep the two in step.
+  @kept_attributes MapSet.new([
+                     "cupel.remote_parent_span_id",
+                     "gen_ai.request.model",
+                     "gen_ai.response.model",
+                     "gen_ai.provider.name",
+                     "gen_ai.system",
+                     "gen_ai.operation.name",
+                     "gen_ai.output.type",
+                     "llm.model_name",
+                     "llm.provider",
+                     "llm.system",
+                     "openinference.span.kind",
+                     "gen_ai.usage.input_tokens",
+                     "gen_ai.usage.output_tokens",
+                     "gen_ai.usage.prompt_tokens",
+                     "gen_ai.usage.completion_tokens",
+                     "llm.token_count.prompt",
+                     "llm.token_count.completion",
+                     "llm.token_count.total",
+                     "llm.cost.prompt",
+                     "llm.cost.completion",
+                     "llm.cost.total",
+                     "gen_ai.response.finish_reasons",
+                     "gen_ai.response.id",
+                     "finish_reason",
+                     "stop_reason",
+                     "request_id",
+                     "http.response.status_code",
+                     "http.status_code",
+                     "error.type"
+                   ])
+
   @impl Cupel.Redactor
-  @doc "Hashes every string in `:input` and `:output`, under `opts[:salt]` if given."
+  @doc """
+  Hashes every string in `:input`, `:output` and `:error`, and in `:attributes` but for the
+  allowlisted keys, under `opts[:salt]` if given.
+  """
   @spec redact(Cupel.span_map(), keyword()) :: Cupel.span_map()
   def redact(span, opts) do
     salt = Keyword.get(opts, :salt)
 
     span
-    |> Map.take([:input, :output])
+    |> Map.take([:input, :output, :error])
     |> Map.new(fn {field, value} -> {field, walk(value, salt)} end)
+    |> Map.merge(hash_attributes(span, salt))
     |> then(&Map.merge(span, &1))
   end
+
+  defp hash_attributes(%{attributes: attributes}, salt)
+       when is_map(attributes) and not is_struct(attributes) do
+    %{
+      attributes:
+        Map.new(attributes, fn {key, value} ->
+          if kept_attribute?(key), do: {key, value}, else: {key, walk(value, salt)}
+        end)
+    }
+  end
+
+  defp hash_attributes(%{attributes: attributes}, salt), do: %{attributes: walk(attributes, salt)}
+  defp hash_attributes(_span, _salt), do: %{}
+
+  defp kept_attribute?(key) when is_binary(key), do: MapSet.member?(@kept_attributes, key)
+
+  defp kept_attribute?(key) when is_atom(key),
+    do: MapSet.member?(@kept_attributes, Atom.to_string(key))
+
+  defp kept_attribute?(_key), do: false
 
   # Every string leaf is hashed; a map that looks like a message keeps its role.
   defp walk(text, salt) when is_binary(text), do: hash(text, salt)

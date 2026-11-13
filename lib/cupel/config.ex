@@ -43,7 +43,9 @@ defmodule Cupel.Config do
     # US-1.14: an eval run's examples in flight at once, and each one's timeout (task and
     # scorers together).
     eval_concurrency: [type: :pos_integer, default: 4],
-    eval_timeout_ms: [type: :pos_integer, default: 60_000]
+    eval_timeout_ms: [type: :pos_integer, default: 60_000],
+    # The instance's clock, read wherever Cupel stamps a time (gap analysis G5).
+    now: [type: {:fun, 0}, default: &DateTime.utc_now/0]
   ]
 
   @keys Keyword.keys(@schema)
@@ -79,7 +81,8 @@ defmodule Cupel.Config do
           mcp_include_content: boolean(),
           mcp_max_result_bytes: pos_integer(),
           eval_concurrency: pos_integer(),
-          eval_timeout_ms: pos_integer()
+          eval_timeout_ms: pos_integer(),
+          now: (-> DateTime.t())
         }
 
   @type type ::
