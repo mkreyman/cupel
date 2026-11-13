@@ -7,8 +7,9 @@
 #
 # On boot it installs Cupel's tables and seeds traces (US-1.11): 120 traces over the last
 # 7 days in scopes "acme" and "globex", unless some trace already started in that window,
-# and one agent trace with the fixed id 0af7651916cd43dd8448eb211c80319c that the trace
-# detail spec opens (US-1.12). CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
+# one agent trace with the fixed id 0af7651916cd43dd8448eb211c80319c that the trace
+# detail spec opens (US-1.12), and one 21-span trace 0af7651916cd43dd8448eb211c80319d whose
+# tree is taller than a phone screen (the spec's scroll-into-view check). CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
 # one trace 40 days old (the "No traces in the last 30 days" state). No redactor is
 # configured, so the trace list shows its banner. PORT overrides 4040 and DATABASE_URL the
 # demo database.
@@ -75,6 +76,7 @@ defmodule Demo.Seed do
     # The trace detail spec's trace (US-1.12). Its ids are fixed and the insert is
     # idempotent, so a reboot keeps the first copy.
     insert(agent_trace(DateTime.add(now, -120, :second)))
+    insert(long_trace(DateTime.add(now, -180, :second)))
 
     case Cupel.Store.count_traces(from: week_ago) do
       {:ok, 0} ->
@@ -192,6 +194,52 @@ defmodule Demo.Seed do
         duration_us: 2_640_000
       })
     ]
+  end
+
+  @long_trace_id "0af7651916cd43dd8448eb211c80319d"
+
+  # A root with 20 tool calls, the first one failed: at 390x844 its tree is taller than
+  # the viewport, so the panel below it starts out of view (the AC-1.12.8 scroll check).
+  defp long_trace(t0) do
+    root = %{
+      trace_id: @long_trace_id,
+      parent_span_id: nil,
+      span_id: "b000000000000000",
+      scope: "acme",
+      kind: :agent,
+      name: "batch-agent",
+      started_at: t0,
+      duration_us: 2_100_000,
+      model: nil,
+      provider: nil,
+      input: nil,
+      output: nil,
+      input_tokens: nil,
+      output_tokens: nil,
+      cost: nil,
+      status: :ok,
+      error: nil,
+      attributes: %{}
+    }
+
+    steps =
+      for i <- 1..20 do
+        failed? = i == 1
+
+        %{
+          root
+          | parent_span_id: "b000000000000000",
+            span_id: "b0000000000000" <> String.pad_leading(Integer.to_string(i), 2, "0"),
+            kind: :tool,
+            name: "step_#{i}",
+            started_at: DateTime.add(t0, i * 100, :millisecond),
+            duration_us: 90_000,
+            status: if(failed?, do: :error, else: :ok),
+            error: if(failed?, do: "step_1 failed: upstream returned 502")
+        }
+      end
+
+    [root | steps]
   end
 
   defp insert(spans) do

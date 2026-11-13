@@ -329,7 +329,7 @@ defmodule Cupel.Web.TraceListLive do
       <tbody>
         <tr :for={row <- @rows} id={"trace-#{row.trace_id}"} class="cupel-trace">
           <td class="cupel-cell-name">
-            <.link id={"trace-link-#{row.trace_id}"} navigate={trace_path(@cupel_path, row.trace_id)}>
+            <.link id={"trace-link-#{row.trace_id}"} navigate={Format.trace_path(@cupel_path, row.trace_id)}>
               {row.name}
             </.link>
           </td>
@@ -383,15 +383,13 @@ defmodule Cupel.Web.TraceListLive do
           </.link>
         <% {:stale, trace_id} -> %>
           <p>{stale()}</p>
-          <.link id="cupel-newest-trace" navigate={trace_path(@cupel_path, trace_id)}>
+          <.link id="cupel-newest-trace" navigate={Format.trace_path(@cupel_path, trace_id)}>
             Open the newest trace
           </.link>
       <% end %>
     </div>
     """
   end
-
-  defp trace_path(base, trace_id), do: String.trim_trailing(base, "/") <> "/traces/" <> trace_id
 
   defp no_scopes, do: @no_scopes
   defp no_traces, do: @no_traces

@@ -226,8 +226,13 @@ defmodule Cupel.MCP.Tools.Dev do
   defp scan(<<"/*", rest::binary>>, sql, offset, _prev),
     do: resume(skip_block(rest, 1, 0), rest, sql, offset + 2)
 
-  defp scan(<<"'", rest::binary>>, sql, offset, prev) when prev in [?E, ?e],
-    do: resume(skip_escaped(rest, 0), rest, sql, offset + 1)
+  # E'...' is an escape string only when the E is a token of its own. In date'...' or
+  # x.e'...' the e ends a name, and the literal is a plain one with no backslash escapes.
+  defp scan(<<e, "'", rest::binary>>, sql, offset, prev) when e in [?E, ?e] do
+    if identifier_char?(prev) or prev == ?.,
+      do: resume(skip_to(rest, "'"), rest, sql, offset + 2),
+      else: resume(skip_escaped(rest, 0), rest, sql, offset + 2)
+  end
 
   defp scan(<<"'", rest::binary>>, sql, offset, _prev),
     do: resume(skip_to(rest, "'"), rest, sql, offset + 1)

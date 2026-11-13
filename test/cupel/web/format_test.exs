@@ -36,4 +36,12 @@ defmodule Cupel.Web.FormatTest do
     assert Format.status(:error) == "Error"
     assert Format.status(false) == "OK"
   end
+
+  # Review #6 finding 8: one encoding for every link to a trace.
+  test "trace_path percent-encodes the id as one path segment" do
+    assert Format.trace_path("/cupel", "abc123") == "/cupel/traces/abc123"
+    assert Format.trace_path("/cupel/", "order/42") == "/cupel/traces/order%2F42"
+    assert Format.trace_path("/cupel", "run?1#a") == "/cupel/traces/run%3F1%23a"
+    assert Format.trace_path("/", "a b") == "/traces/a%20b"
+  end
 end

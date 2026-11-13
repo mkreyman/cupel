@@ -4,14 +4,17 @@ import * as path from "path";
 
 // TC-1.12.1 (AC-1.12.7, AC-1.12.8): the seeded agent trace. The root's toggle hides its
 // children on the client with no websocket frame; at 390 px the tree is an indented list
-// of 44 px targets with no horizontal scroll, and selecting the error span brings the
-// panel, below the tree, into view.
+// of 44 px targets with no horizontal scroll, and on a tree taller than the screen,
+// selecting a span brings the panel, below the tree, into view.
 
 const shotDir = process.env.SCREENSHOT_DIR;
 const traceId = "0af7651916cd43dd8448eb211c80319c";
 const root = "a000000000000001";
 const llm = "a000000000000002";
 const failed = "a000000000000004";
+const longTraceId = "0af7651916cd43dd8448eb211c80319d";
+const longRoot = "b000000000000000";
+const longFailed = "b000000000000001";
 
 async function shot(page: Page, name: string) {
   if (shotDir) {
@@ -92,11 +95,29 @@ test.describe("at 390 px", () => {
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.tap(`#span-select-${failed}`);
     await expect(page.locator("#span-error")).toBeVisible();
-    await expect(page.locator("#cupel-span-panel")).toBeInViewport();
 
     const after = await page.evaluate(() => document.documentElement.scrollWidth);
     expect(after).toBeLessThanOrEqual(390);
     await shot(page, "trace-detail-390.png");
+  });
+
+  // AC-1.12.8 on the seeded 21-span trace: its tree is taller than the screen, so the
+  // panel starts below the fold, and only the cupel:scroll-to dispatch brings it up. The
+  // tapped row is near the top, so Playwright's own scroll-before-tap does not move it.
+  test("selecting a span scrolls the panel below the fold into view", async ({ page }) => {
+    await page.goto(`/cupel/traces/${longTraceId}?span=${longRoot}`);
+    await page.waitForSelector("[data-phx-main].phx-connected");
+    await page.evaluate(() => window.scrollTo(0, 0));
+
+    const panel = page.locator("#cupel-span-panel");
+    const viewportHeight = page.viewportSize()!.height;
+    const panelTop = async () => (await panel.boundingBox())!.y;
+    expect(await panelTop()).toBeGreaterThan(viewportHeight);
+
+    await page.tap(`#span-select-${longFailed}`);
+    await expect(page.locator("#span-error")).toContainText("step_1 failed");
+    await expect.poll(panelTop).toBeLessThan(viewportHeight);
+    expect(await panelTop()).toBeGreaterThanOrEqual(0);
   });
 
   test("an unknown trace shows the empty state", async ({ page }) => {

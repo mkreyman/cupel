@@ -7,6 +7,7 @@ defmodule Cupel.MCP.Tools do
   # adds its tools by mount type. The trace tools read through Cupel.Store with the viewer's
   # scopes and the instance's dashboard_query_timeout; no tool writes.
 
+  alias Cupel.InternalError
   alias Cupel.MCP.Tools.Dev
   alias Cupel.MCP.Tools.Guide
   alias Cupel.Store
@@ -36,6 +37,7 @@ defmodule Cupel.MCP.Tools do
   @type outcome :: {:ok, map() | {:text, String.t()}, atom() | nil} | {:tool_error, String.t()}
 
   @dev_only "query_sql and describe_tables exist only on a dev mount."
+  @internal "Cupel hit an internal error running this tool. Try again in a moment."
 
   @doc """
   The tools of a mount with access options `mount`: the trace tools and load_guide on
@@ -113,9 +115,10 @@ defmodule Cupel.MCP.Tools do
   def list(mount), do: Enum.map(tools(mount), &Map.take(&1, [:name, :description, :inputSchema]))
 
   @doc """
-  Runs tool `name` with `args` for the viewer in `context`. Returns `{:ok, payload,
-  list_key}`, `{:tool_error, text}` for a bad argument, an invisible trace or a store
-  error, or `:unknown` for a tool that does not exist.
+  Runs tool `name` with `args` for the viewer in `context`. A null argument counts as
+  absent. Returns `{:ok, payload, list_key}`, `{:tool_error, text}` for a bad argument, an
+  invisible trace, a store error or a fault inside the handler (reported as
+  `[:cupel, :internal_error]`), or `:unknown` for a tool that does not exist. Never raises.
   """
   @spec call(map(), String.t(), map(), context()) :: outcome() | :unknown
   def call(mount, name, args, context) do
@@ -127,11 +130,23 @@ defmodule Cupel.MCP.Tools do
         :unknown
 
       %{handler: {module, fun}} = tool ->
-        with {:ok, args} <- validate(args, tool.inputSchema),
-             {:ok, payload} <- apply(module, fun, [args, Map.put(context, :mount, mount)]) do
+        with {:ok, args} <- validate(drop_nulls(args), tool.inputSchema),
+             {:ok, payload} <- run(module, fun, args, Map.put(context, :mount, mount)) do
           {:ok, payload, tool.list_key}
         end
     end
+  end
+
+  @doc "The text a viewer reads when a tool fails inside Cupel (a handler or its encoding)."
+  @spec internal_error_message() :: String.t()
+  def internal_error_message, do: @internal
+
+  # A raise, throw or exit in a handler is Cupel's own fault: the viewer gets a generic
+  # tool error and the host gets [:cupel, :internal_error] with the reason (AC-1.19.7).
+  defp run(module, fun, args, context) do
+    InternalError.safely(context.config.name, fun, {:tool_error, @internal}, fn ->
+      apply(module, fun, [args, context])
+    end)
   end
 
   ## Handlers
@@ -289,6 +304,12 @@ defmodule Cupel.MCP.Tools do
 
   defp validate(nil, schema), do: validate(%{}, schema)
   defp validate(_args, _schema), do: {:tool_error, "Invalid arguments: must be an object."}
+
+  # A JSON null is an absent argument: its default applies, and a required one is missing.
+  defp drop_nulls(args) when is_map(args),
+    do: Map.reject(args, fn {_key, value} -> is_nil(value) end)
+
+  defp drop_nulls(args), do: args
 
   defp check_property({key, spec}, {:ok, args}) do
     case check(Map.get(args, key), spec) do

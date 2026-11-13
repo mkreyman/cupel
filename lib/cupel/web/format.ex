@@ -4,6 +4,17 @@ defmodule Cupel.Web.Format do
   # How the dashboard writes numbers and times (README "User journey" 4). Pure functions;
   # every one returns "" for nil, so a template never prints "nil".
 
+  @doc """
+  The dashboard path of one trace under the mount path `base`. The trace id is
+  percent-encoded as a single path segment, so an id holding `/`, `?` or `#` still reaches
+  its own detail page. Every link to a trace is built here.
+  """
+  @spec trace_path(String.t(), String.t()) :: String.t()
+  def trace_path(base, trace_id),
+    do:
+      String.trim_trailing(base, "/") <>
+        "/traces/" <> URI.encode(trace_id, &URI.char_unreserved?/1)
+
   @doc "A duration in microseconds: ms with one decimal below 1 s, else s with two."
   @spec duration(non_neg_integer() | nil) :: String.t()
   def duration(nil), do: ""
