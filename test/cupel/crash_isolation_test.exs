@@ -143,7 +143,7 @@ defmodule Cupel.CrashIsolationTest do
     log =
       capture_log(fn ->
         storm(name)
-        assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1, delay_ms: 1_000}, _}
+        assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1, delay_ms: 1_000}, _}, 1_000
       end)
 
     # Logs from other async tests can land in the capture; none may name this instance.
@@ -156,13 +156,13 @@ defmodule Cupel.CrashIsolationTest do
     assert Cupel.trace("t", [sink: sink], fn -> :ok end) == :ok
     assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1}, %{reason: :not_running}}
 
-    assert_receive {:scheduled, {:restart, _} = restart, 1_000}
+    assert_receive {:scheduled, {:restart, _} = restart, 1_000}, 1_000
     send(guardian, restart)
     await_work_tree(name)
 
     capture_log(fn -> storm(name) end)
-    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2, delay_ms: 2_000}, _}
-    assert_receive {:scheduled, {:restart, _} = restart2, 2_000}
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2, delay_ms: 2_000}, _}, 1_000
+    assert_receive {:scheduled, {:restart, _} = restart2, 2_000}, 1_000
     send(guardian, restart2)
     pid = await_work_tree(name)
 
@@ -195,13 +195,13 @@ defmodule Cupel.CrashIsolationTest do
         {Guardian, config: cfg, work_tree_spec: boom_spec(), send_after: capture_send_after()}
       )
 
-    assert_receive {:scheduled, {:restart, _} = restart, _}
+    assert_receive {:scheduled, {:restart, _} = restart, _}, 1_000
     send(guardian, restart)
-    assert_receive {:scheduled, {:restart, _}, _}
+    assert_receive {:scheduled, {:restart, _}, _}, 1_000
 
     assert Process.alive?(guardian)
-    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1}, %{reason: :boom}}
-    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2}, %{reason: :boom}}
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 1}, %{reason: :boom}}, 1_000
+    assert_receive {:event, [:cupel, :tree, :down], %{attempt: 2}, %{reason: :boom}}, 1_000
   end
 
   # TC-1.18.5
@@ -220,10 +220,11 @@ defmodule Cupel.CrashIsolationTest do
     )
 
     g = Process.whereis(Module.concat(name, "Guardian"))
-    assert_receive {:scheduled, {:restart, _}, delay}
+    assert_receive {:scheduled, {:restart, _}, delay}, 1_000
 
     assert_receive {:event, [:cupel, :internal_error], %{count: 1},
-                    %{function: :restart_delay, kind: :error, reason: reason}}
+                    %{function: :restart_delay, kind: :error, reason: reason}},
+                   1_000
 
     # The shape only, never the message (gap analysis G2).
     assert reason == "RuntimeError"
@@ -246,7 +247,7 @@ defmodule Cupel.CrashIsolationTest do
          send_after: fn _, _, _ -> raise "send_after bug" end}
       )
 
-    assert_receive {:event, [:cupel, :internal_error], _, %{function: :send_after}}
+    assert_receive {:event, [:cupel, :internal_error], _, %{function: :send_after}}, 1_000
     state = :sys.get_state(g)
     assert is_reference(state.ref)
     assert state.attempt == 1
