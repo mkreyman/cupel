@@ -207,6 +207,13 @@ defmodule Cupel.MCP.Tools.Dev do
             repo.query!("SET TRANSACTION READ ONLY", [], timeout: ms, log: false)
             repo.query!("SET LOCAL statement_timeout = #{ms}", [], timeout: ms, log: false)
 
+            # mask/1 reads '...' as a standard string ('' doubles a quote, \ is plain);
+            # with this off PostgreSQL would read \' as a quote and end strings elsewhere.
+            repo.query!("SET LOCAL standard_conforming_strings = on", [],
+              timeout: ms,
+              log: false
+            )
+
             repo.query!(
               "SET LOCAL search_path TO #{Cupel.Migration.quote_ident(prefix)}",
               [],
@@ -283,9 +290,11 @@ defmodule Cupel.MCP.Tools.Dev do
   end
 
   # The name checks again, over the expressions PostgreSQL itself parsed (the plan's
-  # Output, Filter, Function Call and the like), so a statement that our lexer reads
-  # differently from the server's still has every call it makes checked: the deny list,
-  # then pg_catalog-only.
+  # Output, Filter, Function Call and the like): the deny list, then pg_catalog-only. This
+  # catches calls the statement's text does not show, such as one inside a view's
+  # definition. It is a second check, not the gate: planning has already run any call the
+  # planner folds into a constant or evaluates to estimate selectivity, so the text checks
+  # (and a lexer that ends quotes and comments where PostgreSQL does) must stop a call first.
   defp plan_functions(repo, plan, ms) do
     masked = plan |> plan_strings() |> Enum.map_join("\n", &mask/1)
 
@@ -442,8 +451,10 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  # A -- comment runs to the first \n or \r, as PostgreSQL's scanner reads it
+  # (non_newline = [^\n\r]).
   defp skip_line(rest) do
-    case :binary.match(rest, "\n") do
+    case :binary.match(rest, ["\n", "\r"]) do
       {at, 1} -> at + 1
       :nomatch -> byte_size(rest)
     end

@@ -279,11 +279,13 @@ All notable changes to this project are documented in this file. The format foll
   server (`pg_read_file`, `pg_ls_dir`, `lo_*`, `dblink*`, `query_to_xml`, `ts_stat`,
   `pg_stat_get_backend_*`, `pg_terminate_backend` and the rest listed in the `sql` guide); `search_path` is the
   prefix alone, without `public` (gap analysis, G8).
-- `query_sql` reads a dollar-quote tag as PostgreSQL does (bytes 0x80-0xFF allowed, so
-  `$é$` is a tag), and runs the deny list and the pg_catalog-only check a second time over
-  the function calls in the statement's EXPLAIN (VERBOSE) plan, as the server parsed them:
-  `SELECT $é$ ' $é$, query_to_xml(...)` had hidden its call from the text checks and
-  returned `pg_catalog` rows (security review of #8).
+- `query_sql` reads the statement as PostgreSQL does: a dollar-quote tag may hold bytes
+  0x80-0xFF (`$é$`), a `--` comment ends at `\r` as well as `\n`, and the statement runs
+  with `standard_conforming_strings` on. `SELECT $é$ ' $é$, query_to_xml(...)` had hidden
+  its call from the text checks and returned `pg_catalog` rows. The deny list and the
+  pg_catalog-only check also run a second time over the calls in the EXPLAIN (VERBOSE)
+  plan, which catches a call the text does not show, such as one inside a `cupel_*`
+  view (security review of #8).
 - `Cupel.Store.usage/1` joins each LLM span to its trace root only when grouping by scope
   or filtering by a scopes list (gap analysis, G9).
 - `DBConnection.EncodeError`, `Ecto.Query.CastError` and `DBConnection.OwnershipError` from

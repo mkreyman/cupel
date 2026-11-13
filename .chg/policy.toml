@@ -19,10 +19,14 @@ high = [
   "lib/cupel/redactor/**",
   "lib/cupel/internal_error.ex",
   "lib/cupel/open_telemetry/**",
+  # PHI: retention, the only thing that deletes stored span content.
+  "lib/cupel/pruner.ex",
   # PHI: datasets, examples and eval results copy span content and outlive retention.
   "lib/cupel/datasets.ex",
   "lib/cupel/evals.ex",
+  "lib/cupel/evals/**",
   "lib/cupel/scorers/judge.ex",
+  "lib/cupel/web/components/add_to_dataset.ex",
   # Auth and scope isolation: who may read which scope, in the dashboard and over MCP.
   "lib/cupel/store.ex",
   "lib/cupel/resolver.ex",
