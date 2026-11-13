@@ -649,11 +649,16 @@ defmodule Cupel.Evals do
 
   @doc """
   Puts experiments `a_id` and `b_id` side by side: one row per example of their shared
-  dataset, by example id, paged by `:limit` (default 50, at most 200) and `:offset`.
+  dataset, by example id, paged by `:limit` (default 50, at most 200) and `:offset`, or by
+  keyset with `:after` (only the examples whose id is greater). With `content: false` the
+  rows carry no content: each example holds only its `id` and `dataset_id`, and each
+  result only its `id`, `experiment_id`, `example_id`, `status`, `scores` and `error` (no
+  `output`).
 
   Returns `{:error, :not_found}` when either experiment does not exist or its scope is
   outside `opts[:scopes]`, and `{:error, :different_datasets}` when they ran on different
-  datasets. Options: `:config`, `:scopes`, `:timeout`, `:limit`, `:offset`.
+  datasets. Options: `:config`, `:scopes`, `:timeout`, `:limit`, `:offset`, `:after`,
+  `:content` (default true).
   """
   @spec compare(term(), term(), keyword()) ::
           {:ok, [compare_row()]} | {:error, :not_found | :different_datasets} | error()
@@ -686,10 +691,10 @@ defmodule Cupel.Evals do
             where: e.dataset_id == ^dataset_id,
             order_by: [asc: e.id],
             limit: ^limit(opts),
-            offset: ^offset(opts),
-            select: %{example: e, a: ra, b: rb}
+            offset: ^offset(opts)
           )
 
+        query = query |> compare_after(Keyword.get(opts, :after)) |> compare_select(opts)
         {:ok, config.repo.all(query, read_opts(opts, config))}
 
       {{:ok, _}, {:ok, _}} ->
@@ -697,6 +702,26 @@ defmodule Cupel.Evals do
 
       _ ->
         {:error, :not_found}
+    end
+  end
+
+  defp compare_after(query, id) when is_integer(id) and id >= 0,
+    do: where(query, [e], e.id > ^id)
+
+  defp compare_after(query, _id), do: query
+
+  @compare_example [:id, :dataset_id]
+  @compare_result [:id, :experiment_id, :example_id, :status, :scores, :error]
+
+  defp compare_select(query, opts) do
+    if Keyword.get(opts, :content, true) == false do
+      select(query, [e, ra, rb], %{
+        example: struct(e, @compare_example),
+        a: struct(ra, @compare_result),
+        b: struct(rb, @compare_result)
+      })
+    else
+      select(query, [e, ra, rb], %{example: e, a: ra, b: rb})
     end
   end
 

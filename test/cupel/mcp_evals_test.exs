@@ -482,10 +482,170 @@ defmodule Cupel.MCPEvalsTest do
       assert Enum.map(rows, & &1["example_id"]) == [e1.id, e2.id]
       assert Enum.at(rows, 1)["b"] == nil
 
-      assert {false, %{"rows" => [only], "total" => 1, "more" => true}} =
+      assert {false, %{"rows" => [only], "total" => 1, "next_after" => next}} =
                call_tool(conn, "compare_experiments", %{"a_id" => x, "b_id" => y, "limit" => 1})
 
       assert only["example_id"] == e1.id
+      assert next == e1.id
+
+      # r#8: the cursor continues where the call stopped. e3 to e5 follow e2 with no result,
+      # so the second call stopped before the end too; the third reads to the end and has
+      # no cursor.
+      args = %{"a_id" => x, "b_id" => y, "limit" => 1}
+
+      assert {false, %{"rows" => [second], "total" => 1, "next_after" => next}} =
+               call_tool(conn, "compare_experiments", Map.put(args, "after", next))
+
+      assert second["example_id"] == e2.id
+      assert next == e2.id
+
+      assert {false, %{"rows" => [], "total" => 0} = payload} =
+               call_tool(conn, "compare_experiments", Map.put(args, "after", next))
+
+      refute Map.has_key?(payload, "next_after")
+      refute Map.has_key?(payload, "more")
+    end
+
+    # r#8: a call that returns `limit` rows on a full page with nothing after it gives no
+    # cursor: the next_after field only appears when an example past the scan exists.
+    test "compare_experiments: no cursor when the last example is the last changed one",
+         %{conn: conn} do
+      dataset = dataset!(scope: "acme")
+      examples = bulk_examples!(dataset, 200)
+      x = experiment!(dataset, name: "x")
+      y = experiment!(dataset, name: "y")
+      last = List.last(examples)
+      bulk_results!(x, examples, fn _ -> score(1.0) end)
+      bulk_results!(y, examples, fn id -> score(if id == last, do: 0.0, else: 1.0) end)
+
+      assert {false, %{"rows" => [row], "total" => 1} = payload} =
+               conn
+               |> viewer(:all)
+               |> call_tool("compare_experiments", %{"a_id" => x, "b_id" => y, "limit" => 1})
+
+      assert row["example_id"] == last
+      refute Map.has_key?(payload, "next_after")
+      refute Map.has_key?(payload, "more")
+    end
+
+    # r#6: one call scans a bounded number of examples (5 reads of 200) by keyset, and
+    # returns a cursor to continue from when it stops before the dataset's end.
+    test "compare_experiments: the scan per call is bounded and continues by cursor",
+         %{conn: conn} do
+      dataset = dataset!(scope: "acme")
+      examples = bulk_examples!(dataset, 1_200)
+      x = experiment!(dataset, name: "x")
+      y = experiment!(dataset, name: "y")
+      changed = List.last(examples)
+      bulk_results!(x, examples, fn _ -> score(1.0) end)
+      bulk_results!(y, examples, fn id -> score(if id == changed, do: 0.0, else: 1.0) end)
+      conn = viewer(conn, :all)
+      args = %{"a_id" => x, "b_id" => y}
+
+      handler = "compare-reads-#{System.unique_integer([:positive])}"
+      test_pid = self()
+
+      :telemetry.attach(
+        handler,
+        [:cupel, :test, :repo, :query],
+        fn _event, _measurements, %{source: source}, _ ->
+          if source == "cupel_examples" and self() == test_pid,
+            do: send(test_pid, {:example_read, handler})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert {false, %{"rows" => [], "total" => 0, "next_after" => next}} =
+               call_tool(conn, "compare_experiments", args)
+
+      assert next == Enum.at(examples, 5 * 199 - 1)
+      assert reads(handler) == 5
+
+      assert {false, %{"rows" => [row], "total" => 1} = payload} =
+               call_tool(conn, "compare_experiments", Map.put(args, "after", next))
+
+      assert row["example_id"] == changed
+      refute Map.has_key?(payload, "next_after")
+
+      assert {true, "Invalid argument after: must be an integer of at least 0."} =
+               call_tool(conn, "compare_experiments", Map.put(args, "after", -1))
+    end
+
+    # r#7: with mcp_include_content false the stored error text and the scorers' details
+    # and error texts are omitted too: they are built from the task's output.
+    test "compare_experiments omits error text and score details without content",
+         %{conn: conn, dataset: dataset, examples: [e1, e2 | _]} do
+      x = experiment!(dataset, name: "x")
+      y = experiment!(dataset, name: "y")
+      secret = "output is not JSON-encodable: {:patient, \"Jane Doe\"}"
+
+      result!(x, e1,
+        scores: %{"judge" => %{"score" => 1.0, "details" => %{"reason" => "Jane Doe is right"}}}
+      )
+
+      result!(y, e1, status: :error, output: nil, error: secret, scores: %{})
+      result!(x, e2, scores: %{"judge" => %{"error" => "scorer returned {:bad, \"Jane Doe\"}"}})
+      result!(y, e2, scores: score(1.0))
+
+      assert {false, %{"rows" => [r1, r2]}} =
+               conn
+               |> viewer(:all)
+               |> call_tool("compare_experiments", %{"a_id" => x, "b_id" => y})
+
+      assert r1["b"]["status"] == "error"
+      assert r1["b"]["error"] == @omitted
+      assert r1["a"]["error"] == nil
+      assert r1["a"]["scores"] == %{"judge" => %{"score" => 1.0, "details" => @omitted}}
+      assert r2["a"]["scores"] == %{"judge" => %{"error" => @omitted}}
+      assert r2["b"]["scores"]["exact_match"] == %{"score" => 1.0, "details" => @omitted}
+
+      assert {false, %{"rows" => [r1, r2]}} =
+               build_conn()
+               |> viewer(:all, %{mcp_include_content: true})
+               |> call_tool("compare_experiments", %{"a_id" => x, "b_id" => y})
+
+      assert r1["b"]["error"] == secret
+      assert r1["a"]["scores"]["judge"]["details"] == %{"reason" => "Jane Doe is right"}
+      assert r2["a"]["scores"]["judge"]["error"] =~ "Jane Doe"
+    end
+  end
+
+  # Examples inserted in one statement, returning their ids in id order.
+  defp bulk_examples!(dataset, n) do
+    now = DateTime.utc_now()
+
+    rows =
+      for i <- 1..n do
+        %{
+          dataset_id: dataset.id,
+          input: %{"q" => "q#{i}"},
+          expected: %{"value" => "a#{i}"},
+          metadata: %{},
+          inserted_at: now,
+          updated_at: now
+        }
+      end
+
+    {^n, ids} = Repo.insert_all(Cupel.Example, rows, returning: [:id])
+    ids |> Enum.map(& &1.id) |> Enum.sort()
+  end
+
+  defp bulk_results!(experiment_id, example_ids, scores_fun) do
+    rows =
+      Enum.map(example_ids, fn id ->
+        result(experiment_id: experiment_id, example_id: id, scores: scores_fun.(id))
+      end)
+
+    Repo.insert_all(Result, rows)
+  end
+
+  defp reads(handler, n \\ 0) do
+    receive do
+      {:example_read, ^handler} -> reads(handler, n + 1)
+    after
+      0 -> n
     end
   end
 end
