@@ -10,7 +10,7 @@ defmodule Cupel.MCP.Tools.Evals do
 
   alias Cupel.{Datasets, Evals, Example}
   alias Cupel.MCP.Tools
-  alias Cupel.Web.Experiments
+  alias Cupel.Web.{Auth, Experiments}
 
   @span_gone "This span is no longer stored, so it cannot be added."
   @other_scope "That dataset is in another scope than this span, so the span cannot be added to it."
@@ -141,6 +141,15 @@ defmodule Cupel.MCP.Tools.Evals do
 
   @doc false
   @spec add_span_to_dataset(map(), Tools.context()) :: {:ok, map()} | {:tool_error, String.t()}
+  # The one MCP tool that writes: refused before any argument check or query unless the
+  # resolver lets this viewer edit (hardening #11 item 22). A context without the key fails
+  # closed.
+  def add_span_to_dataset(_args, context) when not is_map_key(context, :can_edit),
+    do: {:tool_error, Auth.read_only_message()}
+
+  def add_span_to_dataset(_args, %{can_edit: false}),
+    do: {:tool_error, Auth.read_only_message()}
+
   def add_span_to_dataset(%{"dataset_id" => _, "dataset_name" => _}, _context),
     do: {:tool_error, @not_both}
 

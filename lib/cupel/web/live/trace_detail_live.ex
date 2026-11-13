@@ -21,7 +21,7 @@ defmodule Cupel.Web.TraceDetailLive do
   import Cupel.Web.AddToDataset, only: [add_to_dataset: 1]
 
   alias Cupel.Datasets
-  alias Cupel.Web.{AddToDataset, Format, Load, SpanContent}
+  alias Cupel.Web.{AddToDataset, Auth, Format, Load, SpanContent}
   alias Phoenix.LiveView.JS
 
   @not_found "This trace has no spans, or they were pruned."
@@ -66,6 +66,12 @@ defmodule Cupel.Web.TraceDetailLive do
   def handle_event("select", %{"span" => span_id}, socket) do
     {:noreply, push_patch(socket, to: span_path(socket, span_id))}
   end
+
+  # A viewer the resolver lets read but not edit gets no Add to dataset; an event sent
+  # anyway is refused before any query (hardening #11 item 22).
+  def handle_event(event, _params, %{assigns: %{cupel_can_edit: false}} = socket)
+      when event in ["add-to-dataset", "add-to-dataset-change", "add-to-dataset-submit"],
+      do: {:noreply, put_flash(socket, :error, Auth.read_only_message())}
 
   # With no span on screen there is nothing to add.
   def handle_event(event, _params, %{assigns: %{selected: nil}} = socket)
@@ -492,7 +498,15 @@ defmodule Cupel.Web.TraceDetailLive do
           <dd id="span-duration">{@panel.duration}</dd>
         </dl>
 
-        <.add_to_dataset form={@add_form} added={@added} cupel_path={@cupel_path} />
+        <.add_to_dataset
+          :if={@cupel_can_edit}
+          form={@add_form}
+          added={@added}
+          cupel_path={@cupel_path}
+        />
+        <p :if={!@cupel_can_edit} id="read-only-note" class="cupel-muted">
+          {read_only_message()}
+        </p>
 
         <p :if={@panel.gone?} id="span-gone" class="cupel-note">{span_gone_message()}</p>
 
@@ -607,5 +621,7 @@ defmodule Cupel.Web.TraceDetailLive do
   end
 
   defp not_found_message, do: @not_found
+  defp read_only_message, do: Auth.read_only_message()
+
   defp span_gone_message, do: @content_gone
 end

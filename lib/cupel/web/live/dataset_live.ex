@@ -13,7 +13,7 @@ defmodule Cupel.Web.DatasetLive do
   use Phoenix.LiveView
 
   alias Cupel.{Datasets, Example}
-  alias Cupel.Web.{Format, Load}
+  alias Cupel.Web.{Auth, Format, Load}
 
   @page_size 50
   @cut 200
@@ -55,6 +55,11 @@ defmodule Cupel.Web.DatasetLive do
   def handle_event("page", %{"page" => page}, socket) do
     {:noreply, push_patch(socket, to: url(socket, parse_page(page)))}
   end
+
+  # A viewer the resolver lets read but not edit sees no Delete; an event sent anyway is
+  # refused before any query (hardening #11 item 22).
+  def handle_event("delete-example", _params, %{assigns: %{cupel_can_edit: false}} = socket),
+    do: {:noreply, put_flash(socket, :error, Auth.read_only_message())}
 
   # Only a loaded dataset has rows to delete.
   def handle_event("delete-example", _params, %{assigns: %{dataset: nil}} = socket),
@@ -220,6 +225,7 @@ defmodule Cupel.Web.DatasetLive do
         last_row: (assigns.page - 1) * @page_size + length(assigns.rows || []),
         last_page: last_page(assigns.count),
         confirm: @confirm,
+        read_only: Auth.read_only_message(),
         command: @command,
         copied: @copied,
         copy_failed: @copy_failed
@@ -268,6 +274,8 @@ defmodule Cupel.Web.DatasetLive do
         </button>
       </div>
 
+      <p :if={!@cupel_can_edit} id="read-only-note" class="cupel-muted">{@read_only}</p>
+
       <section
         :if={@run_panel?}
         id="run-experiment-panel"
@@ -314,7 +322,7 @@ defmodule Cupel.Web.DatasetLive do
             <th scope="col">Input</th>
             <th scope="col">Expected</th>
             <th scope="col">Source</th>
-            <th scope="col"><span class="cupel-sr-only">Actions</span></th>
+            <th :if={@cupel_can_edit} scope="col"><span class="cupel-sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
@@ -326,7 +334,7 @@ defmodule Cupel.Web.DatasetLive do
                 From trace
               </.link>
             </td>
-            <td class="cupel-cell-actions">
+            <td :if={@cupel_can_edit} class="cupel-cell-actions">
               <button
                 id={"delete-example-#{row.id}"}
                 type="button"

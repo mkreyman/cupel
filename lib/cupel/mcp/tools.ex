@@ -33,7 +33,8 @@ defmodule Cupel.MCP.Tools do
           required(:config) => Cupel.Config.t(),
           required(:scopes) => Store.scopes(),
           required(:now) => DateTime.t(),
-          optional(:mount) => map()
+          optional(:mount) => map(),
+          optional(:can_edit) => boolean()
         }
 
   @typedoc "A payload is a map encoded as JSON, or `{:text, markdown}` returned as is."

@@ -200,10 +200,19 @@ defmodule Cupel.MCP.Plug do
 
   defp authorize(conn, access) do
     case Auth.check(conn, access) do
-      %{"allowed" => true, "scopes" => scopes} ->
+      %{"allowed" => true, "scopes" => scopes} = decision ->
         case Auth.build_config(access.config, session(conn)) do
-          {:ok, config} -> {:ok, %{config: config, scopes: scopes, now: config.now.()}}
-          {:error, :not_started} -> refused(conn, access, :not_started)
+          {:ok, config} ->
+            {:ok,
+             %{
+               config: config,
+               scopes: scopes,
+               now: config.now.(),
+               can_edit: Map.get(decision, "can_edit") == true
+             }}
+
+          {:error, :not_started} ->
+            refused(conn, access, :not_started)
         end
 
       %{"reason" => reason} ->

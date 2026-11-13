@@ -131,7 +131,8 @@ the experiment and runs only the examples without a result. Change `task_version
 
 Mount the MCP endpoint in your router, behind the pipeline that authenticates your API
 callers. Access is decided by the same resolver as the dashboard, and every tool sees
-only the viewer's scopes:
+only the viewer's scopes. `add_span_to_dataset`, the one tool that writes, also needs the
+resolver's optional `can_edit?/1` to answer `true` when the resolver defines it:
 
 ```elixir
 scope "/" do

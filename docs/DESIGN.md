@@ -165,7 +165,9 @@ root span is the one with no parent.
   `allow_dev: true`, and only for a request whose Host header and peer address are both
   loopback, so a dev server bound to `0.0.0.0` or a staging box built in `:dev` stays closed
   to other machines and to DNS rebinding; a dev setup behind a proxy needs a resolver.
-- The resolver decides who may view, and which scopes a viewer sees.
+- The resolver decides who may view, and which scopes a viewer sees. Its optional
+  `can_edit?/1` decides who may change datasets (delete an example, add a span, on the
+  dashboard and over MCP); without it every viewer may.
 - Redaction runs before storage, so redacted content never reaches the database.
 
 ## Releases

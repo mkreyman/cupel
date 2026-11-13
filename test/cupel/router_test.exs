@@ -120,7 +120,12 @@ defmodule Cupel.RouterTest do
       assert_in_delta issued_at, System.os_time(:second), 5
 
       assert session == %{
-               "cupel_access" => %{"allowed" => true, "reason" => nil, "scopes" => :all},
+               "cupel_access" => %{
+                 "allowed" => true,
+                 "reason" => nil,
+                 "scopes" => :all,
+                 "can_edit" => true
+               },
                "cupel_path" => "/admin/cupel",
                "cupel_config" => @builder,
                "cupel_live_socket_path" => "/socket",

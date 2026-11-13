@@ -337,3 +337,7 @@ All notable changes to this project are documented in this file. The format foll
 - `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
   the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
   (hardening, #11 item 25)
+- `Cupel.Resolver` gains the optional `can_edit?/1`. A viewer it answers `false` for reads
+  datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
+  tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as
+  before. A failing `can_edit?/1` keeps read access and denies edit (hardening, #11 item 22)

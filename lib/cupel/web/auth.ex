@@ -54,6 +54,13 @@ defmodule Cupel.Web.Auth do
   def message(reason), do: Map.fetch!(@messages, reason)
 
   @doc """
+  The string shown, on the dashboard and as the MCP tool error, to a viewer who may read but
+  not change datasets (`c:Cupel.Resolver.can_edit?/1` answered `false`).
+  """
+  @spec read_only_message() :: String.t()
+  def read_only_message, do: "Your access to Cupel lets you view datasets but not change them."
+
+  @doc """
   The default `:config` builder: the configuration of the instance started as `name`
   (default `Cupel`), or `{:error, :not_started}` when no such instance runs. Never raises.
   """
@@ -116,7 +123,7 @@ defmodule Cupel.Web.Auth do
   # rebinding page sends its own name as Host. Behind a proxy the peer is the proxy, so a
   # proxied dev setup needs a resolver.
   defp decide(conn, %{resolver: nil, allow_dev: true, env: :dev}) do
-    if local_request?(conn), do: allowed(:all), else: refused(:no_resolver)
+    if local_request?(conn), do: allowed(:all, true), else: refused(:no_resolver)
   end
 
   defp decide(_conn, %{resolver: nil}), do: refused(:no_resolver)
@@ -125,7 +132,7 @@ defmodule Cupel.Web.Auth do
     with {:ok, user} <- invoke(:user, fn -> resolver.user(conn) end),
          {:ok, true} <- invoke(:can_view?, fn -> resolver.can_view?(user) end, &boolean/1),
          {:ok, scopes} <- invoke(:scopes, fn -> resolver.scopes(user) end, &scopes/1) do
-      allowed(scopes)
+      allowed(scopes, can_edit?(conn, access, user))
     else
       {:ok, false} ->
         refused(:refused)
@@ -136,13 +143,32 @@ defmodule Cupel.Web.Auth do
     end
   end
 
+  # Who may change datasets (hardening #11 item 22). A resolver without the optional
+  # can_edit?/1 lets every viewer edit, as before; one with it is asked only after the
+  # viewer is allowed in. A can_edit?/1 that fails denies edit alone, with telemetry: the
+  # viewer keeps read access.
+  defp can_edit?(conn, %{resolver: resolver} = access, user) do
+    with true <- Code.ensure_loaded?(resolver) and function_exported?(resolver, :can_edit?, 1),
+         {:error, callback, reason} <-
+           invoke(:can_edit?, fn -> resolver.can_edit?(user) end, &boolean/1) do
+      emit_error(conn, access, callback, reason)
+      false
+    else
+      false -> true
+      {:ok, can_edit?} -> can_edit?
+    end
+  end
+
   defp local_request?(%Plug.Conn{host: host, remote_ip: remote_ip}) when is_binary(host),
     do: Cupel.Router.loopback?(Cupel.Router.host(host)) and Cupel.Router.loopback_ip?(remote_ip)
 
   defp local_request?(_conn), do: false
 
-  defp allowed(scopes), do: %{"allowed" => true, "reason" => nil, "scopes" => scopes}
-  defp refused(reason), do: %{"allowed" => false, "reason" => reason, "scopes" => []}
+  defp allowed(scopes, can_edit?),
+    do: %{"allowed" => true, "reason" => nil, "scopes" => scopes, "can_edit" => can_edit?}
+
+  defp refused(reason),
+    do: %{"allowed" => false, "reason" => reason, "scopes" => [], "can_edit" => false}
 
   defp invoke(callback, fun, validate \\ &{:ok, &1}) do
     case validate.(fun.()) do
@@ -224,7 +250,7 @@ defmodule Cupel.Web.Auth do
 
   @doc """
   The `on_mount` hook every dashboard LiveView runs last. Assigns `@cupel_scopes`,
-  `@cupel_config`, `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
+  `@cupel_can_edit`, `@cupel_config`, `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
   redirects anyone else to `<path>/forbidden`. A session older than its max age mounts
   with no scopes and is redirected to its own URL with a full page load (see above).
   """
@@ -233,7 +259,7 @@ defmodule Cupel.Web.Auth do
   def on_mount(:default, _params, session, socket) do
     case session do
       %{
-        "cupel_access" => %{"allowed" => true, "scopes" => scopes},
+        "cupel_access" => %{"allowed" => true, "scopes" => scopes} = access,
         "cupel_path" => path,
         "cupel_config" => mfa,
         "cupel_live_socket_path" => socket_path
@@ -248,6 +274,9 @@ defmodule Cupel.Web.Auth do
              socket
              |> assign(
                cupel_scopes: if(expired?, do: [], else: scopes),
+               # A session signed before can_edit existed carries none, and is read-only
+               # until its next page load decides again.
+               cupel_can_edit: not expired? and Map.get(access, "can_edit") == true,
                cupel_session_expired: expired?,
                cupel_config: config,
                cupel_path: path,
