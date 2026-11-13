@@ -152,7 +152,7 @@ defmodule Cupel.CrashIsolationTest do
     assert Supervisor.which_children(host) == host_children
     assert Process.alive?(agent)
 
-    sink = &Writer.enqueue(&1, server: writer, instance: name)
+    sink = &enqueue(&1, server: writer, instance: name)
     assert Cupel.trace("t", [sink: sink], fn -> :ok end) == :ok
     assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1}, %{reason: :not_running}}
 
@@ -172,7 +172,7 @@ defmodule Cupel.CrashIsolationTest do
 
     Sandbox.allow(Repo, self(), pid)
     span = span(%{})
-    assert Writer.enqueue(span, server: writer, instance: name) == :ok
+    assert enqueue(span, server: writer, instance: name) == :ok
     assert Writer.flush(writer) == :ok
 
     assert {:ok, %{spans: [stored]}} =
@@ -225,7 +225,8 @@ defmodule Cupel.CrashIsolationTest do
     assert_receive {:event, [:cupel, :internal_error], %{count: 1},
                     %{function: :restart_delay, kind: :error, reason: reason}}
 
-    assert reason =~ "rand bug"
+    # The shape only, never the message (gap analysis G2).
+    assert reason == "RuntimeError"
     refute_received {:event, [:cupel, :internal_error], _, _}
     assert Process.whereis(Module.concat(name, "Guardian")) == g
     assert Process.alive?(g)
@@ -276,7 +277,8 @@ defmodule Cupel.CrashIsolationTest do
       assert_receive {:internal_error, %{count: 1},
                       %{function: :span, name: Cupel, kind: :error, reason: reason}}
 
-      assert reason =~ "sink bug"
+      # The shape only, never the message (gap analysis G2).
+      assert reason == "RuntimeError"
 
       Cupel.span("s", [sink: fn _ -> :ok end], fn ->
         assert Cupel.annotate(:not_a_map) == :ok
@@ -322,9 +324,12 @@ defmodule Cupel.CrashIsolationTest do
     test = self()
     start_supervised!({Task.Supervisor, name: task_sup})
 
+    config = config([name: name] ++ config_opts)
+    Process.put({:writer_config, writer}, config)
+
     start_supervised!(
       {Writer,
-       config: config([name: name] ++ config_opts),
+       config: config,
        name: writer,
        task_supervisor: task_sup,
        insert_fun: fn spans, _ ->
@@ -338,6 +343,16 @@ defmodule Cupel.CrashIsolationTest do
     {name, writer}
   end
 
+  # Writer.enqueue/2 with the started writer's config, so its redactors run in this process
+  # as they do under an instance's default sink (gap analysis G2). Other servers fall back
+  # to the instance's stored configuration.
+  defp enqueue(span, opts) do
+    case Process.get({:writer_config, opts[:server]}) do
+      nil -> Writer.enqueue(span, opts)
+      config -> Writer.enqueue(span, Keyword.put_new(opts, :config, config))
+    end
+  end
+
   # TC-1.18.6
   test "enqueue refuses an oversized span and a writer over its memory bound" do
     {name, writer} = start_writer(max_field_bytes: 10_000_000)
@@ -345,14 +360,14 @@ defmodule Cupel.CrashIsolationTest do
 
     :ok = :sys.suspend(pid)
     big = span(%{input: String.duplicate("a", 2_000_000)})
-    assert Writer.enqueue(big, server: writer, instance: name, max_span_bytes: 1_048_576) == :ok
+    assert enqueue(big, server: writer, instance: name, max_span_bytes: 1_048_576) == :ok
     assert_receive {:event, _, %{count: 1}, %{reason: :too_large}}
     assert {:message_queue_len, 0} = Process.info(pid, :message_queue_len)
     :ok = :sys.resume(pid)
 
     # About 100 KB each on the writer's heap (a list, not an off-heap binary).
     for _ <- 1..3 do
-      assert Writer.enqueue(span(%{input: Enum.to_list(1..6_400)}),
+      assert enqueue(span(%{input: Enum.to_list(1..6_400)}),
                server: writer,
                instance: name
              ) ==
@@ -362,7 +377,7 @@ defmodule Cupel.CrashIsolationTest do
     assert %{buffered: 3} = Writer.stats(writer)
     refute_received {:event, _, _, %{reason: :overloaded}}
 
-    assert Writer.enqueue(span(%{}), server: writer, instance: name, max_writer_bytes: 200_000) ==
+    assert enqueue(span(%{}), server: writer, instance: name, max_writer_bytes: 200_000) ==
              :ok
 
     assert_receive {:event, _, %{count: 1}, %{reason: :overloaded}}
@@ -376,7 +391,7 @@ defmodule Cupel.CrashIsolationTest do
 
     big = fn i -> span(%{name: "big#{i}", input: String.duplicate("x", 300_000)}) end
 
-    for i <- 1..3, do: Writer.enqueue(big.(i), server: writer, instance: name)
+    for i <- 1..3, do: enqueue(big.(i), server: writer, instance: name)
     assert %{buffered: 3} = Writer.stats(writer)
     refute_received {:event, _, _, %{reason: :buffer_full}}
 
@@ -384,7 +399,7 @@ defmodule Cupel.CrashIsolationTest do
     assert {:memory, memory} = Process.info(pid, :memory)
     assert memory < 1_000_000
 
-    Writer.enqueue(big.(4), server: writer, instance: name)
+    enqueue(big.(4), server: writer, instance: name)
     assert %{buffered: 3} = Writer.stats(writer)
     assert_receive {:event, _, %{count: 1}, %{reason: :buffer_full}}
 
@@ -393,12 +408,12 @@ defmodule Cupel.CrashIsolationTest do
     assert_receive {:inserted, sent}
     assert Enum.map(sent, & &1.name) == ["big2", "big3", "big4"]
 
-    for i <- 5..7, do: Writer.enqueue(big.(i), server: writer, instance: name)
+    for i <- 5..7, do: enqueue(big.(i), server: writer, instance: name)
     assert %{buffered: 3} = Writer.stats(writer)
     refute_received {:event, _, _, %{reason: :buffer_full}}
 
     # One span past the whole bound is dropped too, with everything older than it.
-    Writer.enqueue(
+    enqueue(
       span(%{name: "huge", input: String.duplicate("y", 1_100_000)}),
       server: writer,
       instance: name,
@@ -420,8 +435,8 @@ defmodule Cupel.CrashIsolationTest do
     text = String.duplicate("a", 1_023) <> "é" <> String.duplicate("b", 3_975)
     b = span(%{input: text})
 
-    Writer.enqueue(a, server: writer)
-    Writer.enqueue(b, server: writer)
+    enqueue(a, server: writer)
+    enqueue(b, server: writer)
     assert Writer.flush(writer) == :ok
     assert_receive {:inserted, [stored_a, stored_b]}
 
@@ -457,7 +472,7 @@ defmodule Cupel.CrashIsolationTest do
       %Message{role: "user", content: "SSN 123-45-6789 " <> String.duplicate("x", 2_000)}
     ]
 
-    Writer.enqueue(span(%{input: messages}), server: masked)
+    enqueue(span(%{input: messages}), server: masked)
     assert Writer.flush(masked) == :ok
     assert_receive {:inserted, [stored]}
 
@@ -470,8 +485,10 @@ defmodule Cupel.CrashIsolationTest do
       start_writer(max_field_bytes: 1_024, redactors: [{Cupel.Redactor.HashContent, salt: "s"}])
 
     tuple = {:messages, ["SSN 123-45-6789 " <> String.duplicate("y", 2_000)]}
-    with_date = [%{"at" => ~D[2026-01-01], "text" => String.duplicate("z", 2_000)}]
-    Writer.enqueue(span(%{output: tuple, attributes: %{"d" => with_date}}), server: hashed)
+    # HashContent hashes attribute text too (gap analysis G1), so the oversized value here
+    # is one it keeps: dates, inside a list that is not plain JSON.
+    with_date = [%{"text" => "z"} | List.duplicate(~D[2026-01-01], 200)]
+    enqueue(span(%{output: tuple, attributes: %{"d" => with_date}}), server: hashed)
     assert Writer.flush(hashed) == :ok
     assert_receive {:inserted, [stored]}
     assert %{"cupel.truncated" => true, "bytes" => _} = stored.output
@@ -489,7 +506,7 @@ defmodule Cupel.CrashIsolationTest do
       )
 
     input = [%{role: "user", content: "SSN 123-45-6789 " <> String.duplicate("x", 2_000)}]
-    Writer.enqueue(span(%{input: input}), server: writer)
+    enqueue(span(%{input: input}), server: writer)
     assert Writer.flush(writer) == :ok
     assert_receive {:inserted, [stored]}
 
@@ -502,7 +519,7 @@ defmodule Cupel.CrashIsolationTest do
   test "values within max_field_bytes and nil fields are stored as given" do
     {_name, writer} = start_writer(max_field_bytes: 1_024)
     s = span(%{input: "short", output: nil, attributes: %{"k" => "v"}})
-    Writer.enqueue(s, server: writer)
+    enqueue(s, server: writer)
     assert Writer.flush(writer) == :ok
     assert_receive {:inserted, [stored]}
     assert {stored.input, stored.output, stored.attributes} == {"short", nil, %{"k" => "v"}}

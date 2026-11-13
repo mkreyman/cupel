@@ -149,7 +149,7 @@ defmodule Cupel.Web.Auth do
       name: instance_name(conn, access),
       resolver: access.resolver,
       callback: callback,
-      reason: inspect(reason)
+      reason: Cupel.InternalError.describe(reason)
     })
   end
 

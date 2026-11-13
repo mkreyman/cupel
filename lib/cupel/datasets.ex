@@ -8,6 +8,17 @@ defmodule Cupel.Datasets do
   `metadata`, all JSON objects. `copy_span_to_dataset/4` turns a stored span into an
   example; copying it again returns the example already there.
 
+  ## Retention
+
+  Datasets are deliberate, curated copies, so the pruner (`:retention`) never deletes
+  them: a dataset, its examples, and the experiments and results run over it are kept
+  until the host deletes them: `delete_example/2` removes one example with its results, and
+  deleting a `cupel_datasets` row in the host's repo removes its examples, experiments and
+  results with it (the foreign keys cascade). Their content is redacted like a span's: an
+  example copied from
+  a span holds the span's already redacted content, and `add_example/3` and every stored
+  result run the instance's redactors first (see `Cupel.Redactor`).
+
   ## Options
 
   Every function takes:
@@ -35,6 +46,7 @@ defmodule Cupel.Datasets do
   alias Cupel.Config
   alias Cupel.Dataset
   alias Cupel.Example
+  alias Cupel.Redactor.Pipeline
   alias Cupel.Span
   alias Cupel.Store
 
@@ -212,13 +224,21 @@ defmodule Cupel.Datasets do
   Adds an example to `dataset` (a `%Cupel.Dataset{}`) from `attrs`: `:input`, `:expected`
   and `:metadata`, each a JSON object (default `%{}`). The example has no source span.
 
+  Before the insert, the instance's `:redactors` run over the example (its `input` as a
+  span's `:input`, `expected` as `:output`, `metadata` as `:attributes`; see
+  `Cupel.Redactor`) and each field larger than `:max_field_bytes` is replaced with a
+  truncation marker, as a span's would be. The example returned is the one stored.
+
   Returns `{:error, changeset}` for a value that is `nil`, a struct, not a map, or that
-  Postgres cannot store,
-  and `{:error, :not_found}` when the dataset no longer exists or its scope is outside
-  `opts[:scopes]` (checked against the stored dataset, not the struct; nothing is written).
+  Postgres cannot store (also after redaction), `{:error, :redactor_error}` when a
+  redactor fails, and `{:error, :not_found}` when the dataset no longer exists or its scope
+  is outside `opts[:scopes]` (checked against the stored dataset, not the struct). Nothing
+  is written in any of these cases.
   """
   @spec add_example(Dataset.t(), map(), keyword()) ::
-          {:ok, Example.t()} | {:error, Ecto.Changeset.t() | :not_found} | error()
+          {:ok, Example.t()}
+          | {:error, Ecto.Changeset.t() | :not_found | :redactor_error}
+          | error()
   def add_example(dataset, attrs, opts \\ [])
 
   def add_example(%Dataset{id: id}, attrs, opts) when is_map(attrs) do
@@ -226,7 +246,8 @@ defmodule Cupel.Datasets do
 
     with :ok <- valid_id(id),
          {:ok, config} <- config(opts),
-         true <- changeset.valid? || {:error, %{changeset | action: :insert}} do
+         true <- changeset.valid? || {:error, %{changeset | action: :insert}},
+         {:ok, changeset} <- redacted_example(changeset, id, config) do
       guard(fn -> visible_insert(id, changeset, opts, config) end)
     else
       :none -> {:error, :not_found}
@@ -235,6 +256,30 @@ defmodule Cupel.Datasets do
   end
 
   def add_example(_dataset, _attrs, _opts), do: {:error, :not_found}
+
+  # Redacts and bounds a valid example's fields (gap analysis G3), then validates the result
+  # again: a custom redactor may return something Postgres cannot store.
+  defp redacted_example(changeset, dataset_id, config) do
+    example = Ecto.Changeset.apply_changes(changeset)
+
+    span =
+      Pipeline.content_span(%{
+        name: "cupel.example",
+        input: example.input,
+        output: example.expected,
+        attributes: example.metadata
+      })
+
+    case Pipeline.prepare(span, config) do
+      {:ok, redacted} ->
+        attrs = %{input: redacted.input, expected: redacted.output, metadata: redacted.attributes}
+        changeset = Example.changeset(%Example{}, dataset_id, attrs)
+        if changeset.valid?, do: {:ok, changeset}, else: {:error, %{changeset | action: :insert}}
+
+      {:error, _} ->
+        {:error, :redactor_error}
+    end
+  end
 
   defp visible_insert(id, changeset, opts, config) do
     with :ok <- dataset_visible(id, opts, config) do
@@ -459,6 +504,9 @@ defmodule Cupel.Datasets do
 
   # ON CONFLICT (dataset_id, source_trace_id, source_span_id) DO NOTHING, then a read of
   # the row that won, so a retry or a racing copy returns the one example.
+  #
+  # No redaction pass here (unlike add_example/3): the span's content was redacted and
+  # bounded before the span was stored, and this copies the stored row.
   defp insert_copy(dataset, span, opts, config) do
     now = now(opts)
 

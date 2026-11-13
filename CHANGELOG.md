@@ -238,3 +238,29 @@ All notable changes to this project are documented in this file. The format foll
 - An expired dashboard session stops live refresh: a message to the view, such as the
   experiment page's 2 s `:refresh` tick, reloads the page in full instead of reading new
   results (gap analysis, G27).
+- `Cupel.Redactor.HashContent` also hashes a span's `error` and every string in its
+  `attributes` (the `"exception.stacktrace"` Cupel records, `annotate/1` and
+  `record_llm_call/1` extra keys), except a documented allowlist of call-identifying keys
+  (model, provider, token counts, cost, finish reason, request and response ids, HTTP
+  status, error type). `DropKeys` documents that it never touches `error` (gap analysis G1).
+- Redaction runs in the process that records a span, before it is sent to the writer, so
+  the writer never holds unredacted content; a span whose redactor fails is dropped there
+  (`:redactor_error`), and a span for an instance with no configuration is not sent
+  (`:not_running`). The writer's status and crash reports show counts, never spans.
+  `[:cupel, :internal_error]` and `[:cupel, :resolver, :error]` carry the reason's shape
+  (`Cupel.InternalError.describe/1`, such as `"RuntimeError"` or `"{:badarg, string}"`),
+  never an inspected host value, and so does the OpenTelemetry exporter's report
+  (gap analysis G2).
+- `Cupel.Datasets.add_example/3` runs the instance's redactors and the `max_field_bytes`
+  bound over `input`, `expected` and `metadata` before the insert (`{:error,
+  :redactor_error}` when a redactor fails), and every eval result does the same for its
+  output, error and each scorer's details and error (a result whose redactor fails is
+  stored as an error with no content). A span's `error` text is now bounded by
+  `max_field_bytes` too (gap analysis G3).
+- `Cupel.Datasets` and the README document that datasets, examples and experiment results
+  are kept until the host deletes them; the pruner deletes only spans (gap analysis G4).
+- New option `:now` (a 0-arity clock, default `&DateTime.utc_now/0`): `trace/3`, `span/3`,
+  `record_llm_call/1` and stored eval results stamp their times with it (gap analysis G5).
+- Each failed writer insert attempt emits `[:cupel, :writer, :insert_error]` with the
+  batch `count`, `duration`, and metadata `name`, `writer`, `reason` (a kind, never the
+  error text), `attempt` and `backoff_ms` (gap analysis G6).

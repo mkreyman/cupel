@@ -90,9 +90,8 @@ defmodule Cupel.Redactor.HashContentTest do
           content: [%{type: "image_url", url: "u"}, %{type: "text", text: "a"}]
         },
         output: %{"role" => "assistant", "content" => nil},
-        attributes: %{"content" => "kept"},
-        error: "kept",
-        name: "kept"
+        name: "kept",
+        model: "kept"
       })
 
     redacted = HashContent.redact(span, [])
@@ -103,9 +102,66 @@ defmodule Cupel.Redactor.HashContentTest do
            }
 
     assert redacted.output == %{"role" => "assistant", "content" => nil}
+    assert Map.take(redacted, [:name, :model]) == Map.take(span, [:name, :model])
+  end
 
-    assert Map.take(redacted, [:attributes, :error, :name]) ==
-             Map.take(span, [:attributes, :error, :name])
+  # G1: the error text and every attribute outside the allowlist are content too.
+  test "hashes the error and every attribute string but the allowlisted keys" do
+    span =
+      span(%{
+        error: "** (RuntimeError) patient 123-45-6789",
+        attributes: %{
+          "exception.stacktrace" => "Lookup.by_ssn(\"123-45-6789\")",
+          "note" => %{"text" => "SSN 123-45-6789", "n" => 3, "tags" => ["a"]},
+          :atom_key => "free text",
+          "gen_ai.request.model" => "gpt-5",
+          "gen_ai.response.model" => "gpt-5-2026",
+          "gen_ai.provider.name" => "openai",
+          "gen_ai.system" => "openai",
+          "gen_ai.operation.name" => "chat",
+          "gen_ai.response.id" => "resp_1",
+          "gen_ai.response.finish_reasons" => ["stop"],
+          "gen_ai.usage.input_tokens" => 3,
+          "llm.model_name" => "m",
+          "openinference.span.kind" => "LLM",
+          "http.response.status_code" => 200,
+          "error.type" => "timeout",
+          "finish_reason" => "stop",
+          "stop_reason" => "end_turn",
+          "request_id" => "req_1",
+          "cupel.remote_parent_span_id" => "00f067aa0ba902b7",
+          "temperature" => 0.2
+        }
+      })
+
+    redacted = HashContent.redact(span, salt: "s")
+    h = &hmac("s", &1)
+
+    assert redacted.error == h.("** (RuntimeError) patient 123-45-6789")
+    assert redacted.attributes["exception.stacktrace"] == h.("Lookup.by_ssn(\"123-45-6789\")")
+
+    assert redacted.attributes["note"] == %{
+             "text" => h.("SSN 123-45-6789"),
+             "n" => 3,
+             "tags" => [h.("a")]
+           }
+
+    assert redacted.attributes[:atom_key] == h.("free text")
+
+    kept =
+      Map.drop(span.attributes, ["exception.stacktrace", "note", :atom_key])
+
+    assert Map.drop(redacted.attributes, ["exception.stacktrace", "note", :atom_key]) == kept
+    refute inspect(redacted) =~ "123-45-6789"
+  end
+
+  # G1: an atom key named like an allowlisted one is kept too; a nil error stays nil.
+  test "matches allowlisted keys as strings, and leaves a nil error and empty attributes" do
+    span = span(%{error: nil, attributes: %{request_id: "r1", other: "x"}})
+    redacted = HashContent.redact(span, [])
+    assert redacted.error == nil
+    assert redacted.attributes == %{request_id: "r1", other: sha("x")}
+    assert HashContent.redact(span(%{attributes: %{}}), []).attributes == %{}
   end
 
   # TC-1.4.5 (AC-1.4.7): fail closed, no string leaf of input or output is stored in clear

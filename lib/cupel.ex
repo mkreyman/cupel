@@ -25,7 +25,10 @@ defmodule Cupel do
         end)
       end)
 
-  The calling process only sends each span to the writer; it never waits on the database.
+  The calling process runs the instance's `:redactors` over each span (see
+  `Cupel.Redactor`) and sends the redacted span to the writer; it never waits on the
+  database. A span's `started_at` comes from the instance's `:now` option, a 0-arity
+  function returning a `DateTime` (default `&DateTime.utc_now/0`).
   The trace follows work handed to another process when that process attaches the context:
 
       ctx = Cupel.Context.current()
@@ -236,7 +239,7 @@ defmodule Cupel do
     started_at =
       case Map.get(fields, :started_at) do
         %DateTime{} = at -> at
-        _ -> DateTime.add(now(), -duration_us, :microsecond)
+        _ -> DateTime.add(now(instance), -duration_us, :microsecond)
       end
 
     {error, status} =
@@ -352,7 +355,7 @@ defmodule Cupel do
        parent: parent,
        ctx: ctx,
        previous: previous,
-       started_at: now(),
+       started_at: now(instance),
        started: System.monotonic_time()
      }}
   end
@@ -492,12 +495,17 @@ defmodule Cupel do
   end
 
   # The writer of the span's instance, its mailbox bounded by that instance's buffer size.
+  # enqueue/2 runs the instance's redactors here, in the caller's process.
   defp default_sink(instance) do
     fn span ->
       bound =
         case Config.fetch(instance) do
           {:ok, config} ->
-            [max_queue: config.writer_buffer_size, max_writer_bytes: config.max_writer_bytes]
+            [
+              config: config,
+              max_queue: config.writer_buffer_size,
+              max_writer_bytes: config.max_writer_bytes
+            ]
 
           :error ->
             []
@@ -525,5 +533,11 @@ defmodule Cupel do
     _ -> inspect(stacktrace)
   end
 
-  defp now, do: DateTime.utc_now()
+  # The instance's :now clock (Cupel.Config); the system clock for an instance not started.
+  defp now(instance) do
+    case Config.fetch(instance) do
+      {:ok, %Config{now: now}} -> now.()
+      :error -> DateTime.utc_now()
+    end
+  end
 end

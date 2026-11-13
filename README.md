@@ -55,6 +55,39 @@ children = [
 ]
 ```
 
+## Redaction
+
+Configure redactors on the child spec; they run on every span in the process that
+records it, before the span reaches Cupel's writer, so unredacted content never sits in a
+Cupel process or reaches the database:
+
+```elixir
+{Cupel,
+ repo: MyApp.Repo,
+ redactors: [
+   {Cupel.Redactor.DropKeys, keys: ["api_key", "authorization"]},
+   {Cupel.Redactor.Mask, patterns: [~r/[0-9]{3}-[0-9]{2}-[0-9]{4}/]},
+   {Cupel.Redactor.HashContent, salt: "a secret of your own"}
+ ]}
+```
+
+`Mask` and `HashContent` cover a span's input, output, attributes and error text;
+`DropKeys` removes map entries from input, output and attributes. `HashContent` keeps a
+short allowlist of attributes that name the call (model, provider, token counts, cost,
+finish reason, request ids) readable. The same redactors run over the examples you add
+with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and
+scorer details), and each stored field is bounded by `max_field_bytes` (default 65,536).
+A span, example or result whose redactor fails is never stored unredacted. With
+`HashContent`, an added example's text is stored hashed, so an eval task cannot read it:
+for evals over sensitive data, prefer `Mask` or `DropKeys`. See `Cupel.Redactor`.
+
+## Retention
+
+The pruner deletes spans older than `retention` (default `{30, :day}`). Datasets are
+deliberate, curated copies, so the pruner never touches them: datasets, their examples
+(also those copied from spans that have since been pruned) and experiment results are kept
+until you delete them. Their content was redacted when it was stored.
+
 ## Evals
 
 Keep examples in a dataset (`Cupel.Datasets`, often copied from real spans), then declare
