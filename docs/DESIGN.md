@@ -31,7 +31,10 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    - `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry span exporter, reads spans
      that ReqLLM, LangChain, agent_obs or any OpenTelemetry instrumentation already
      produce, and maps the GenAI semantic conventions and OpenInference attributes onto
-     the span record. It compiles only when the host has `:opentelemetry`.
+     the span record. It runs as an additional span processor beside the host's own
+     exporter, stores by default only LLM spans (and the request spans above them in the
+     same batch), never Cupel's own queries, and compiles only when the host has
+     `:opentelemetry`.
 2. **Redaction.** A `Cupel.Redactor` behaviour runs on every span before it is
    written. Built-ins drop keys, mask by regex, and replace message content with a
    hash. A host that handles PHI configures it; with none configured Cupel stores
