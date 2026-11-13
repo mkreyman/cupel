@@ -1,6 +1,8 @@
 defmodule Cupel.Web.DatasetLiveTest do
   use Cupel.ConnCase, async: true
 
+  import Ecto.Query, only: [from: 2]
+
   alias Cupel.{Datasets, Store}
 
   @no_examples ~s(This dataset has no examples yet. Add one from a span with "Add to dataset" on a trace.)
@@ -119,6 +121,29 @@ defmodule Cupel.Web.DatasetLiveTest do
     assert main |> LazyHTML.query("script") |> Enum.count() == 0
     assert main |> LazyHTML.query("#cupel-main b") |> Enum.count() == 0
     assert text(view, "#example-#{example.id} .cupel-cell-input") =~ "<script>alert(1)</script>"
+  end
+
+  # AC-1.16.2: a dataset deleted while its page is open is not found on the next load,
+  # whether that load is a page change or the reload after a delete.
+  test "a dataset deleted while its page is open shows the not-found state", %{conn: conn} do
+    for reload <- [:patch, :delete] do
+      dataset = dataset!(scope: "t1")
+      example = example!(dataset)
+      {:ok, view, _} = live(viewer(conn, :all), path(dataset))
+      assert has_element?(view, "#example-#{example.id}")
+
+      Repo.delete_all(from(d in Cupel.Dataset, where: d.id == ^dataset.id))
+
+      case reload do
+        :patch -> render_patch(view, path(dataset) <> "?page=2")
+        :delete -> view |> element("#delete-example-#{example.id}") |> render_click()
+      end
+
+      assert text(view, "#dataset-not-found") == @not_found
+      refute has_element?(view, "#examples-empty")
+      refute has_element?(view, "#example-#{example.id}")
+      refute has_element?(view, "#run-experiment")
+    end
   end
 
   # TC-1.16.3 (AC-1.16.2)

@@ -54,6 +54,18 @@ async function openRunPanel(page: Page, datasetPath: string) {
   await expect(page.locator("#run-experiment-panel")).toBeVisible();
 }
 
+// AC-1.16.1 against a fresh database: run with CUPEL_DEMO_SEED=none (and a new
+// DATABASE_URL), which seeds no traces and no datasets, so the list shows its empty state.
+test("a fresh database shows no datasets", async ({ page }) => {
+  test.skip(process.env.CUPEL_DEMO_SEED !== "none", "needs CUPEL_DEMO_SEED=none");
+  await page.goto("/cupel/datasets");
+  await connected(page);
+  await expect(page.locator("#datasets-empty")).toHaveText(
+    'No datasets yet. Open a trace, select a span and choose "Add to dataset".'
+  );
+  await expect(page.locator("tr.cupel-dataset")).toHaveCount(0);
+});
+
 test.describe("at 1440 px", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 

@@ -514,8 +514,11 @@ Task.async(fn ->
   # Install Cupel's tables (idempotent), then seed.
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
-  Demo.Seed.run(System.get_env("CUPEL_DEMO_SEED", "week"))
-  Demo.EvalSeed.run()
+  seed = System.get_env("CUPEL_DEMO_SEED", "week")
+  Demo.Seed.run(seed)
+  # CUPEL_DEMO_SEED=none seeds nothing, the eval dataset included, so a fresh database
+  # shows every empty state.
+  if seed != "none", do: Demo.EvalSeed.run()
 
   # CUPEL_DEMO_EVAL=<module>: run that eval as mix cupel.eval would, then exit (US-1.14).
   if eval = System.get_env("CUPEL_DEMO_EVAL") do

@@ -43,14 +43,12 @@ defmodule Cupel.Web.DatasetLive do
 
   @impl Phoenix.LiveView
   def handle_params(%{"id" => id} = params, _uri, socket) do
-    page = parse_page(params["page"])
-
     socket =
-      if socket.assigns.id == id and socket.assigns.dataset,
+      if socket.assigns.id == id,
         do: socket,
-        else: load_dataset(assign(socket, id: id, dataset: nil, rows: nil), id)
+        else: assign(socket, id: id, dataset: nil, rows: nil)
 
-    {:noreply, if(socket.assigns.dataset, do: load_page(socket, page), else: socket)}
+    {:noreply, load(socket, parse_page(params["page"]))}
   end
 
   @impl Phoenix.LiveView
@@ -66,12 +64,12 @@ defmodule Cupel.Web.DatasetLive do
     case Datasets.delete_example(parse_id(id), opts(socket)) do
       {:error, :not_found} ->
         socket = put_flash(socket, :info, @already_deleted)
-        {:noreply, load_page(socket, socket.assigns.page)}
+        {:noreply, load(socket, socket.assigns.page)}
 
       result ->
         case result(socket, result) do
           {:ok, _example, socket} ->
-            {:noreply, socket |> clear_flash(:info) |> load_page(socket.assigns.page)}
+            {:noreply, socket |> clear_flash(:info) |> load(socket.assigns.page)}
 
           {:error, socket} ->
             {:noreply, socket}
@@ -85,29 +83,35 @@ defmodule Cupel.Web.DatasetLive do
 
   ## Loading
 
-  # A viewer with no scope sees no dataset, so its page is the not-found page, with no read.
-  defp load_dataset(%{assigns: %{cupel_scopes: []}} = socket, _id),
-    do: assign(socket, state: :not_found)
+  # Every load reads the dataset first, so one deleted (or moved out of the viewer's
+  # scopes) since the page opened shows the not-found state, never an empty one. A viewer
+  # with no scope sees no dataset, so its page is the not-found page, with no read.
+  defp load(%{assigns: %{cupel_scopes: []}} = socket, _page), do: not_found(socket)
 
-  defp load_dataset(socket, id) do
-    case Datasets.get_dataset(parse_id(id), opts(socket)) do
+  defp load(socket, page) do
+    case Datasets.get_dataset(parse_id(socket.assigns.id), opts(socket)) do
       {:error, :not_found} ->
-        socket |> clear_flash(:error) |> assign(state: :not_found)
+        socket |> clear_flash(:error) |> not_found()
 
       result ->
         case result(socket, result) do
           {:ok, dataset, socket} ->
-            assign(socket,
-              dataset: dataset,
-              count: dataset.example_count || 0,
-              page_title: dataset.name
-            )
+            socket
+            |> assign(dataset: dataset, page_title: dataset.name)
+            |> load_page(page)
+
+          # The first load keeps nothing to show; a later one keeps its rows.
+          {:error, %{assigns: %{rows: nil}} = socket} ->
+            assign(socket, state: :error)
 
           {:error, socket} ->
-            assign(socket, state: :error)
+            socket
         end
     end
   end
+
+  defp not_found(socket),
+    do: assign(socket, state: :not_found, dataset: nil, rows: nil, run_panel?: false)
 
   # The page first, then the count: an empty page past the first asks the count whether to
   # move to the last page. On an error the rows of the last load stay.
