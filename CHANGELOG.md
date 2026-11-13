@@ -16,7 +16,7 @@ All notable changes to this project are documented in this file. The format foll
   and `mix dev` runs a demo host on port 4040 (US-1.10).
 - `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
   its own migration, creating `cupel_spans` and its indexes; the installed version is the
-  table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
+  table comment (`Cupel.Migration.migrated_version!/2`). `Cupel.Span` and `Span.to_row/1`,
   the one check that turns a span map into a row (US-1.2).
 - `Cupel.Redactor` behaviour, the `:redactors` option and the built-in redactors
   `Cupel.Redactor.DropKeys`, `Cupel.Redactor.Mask` and `Cupel.Redactor.HashContent`; a
@@ -315,3 +315,8 @@ All notable changes to this project are documented in this file. The format foll
 - The pruner reads the instance's `:now` clock (hardening, #11 item 36)
 - The pruner's deletes pass `log: false` and `telemetry_options: [cupel: true]`, so they are
   not logged as host queries (hardening, #11 item 6)
+- `Cupel.Migration` and the `:prefix` option accept only a plain schema name matching
+  `^[A-Za-z_][A-Za-z0-9_]{0,62}$`, refused with `ArgumentError` before any SQL runs
+  (hardening, #11 item 37)
+- `Cupel.Migration.migrated_version/2` is renamed `migrated_version!/2`, since it raises when
+  its query fails (hardening, #11 item 38)

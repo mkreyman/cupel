@@ -8,7 +8,8 @@ defmodule Cupel.Config do
   @schema [
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
-    prefix: [type: :string, default: "public"],
+    # A plain schema name (Cupel.Migration.prefix?/1), since it is interpolated into SQL.
+    prefix: [type: :prefix, default: "public"],
     # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
     dashboard_query_timeout: [type: :pos_integer, default: 5_000],
     dashboard_store: [type: :module, default: Cupel.Store],
@@ -95,6 +96,7 @@ defmodule Cupel.Config do
           | {:list, type()}
           | {:in, [term()]}
           | {:fun, non_neg_integer()}
+          | :prefix
           | :redactors
           | :retention
           | :prices
@@ -202,6 +204,7 @@ defmodule Cupel.Config do
   defp valid?(value, {:list, t}), do: is_list(value) and Enum.all?(value, &valid?(&1, t))
   defp valid?(value, {:in, values}), do: value in values
   defp valid?(value, {:fun, arity}), do: is_function(value, arity)
+  defp valid?(value, :prefix), do: Cupel.Migration.prefix?(value)
 
   defp valid?(value, :prices),
     do: is_map(value) and not is_struct(value) and Enum.all?(Map.keys(value), &is_binary/1)
@@ -286,6 +289,10 @@ defmodule Cupel.Config do
   defp describe({:list, t}), do: "a list of #{plural(t)}"
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
+
+  defp describe(:prefix),
+    do: "a schema name matching #{Cupel.Migration.prefix_format()}"
+
   defp describe(:prices), do: "a map of model name strings to %{input: price, output: price}"
   defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
 

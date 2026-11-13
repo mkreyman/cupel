@@ -78,7 +78,7 @@ defmodule Cupel.MigrationTest do
 
   # TC-1.2.1
   test "up(version: 1) builds the table, indexes and version comment", %{prefix: prefix} do
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
 
     migrate(Up, prefix)
 
@@ -136,7 +136,7 @@ defmodule Cupel.MigrationTest do
     assert map_size(defs) == 5
 
     # AC-1.2.6
-    assert Migration.migrated_version(Repo, prefix) == 1
+    assert Migration.migrated_version!(Repo, prefix) == 1
 
     assert Repo.query!("SELECT obj_description($1::text::regclass, 'pg_class')", [
              "#{prefix}.cupel_spans"
@@ -150,15 +150,15 @@ defmodule Cupel.MigrationTest do
 
     migrate(Up, prefix)
     assert {columns(prefix), indexes(prefix)} == snapshot
-    assert Migration.migrated_version(Repo, prefix) == 1
+    assert Migration.migrated_version!(Repo, prefix) == 1
 
     migrate(Down, prefix)
     assert columns(prefix) == []
     assert indexes(prefix) == []
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
 
     migrate(Down, prefix)
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
   end
 
   # TC-1.2.3: every statement of version 1 is idempotent, not only skipped by the version check.
@@ -175,20 +175,29 @@ defmodule Cupel.MigrationTest do
     # without one; the sandbox rolls the new schema and the schema_migrations row back.
     migrate(SiblingPrefix, nil)
     # With no :version, up applies every version this release ships.
-    assert Migration.migrated_version(Repo, "cupel_new_prefix_test") ==
+    assert Migration.migrated_version!(Repo, "cupel_new_prefix_test") ==
              Migration.current_version()
   end
 
-  test "migrated_version/2 is 0 for a table without a version comment", %{prefix: prefix} do
+  test "migrated_version!/2 is 0 for a table without a version comment", %{prefix: prefix} do
     Repo.query!(~s[CREATE TABLE "#{prefix}".cupel_spans (id bigint)])
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
 
     Repo.query!(~s[COMMENT ON TABLE "#{prefix}".cupel_spans IS 'not a number'])
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
   end
 
   test "up and down refuse a version Cupel does not have" do
     assert_raise ArgumentError, ~r/version/, fn -> Migration.up(version: 99) end
     assert_raise ArgumentError, ~r/version/, fn -> Migration.down(version: 0) end
+  end
+
+  # Hardening #11 item 37: the prefix is interpolated into DDL and a dollar-quoted block,
+  # so only a plain identifier is accepted, before anything runs.
+  test "up and down refuse a prefix that is not a plain identifier" do
+    for bad <- ["a$$b", ~s(a"b), "a b", "1abc", "a-b", "", String.duplicate("a", 64), :public] do
+      assert_raise ArgumentError, ~r/:prefix must match/, fn -> Migration.up(prefix: bad) end
+      assert_raise ArgumentError, ~r/:prefix must match/, fn -> Migration.down(prefix: bad) end
+    end
   end
 end
