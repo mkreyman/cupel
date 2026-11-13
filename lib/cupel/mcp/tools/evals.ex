@@ -22,8 +22,12 @@ defmodule Cupel.MCP.Tools.Evals do
   @not_both "Give dataset_id or dataset_name, not both."
   @blank_name "Invalid argument dataset_name: must not be blank."
   @bad_name "Invalid argument dataset_name: Cupel cannot store this name."
-  # compare/3 is read this many examples a page while looking for changed rows.
+  # compare/3 is read @compare_page rows a page, keyset on example id, while looking for
+  # changed rows: the last row of a page only tells whether the dataset goes on, so a page
+  # consumes @compare_page - 1 examples. One call reads at most @compare_pages pages, so it
+  # scans at most 995 examples before it returns a cursor.
   @compare_page 200
+  @compare_pages 5
 
   @doc "The five eval tools."
   @spec tools() :: [Tools.tool()]
@@ -78,15 +82,19 @@ defmodule Cupel.MCP.Tools.Evals do
       %{
         name: "compare_experiments",
         description:
-          "Two experiments over one dataset, example by example, with each output and " <>
-            "its scores. By default only the examples whose scores differ.",
+          "Two experiments over one dataset, example by example in example id order, with " <>
+            "each output and its scores. By default only the examples whose scores differ. " <>
+            "One call reads up to 995 examples; when the result has next_after, the scan " <>
+            "stopped before the dataset's end: call again with after set to next_after for " <>
+            "the rest. No next_after means the dataset's end was read.",
         inputSchema:
           Tools.object(
             %{
               "a_id" => %{type: "integer", minimum: 1},
               "b_id" => %{type: "integer", minimum: 1},
               "only_changed" => %{type: "boolean", default: true},
-              "limit" => %{type: "integer", minimum: 1, maximum: 50, default: 20}
+              "limit" => %{type: "integer", minimum: 1, maximum: 50, default: 20},
+              "after" => %{type: "integer", minimum: 0}
             },
             ["a_id", "b_id"]
           ),
@@ -288,12 +296,14 @@ defmodule Cupel.MCP.Tools.Evals do
   def compare_experiments(%{"a_id" => a, "b_id" => b} = args, context) do
     %{"only_changed" => only_changed?, "limit" => limit} = args
     content? = context.config.mcp_include_content
+    keep? = if only_changed?, do: &changed?/1, else: fn _row -> true end
+    scan = %{a: a, b: b, keep?: keep?, limit: limit, opts: opts(context) ++ [content: content?]}
 
-    case collect(a, b, only_changed?, limit, opts(context), 0, []) do
-      {:ok, rows, more?} ->
+    case collect(scan, if(only_changed?, do: @compare_page - 1, else: limit), args["after"]) do
+      {:ok, rows, next_after} ->
         rows = Enum.map(rows, &compare_row(&1, content?))
         payload = %{rows: rows, total: length(rows)}
-        {:ok, if(more?, do: Map.put(payload, :more, true), else: payload)}
+        {:ok, if(next_after, do: Map.put(payload, :next_after, next_after), else: payload)}
 
       {:error, :not_found} ->
         {:tool_error, @no_experiment}
@@ -306,32 +316,52 @@ defmodule Cupel.MCP.Tools.Evals do
     end
   end
 
-  # Reads compare/3 a page at a time until `limit` rows are kept or the dataset ends: one
-  # read per 200 examples, each under dashboard_query_timeout. 200 is compare/3's own page
-  # cap, so a short page means the dataset ended. `more?` is true when the dataset may hold
-  # further matching rows past those returned.
-  defp collect(a, b, only_changed?, limit, opts, offset, acc) do
-    page_size = if only_changed?, do: @compare_page, else: limit - length(acc)
+  # Reads compare/3 by keyset on example id, `per_page` examples a page plus one that only
+  # tells whether the dataset goes on, until `limit` rows are kept, the dataset ends, or
+  # @compare_pages pages were read; each read runs under dashboard_query_timeout. Returns
+  # the kept rows and `next_after`: the id of the last example scanned when an example past
+  # it exists, else nil.
+  defp collect(scan, per_page, after_id),
+    do: collect(scan, per_page, after_id, @compare_pages, {[], 0})
 
-    case Evals.compare(a, b, opts ++ [limit: page_size, offset: offset]) do
+  defp collect(scan, per_page, after_id, pages_left, acc) do
+    case Evals.compare(scan.a, scan.b, scan.opts ++ [limit: per_page + 1, after: after_id]) do
       {:ok, page} ->
-        kept = acc ++ if(only_changed?, do: Enum.filter(page, &changed?/1), else: page)
-        last_page? = length(page) < page_size
-
-        cond do
-          length(kept) >= limit -> {:ok, Enum.take(kept, limit), more?(kept, limit, last_page?)}
-          last_page? -> {:ok, kept, false}
-          true -> collect(a, b, only_changed?, limit, opts, offset + page_size, kept)
-        end
+        {scanned, beyond} = Enum.split(page, per_page)
+        page_done(keep(scanned, scan, acc), scanned, beyond != [], scan, per_page, pages_left)
 
       error ->
         error
     end
   end
 
-  # Past the limit there are more rows for certain; at the limit exactly, there may be more
-  # unless this was the dataset's last page.
-  defp more?(kept, limit, last_page?), do: length(kept) > limit or not last_page?
+  # `more?`: an example past this page exists.
+  defp page_done({:full, kept, last, rest}, _scanned, more?, _scan, _per_page, _pages_left),
+    do: {:ok, kept, if(rest != [] or more?, do: last.example.id)}
+
+  defp page_done({:cont, acc}, _scanned, false, _scan, _per_page, _pages_left),
+    do: {:ok, kept(acc), nil}
+
+  defp page_done({:cont, acc}, scanned, true, _scan, _per_page, 1),
+    do: {:ok, kept(acc), List.last(scanned).example.id}
+
+  defp page_done({:cont, acc}, scanned, true, scan, per_page, pages_left),
+    do: collect(scan, per_page, List.last(scanned).example.id, pages_left - 1, acc)
+
+  # Walks a page keeping the rows scan.keep? accepts; {:full, ...} once `limit` are kept,
+  # with the row that filled it and the rows of the page after it.
+  defp keep([], _scan, acc), do: {:cont, acc}
+
+  defp keep([row | rest], scan, {rows, n} = acc) do
+    acc = if scan.keep?.(row), do: {[row | rows], n + 1}, else: acc
+
+    case acc do
+      {rows, n} when n == scan.limit -> {:full, Enum.reverse(rows), row, rest}
+      acc -> keep(rest, scan, acc)
+    end
+  end
+
+  defp kept({rows, _n}), do: Enum.reverse(rows)
 
   # Some scorer's score differs between a and b; a scorer on one side only counts.
   defp changed?(%{a: a, b: b}) do
@@ -372,10 +402,28 @@ defmodule Cupel.MCP.Tools.Evals do
     %{
       status: result.status && Atom.to_string(result.status),
       output: content(output, content?),
-      scores: result.scores || %{},
-      error: result.error
+      scores: side_scores(result.scores || %{}, content?),
+      error: result.error && content(result.error, content?)
     }
   end
+
+  # A result's error text, a scorer's details (a judge's reason) and a scorer's error text
+  # are built from the task's output, so they are content: without mcp_include_content only
+  # the scores themselves are returned.
+  defp side_scores(scores, true), do: scores
+
+  defp side_scores(scores, false) do
+    Map.new(scores, fn
+      {name, entry} when is_map(entry) ->
+        {name, Map.new(entry, fn {key, value} -> {key, score_field(key, value)} end)}
+
+      {name, _entry} ->
+        {name, @omitted}
+    end)
+  end
+
+  defp score_field("score", value) when is_number(value), do: value
+  defp score_field(_key, _value), do: @omitted
 
   defp content(value, true), do: value
   defp content(_value, false), do: @omitted

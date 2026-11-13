@@ -488,6 +488,39 @@ defmodule Cupel.MCPTest do
       assert full["model"] == "m1"
     end
 
+    # Area review: a span's error text can quote the content (and HashContent leaves it in
+    # clear), so without mcp_include_content it is the omitted marker; nil stays nil.
+    test "span error text is omitted without content", %{conn: conn, root: root} do
+      failed =
+        span(%{
+          trace_id: root.trace_id,
+          parent_span_id: root.span_id,
+          kind: :llm,
+          status: :error,
+          error: "bad request: patient Jane Doe",
+          started_at: DateTime.add(root.started_at, 2, :second)
+        })
+
+      store!([failed])
+      omitted_text = "omitted: mcp_include_content is false"
+      trace = %{"trace_id" => root.trace_id}
+      one = Map.put(trace, "span_id", failed.span_id)
+
+      assert {false, %{"spans" => spans}} = conn |> viewer() |> call_tool("get_trace", trace)
+      by_id = Map.new(spans, &{&1["span_id"], &1})
+      assert by_id[failed.span_id]["error"] == omitted_text
+      assert by_id[root.span_id]["error"] == nil
+
+      assert {false, %{"span" => span}} = build_conn() |> viewer() |> call_tool("get_trace", one)
+      assert span["error"] == omitted_text
+
+      content = viewer(build_conn(), @allowed, %{mcp_include_content: true})
+      assert {false, %{"spans" => spans}} = call_tool(content, "get_trace", trace)
+      assert Enum.find(spans, &(&1["span_id"] == failed.span_id))["error"] =~ "Jane Doe"
+      assert {false, %{"span" => span}} = call_tool(content, "get_trace", one)
+      assert span["error"] =~ "Jane Doe"
+    end
+
     test "an unknown trace or span is the not-visible tool error", %{conn: conn} = ctx do
       conn = viewer(conn)
       text = "No trace with that id is visible to you."

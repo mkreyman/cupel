@@ -22,11 +22,16 @@ each output, and two experiments are compared side by side.
    scorer.
 5. See what changed: `compare_experiments` with `a_id` (before) and `b_id` (after). By
    default it returns only the examples where some scorer's score differs, at most
-   `limit` (20); `more: true` means further changed examples exist. Set
-   `only_changed: false` for every example.
+   `limit` (20), in example id order. Set `only_changed: false` for every example. One
+   call reads at most 995 examples. When the result has `next_after`, the scan stopped
+   before the end of the dataset: call again with `after` set to `next_after` to read on
+   (the next call can return no rows when no changed example is left). When the result has
+   no `next_after`, the scan read the dataset to its end.
 
-Inputs, expected values and outputs read "omitted: mcp_include_content is false" unless the
-app sets `mcp_include_content: true`; scores are always returned. Starting an experiment
+Inputs, expected values, outputs, result error texts, and scorer details and error texts
+read "omitted: mcp_include_content is false" unless the app sets
+`mcp_include_content: true`, because they are built from the content; the scores
+themselves are always returned. Starting an experiment
 and deleting examples are not tools: the run belongs to the app's process, and examples
 are deleted on the dashboard.
 

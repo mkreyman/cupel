@@ -194,13 +194,13 @@ defmodule Cupel.MCP.Tools do
     end
   end
 
-  defp one_or_all(spans, truncated, nil, _content?),
-    do: {:ok, %{spans: Enum.map(spans, &span_row/1), truncated: truncated}}
+  defp one_or_all(spans, truncated, nil, content?),
+    do: {:ok, %{spans: Enum.map(spans, &span_row(&1, content?)), truncated: truncated}}
 
   defp one_or_all(spans, _truncated, span_id, content?) do
     case Enum.find(spans, &(&1.span_id == span_id)) do
       nil -> {:tool_error, @not_visible}
-      span -> {:ok, %{span: Map.merge(span_row(span), content(span, content?))}}
+      span -> {:ok, %{span: Map.merge(span_row(span, content?), content(span, content?))}}
     end
   end
 
@@ -241,7 +241,9 @@ defmodule Cupel.MCP.Tools do
     }
   end
 
-  defp span_row(span) do
+  # The error text can quote the content and Cupel.Redactor.HashContent leaves it in clear,
+  # so without mcp_include_content a non-nil error is the omitted marker.
+  defp span_row(span, content?) do
     %{
       span_id: span.span_id,
       parent_span_id: span.parent_span_id,
@@ -249,7 +251,7 @@ defmodule Cupel.MCP.Tools do
       kind: span.kind,
       model: span.model,
       status: span.status,
-      error: span.error,
+      error: span.error && if(content?, do: span.error, else: @omitted),
       input_tokens: span.input_tokens,
       output_tokens: span.output_tokens,
       cost: decimal(span.cost),
