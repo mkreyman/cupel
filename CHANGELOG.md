@@ -37,6 +37,9 @@ All notable changes to this project are documented in this file. The format foll
   throw or exit is recorded as an error span and propagates unchanged; scope and instance
   are inherited from the parent span, and `Cupel.Context.attach/1` carries the trace into
   a Task (US-1.6).
+- `:prices` option (USD per 1M input and output tokens per model) and `Cupel.Cost`: the
+  writer sets each LLM span's cost after redaction, leaves it blank for an unpriced model,
+  and logs "No price for model X: cost is blank." once per model (US-1.8).
 - Retention: each instance runs a pruner that deletes spans older than `:retention`
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
