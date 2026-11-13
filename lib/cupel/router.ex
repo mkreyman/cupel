@@ -46,7 +46,8 @@ defmodule Cupel.Router do
 
   @doc """
   Defines the dashboard routes under `path`: the trace list at `path`, one trace at
-  `path/traces/:trace_id`, the `path/forbidden` page and the asset routes, all in one
+  `path/traces/:trace_id`, the datasets at `path/datasets` and one dataset at
+  `path/datasets/:id`, the `path/forbidden` page and the asset routes, all in one
   `live_session`. See the module documentation for the options.
   """
   defmacro cupel_dashboard(path, opts \\ []) do
@@ -75,6 +76,8 @@ defmodule Cupel.Router do
           get "/forbidden", Cupel.Web.Forbidden, access, as: :"#{session_name}_forbidden"
           live "/", Cupel.Web.TraceListLive, :index, route_opts
           live "/traces/:trace_id", Cupel.Web.TraceDetailLive, :show, route_opts
+          live "/datasets", Cupel.Web.DatasetListLive, :index, route_opts
+          live "/datasets/:id", Cupel.Web.DatasetLive, :show, route_opts
         end
       end
     end

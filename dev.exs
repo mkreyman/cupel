@@ -9,7 +9,9 @@
 # 7 days in scopes "acme" and "globex", unless some trace already started in that window,
 # one agent trace with the fixed id 0af7651916cd43dd8448eb211c80319c that the trace
 # detail spec opens (US-1.12), and one 21-span trace 0af7651916cd43dd8448eb211c80319d whose
-# tree is taller than a phone screen (the spec's scroll-into-view check). CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" state); CUPEL_DEMO_SEED=old seeds
+# tree is taller than a phone screen (the spec's scroll-into-view check), and two datasets
+# in "acme", one holding a copy of the agent trace's failed span (US-1.16).
+# CUPEL_DEMO_SEED=none seeds nothing (the "No traces yet" and "No datasets yet" states); CUPEL_DEMO_SEED=old seeds
 # one trace 40 days old (the "No traces in the last 30 days" state). No redactor is
 # configured, so the trace list shows its banner. PORT overrides 4040 and DATABASE_URL the
 # demo database.
@@ -88,6 +90,7 @@ defmodule Demo.Seed do
     # idempotent, so a reboot keeps the first copy.
     insert(agent_trace(DateTime.add(now, -120, :second)))
     insert(long_trace(DateTime.add(now, -180, :second)))
+    datasets()
 
     case seeded do
       {:ok, 0} ->
@@ -106,6 +109,41 @@ defmodule Demo.Seed do
   end
 
   @agent_trace_id "0af7651916cd43dd8448eb211c80319c"
+
+  # Two datasets in "acme" (US-1.16): "printer-faults" holds a copy of the agent trace's
+  # failed create_ticket span, "billing-questions" two hand-written examples. A dataset
+  # that already exists is left as it is, so a reboot adds nothing.
+  defp datasets do
+    with {:ok, faults} <-
+           Cupel.Datasets.create_dataset(%{
+             scope: "acme",
+             name: "printer-faults",
+             description: "Support requests where a tool call failed"
+           }) do
+      {:ok, _, _} =
+        Cupel.Datasets.copy_span_to_dataset(faults.id, @agent_trace_id, "a000000000000004")
+    end
+
+    with {:ok, billing} <-
+           Cupel.Datasets.create_dataset(%{
+             scope: "acme",
+             name: "billing-questions",
+             description: "Invoice questions and the answers support gave"
+           }) do
+      for {question, answer} <- [
+            {"Why was I charged twice in March?", "The second charge is a pending hold."},
+            {"Can I get a copy of invoice INV-2207?", "Invoice INV-2207 is attached."}
+          ] do
+        {:ok, _} =
+          Cupel.Datasets.add_example(billing, %{
+            input: %{"role" => "user", "content" => question},
+            expected: %{"role" => "assistant", "content" => answer}
+          })
+      end
+    end
+
+    IO.puts("Cupel demo: seeded datasets")
+  end
 
   # An agent root; two llm calls with system, user and assistant messages; a tool call
   # with its arguments and result; and a tool call that failed.

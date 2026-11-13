@@ -11,12 +11,26 @@ defmodule Cupel.Web.TraceDetailLive do
   # pruned, so the page never reveals that a trace exists in another scope. A failed read
   # shows the error flash and a way back, never the empty state: the trace may well exist.
 
+  #
+  # "Add to dataset" (US-1.16) copies the span the panel shows into a dataset of that
+  # span's effective scope. The scope is read from the loaded trace, never from the form;
+  # Cupel.Datasets checks it again against the stored span and dataset.
+
   use Phoenix.LiveView
 
-  alias Cupel.Web.{Format, Load, SpanContent}
+  import Cupel.Web.AddToDataset, only: [add_to_dataset: 1]
+
+  alias Cupel.Datasets
+  alias Cupel.Web.{AddToDataset, Format, Load, SpanContent}
   alias Phoenix.LiveView.JS
 
   @not_found "This trace has no spans, or they were pruned."
+  @form_size 50
+  @blank_name "Enter a name."
+  @bad_name "Cupel cannot store this name. Choose another one."
+  @span_gone "This span is no longer stored, so it cannot be added."
+  @trace_changed "This span's trace changed since the page loaded. Reload the trace and try again."
+  @dataset_gone "That dataset no longer exists. Choose another one."
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
@@ -31,7 +45,9 @@ defmodule Cupel.Web.TraceDetailLive do
        tree: [],
        truncated: false,
        selected: nil,
-       panel: nil
+       panel: nil,
+       add_form: nil,
+       added: nil
      )}
   end
 
@@ -48,6 +64,39 @@ defmodule Cupel.Web.TraceDetailLive do
   @impl Phoenix.LiveView
   def handle_event("select", %{"span" => span_id}, socket) do
     {:noreply, push_patch(socket, to: span_path(socket, span_id))}
+  end
+
+  # With no span on screen there is nothing to add.
+  def handle_event(event, _params, %{assigns: %{selected: nil}} = socket)
+      when event in ["add-to-dataset", "add-to-dataset-change", "add-to-dataset-submit"],
+      do: {:noreply, socket}
+
+  def handle_event("add-to-dataset", _params, %{assigns: %{add_form: nil}} = socket) do
+    {:noreply, open_form(socket)}
+  end
+
+  def handle_event("add-to-dataset", _params, socket) do
+    {:noreply, assign(socket, add_form: nil)}
+  end
+
+  def handle_event("add-to-dataset-change", %{"add" => params}, socket) do
+    case socket.assigns.add_form do
+      nil ->
+        {:noreply, socket}
+
+      form ->
+        choice = to_string(params["dataset"] || form.choice)
+        name = to_string(params["name"] || form.name)
+        error = if choice == form.choice, do: form.error
+        {:noreply, assign(socket, add_form: %{form | choice: choice, name: name, error: error})}
+    end
+  end
+
+  def handle_event("add-to-dataset-submit", %{"add" => params}, socket) do
+    case socket.assigns.add_form do
+      nil -> {:noreply, socket}
+      form -> {:noreply, submit(socket, form, params)}
+    end
   end
 
   ## Loading
@@ -156,10 +205,16 @@ defmodule Cupel.Web.TraceDetailLive do
         do: span_id,
         else: default_span(order, spans)
 
+    socket =
+      if id == socket.assigns.selected,
+        do: socket,
+        else: assign(socket, add_form: nil, added: nil)
+
     assign(socket, selected: id, panel: panel(Map.fetch!(spans, id)))
   end
 
-  defp select(socket, _span_id), do: assign(socket, selected: nil, panel: nil)
+  defp select(socket, _span_id),
+    do: assign(socket, selected: nil, panel: nil, add_form: nil, added: nil)
 
   # The earliest span that errored, else the root (the earliest top-level span).
   defp default_span(order, spans) do
@@ -188,6 +243,180 @@ defmodule Cupel.Web.TraceDetailLive do
         {"output", output_label, SpanContent.build(span.output)}
       ]
     }
+  end
+
+  ## Add to dataset
+
+  # The span's effective scope (US-1.3 AC-1.3.7): its own, or the trace root's when its own
+  # is nil. The root is the earliest span with no parent, as Cupel.Store and
+  # Cupel.Datasets find it; the spans are in start order.
+  defp effective_scope(%{assigns: %{spans: spans, order: order, selected: id}}) do
+    case spans[id].scope do
+      nil ->
+        root = Enum.find_value(order, &if(is_nil(spans[&1].parent_span_id), do: spans[&1]))
+        root && root.scope
+
+      scope ->
+        scope
+    end
+  end
+
+  defp dataset_opts(socket) do
+    %{cupel_config: config, cupel_scopes: scopes} = socket.assigns
+    [config: config, scopes: scopes, timeout: config.dashboard_query_timeout]
+  end
+
+  defp dataset_result(socket, result),
+    do: Load.result(socket, result, timeout_message: Load.timeout_no_range_message())
+
+  # The 50 newest datasets of the span's scope; the viewer's scopes still apply, so the
+  # filter only narrows. A failed read leaves the form closed with the error flash.
+  defp open_form(socket) do
+    case list_form_datasets(socket) do
+      {:ok, datasets, socket} ->
+        choice =
+          if datasets == [], do: AddToDataset.new_choice(), else: to_string(hd(datasets).id)
+
+        assign(socket, add_form: %{datasets: datasets, choice: choice, name: "", error: nil})
+
+      {:error, socket} ->
+        socket
+    end
+  end
+
+  defp list_form_datasets(socket) do
+    opts = dataset_opts(socket) ++ [scope: effective_scope(socket), limit: @form_size]
+
+    case dataset_result(socket, Datasets.list_datasets(opts)) do
+      {:ok, datasets, socket} ->
+        {:ok, Enum.map(datasets, &%{id: &1.id, name: &1.name}), socket}
+
+      {:error, socket} ->
+        {:error, socket}
+    end
+  end
+
+  defp submit(socket, form, params) do
+    choice = to_string(params["dataset"] || form.choice)
+    name = to_string(params["name"] || "")
+    form = %{form | choice: choice, name: name, error: nil}
+    socket = assign(socket, add_form: form)
+
+    if choice == AddToDataset.new_choice(),
+      do: submit_new(socket, String.trim(name)),
+      else: submit_existing(socket, form, choice)
+  end
+
+  # Only a dataset the form offered: any other id (deleted since, another scope, forged)
+  # is refused before a call.
+  defp submit_existing(socket, form, choice) do
+    case Enum.find(form.datasets, &(to_string(&1.id) == choice)) do
+      nil -> dataset_gone(socket, choice)
+      dataset -> copy(socket, dataset, false)
+    end
+  end
+
+  defp submit_new(socket, "") do
+    socket |> clear_flash(:info) |> field_error(@blank_name)
+  end
+
+  # A name already taken in the scope resolves to that dataset, so a double submit or a
+  # name typed for a dataset beyond the 50 listed adds to the one dataset.
+  defp submit_new(socket, name) do
+    scope = effective_scope(socket)
+    opts = dataset_opts(socket)
+
+    case Datasets.create_dataset(%{scope: scope, name: name}, opts) do
+      {:ok, dataset} ->
+        copy(socket, %{id: dataset.id, name: dataset.name}, true)
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        if taken?(changeset),
+          do: existing_by_name(socket, scope, name, opts),
+          else: socket |> clear_flash(:info) |> field_error(@bad_name)
+
+      error ->
+        failed(socket, error)
+    end
+  end
+
+  defp taken?(changeset) do
+    Enum.any?(changeset.errors, fn {field, {_message, meta}} ->
+      field == :name and meta[:constraint] == :unique
+    end)
+  end
+
+  defp existing_by_name(socket, scope, name, opts) do
+    case Datasets.get_dataset_by_name(scope, name, opts) do
+      {:ok, dataset} -> copy(socket, %{id: dataset.id, name: dataset.name}, true)
+      {:error, :not_found} -> dataset_gone(socket, nil)
+      error -> failed(socket, error)
+    end
+  end
+
+  defp copy(socket, dataset, new?) do
+    %{trace_id: trace_id, selected: span_id} = socket.assigns
+
+    case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, dataset_opts(socket)) do
+      {:ok, _example, outcome} ->
+        verb = if outcome == :created, do: "Added to", else: "Already in"
+
+        socket
+        |> clear_flash(:error)
+        |> put_flash(:info, "#{verb} #{dataset.name}.")
+        |> assign(added: dataset)
+        |> offer(dataset, new?)
+
+      {:error, :span_not_found} ->
+        flash_error(socket, @span_gone)
+
+      {:error, :scope_mismatch} ->
+        flash_error(socket, @trace_changed)
+
+      {:error, :not_found} ->
+        dataset_gone(socket, to_string(dataset.id))
+
+      error ->
+        failed(socket, error)
+    end
+  end
+
+  # A dataset reached by name becomes the form's choice, listed first if it was not.
+  defp offer(socket, _dataset, false), do: socket
+
+  defp offer(%{assigns: %{add_form: form}} = socket, dataset, true) do
+    datasets =
+      if Enum.any?(form.datasets, &(&1.id == dataset.id)),
+        do: form.datasets,
+        else: [dataset | form.datasets]
+
+    choice = to_string(dataset.id)
+    assign(socket, add_form: %{form | datasets: datasets, choice: choice, name: ""})
+  end
+
+  defp dataset_gone(%{assigns: %{add_form: form}} = socket, id) do
+    datasets = Enum.reject(form.datasets, &(to_string(&1.id) == id))
+
+    choice =
+      case datasets do
+        [] -> AddToDataset.new_choice()
+        [first | _] -> if form.choice == id, do: to_string(first.id), else: form.choice
+      end
+
+    socket
+    |> flash_error(@dataset_gone)
+    |> assign(add_form: %{form | datasets: datasets, choice: choice})
+  end
+
+  defp field_error(%{assigns: %{add_form: form}} = socket, message),
+    do: assign(socket, add_form: %{form | error: message})
+
+  defp flash_error(socket, message),
+    do: socket |> clear_flash(:info) |> put_flash(:error, message)
+
+  defp failed(socket, error) do
+    {:error, socket} = dataset_result(clear_flash(socket, :info), error)
+    socket
   end
 
   defp kind(kind) when is_atom(kind), do: Atom.to_string(kind)
@@ -247,6 +476,8 @@ defmodule Cupel.Web.TraceDetailLive do
           <dt>Duration</dt>
           <dd id="span-duration">{@panel.duration}</dd>
         </dl>
+
+        <.add_to_dataset form={@add_form} added={@added} cupel_path={@cupel_path} />
 
         <div :if={@panel.error} class="cupel-span-error-block">
           <h3>Error</h3>

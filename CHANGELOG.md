@@ -101,6 +101,12 @@ All notable changes to this project are documented in this file. The format foll
   once (a repeat or a racing copy returns the existing example) and only into a dataset of
   the span's scope. Every function honours the viewer's `:scopes` and returns
   `{:error, :timeout}` or `{:error, :unavailable}` instead of raising (US-1.13).
+- Datasets screens: `<mount>/datasets` lists the datasets the viewer's scopes allow, 50 a
+  page, and `<mount>/datasets/:id` shows a dataset's examples, deletes one added by
+  mistake, and "Run experiment" shows the `use Cupel.Eval` line and the `mix cupel.eval`
+  command with copy buttons. On the trace detail screen, "Add to dataset" copies the
+  selected span into a dataset of its scope, or into a new one named in the form; a repeat
+  adds nothing. A "Datasets" link joins the navigation (US-1.16).
 
 ### Fixed
 
