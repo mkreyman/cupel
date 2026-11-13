@@ -8,7 +8,7 @@ defmodule Cupel.MixProject do
     [
       app: :cupel,
       version: @version,
-      elixir: "~> 1.20",
+      elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -37,16 +37,19 @@ defmodule Cupel.MixProject do
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
+  # Each runtime floor is the lowest version CI's lowest-deps job passes with (dep_floor/2).
+  # ecto_sql 3.12 is the first whose Ecto (3.12) leaves the query prefix off a CTE name;
+  # the pruner's delete joins its CTE under a prefix.
   defp deps do
     [
-      {:ecto_sql, "~> 3.14"},
-      {:postgrex, "~> 0.22"},
+      {:ecto_sql, dep_floor("~> 3.12", "3.12.0")},
+      {:postgrex, dep_floor("~> 0.19", "0.19.0")},
       {:phoenix_live_view, "~> 1.2"},
       # Cupel.MCP.Plug is a Plug; phoenix already brings plug, so this fetches nothing new.
-      {:plug, "~> 1.20"},
-      {:jason, "~> 1.4"},
-      {:decimal, "~> 3.2"},
-      {:telemetry, "~> 1.4"},
+      {:plug, dep_floor("~> 1.15", "1.15.0")},
+      {:jason, dep_floor("~> 1.4", "1.4.0")},
+      {:decimal, dep_floor("~> 2.0 or ~> 3.0", "2.0.0")},
+      {:telemetry, dep_floor("~> 1.0", "1.0.0")},
       # Optional: Cupel.OpenTelemetry.Exporter compiles only when the host has them (US-1.7).
       # runtime: false keeps Cupel from starting the SDK, which is the host's to configure
       # and start (and global state in Cupel's own tests).
@@ -61,6 +64,12 @@ defmodule Cupel.MixProject do
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]
+  end
+
+  # A runtime dependency's requirement, or, with CUPEL_LOWEST_DEPS=1 (CI's lowest-deps
+  # job), exactly its floor, so the floor each requirement states is a tested one.
+  defp dep_floor(requirement, lowest) do
+    if System.get_env("CUPEL_LOWEST_DEPS") == "1", do: "== " <> lowest, else: requirement
   end
 
   # The commit hook's gate; CI runs the same steps one by one.

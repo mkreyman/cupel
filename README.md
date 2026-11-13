@@ -16,9 +16,13 @@ you can still send the same traces to Arize Phoenix or Langfuse.
 
 ```elixir
 def deps do
-  [{:cupel, github: "mkreyman/cupel"}]
+  [{:cupel, "~> 0.1"}]
 end
 ```
+
+Cupel needs Elixir 1.17 or later on OTP 26 or later, and PostgreSQL 12 or later (the pruner
+uses a `MATERIALIZED` common table expression). CI tests the oldest and newest of each, and
+once with every dependency at the lowest version `mix.exs` allows.
 
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
@@ -44,7 +48,8 @@ end
 only the eval tables.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
-give Cupel the same `prefix:` option.
+give Cupel the same `prefix:` option. A prefix is a plain schema name: a letter or `_`, then
+up to 62 letters, digits or `_`.
 
 Then add Cupel to your application's supervision tree, after your repo:
 
@@ -172,6 +177,7 @@ claude mcp add --transport http cupel https://myapp.example/cupel/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-Status: in development. See `docs/DESIGN.md` and `docs/user_stories/`.
+Status: 0.1, the first public release. The API can change before 1.0; every change is listed
+in `CHANGELOG.md`. Report a security problem privately, as `SECURITY.md` says.
 
 License: Apache-2.0.

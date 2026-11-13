@@ -8,15 +8,42 @@ on:
 permissions:
   contents: read
 
+# Every action is pinned to a full commit SHA, with its release tag in a comment.
+
 jobs:
+  # The newest supported Elixir/OTP runs every gate. The oldest supported pair runs the
+  # suite on the oldest supported Postgres, once with the locked deps and once with every
+  # runtime dependency at the floor mix.exs states (dep_floor/2, CUPEL_LOWEST_DEPS=1).
+  # Postgres 12 is the floor: the pruner's MATERIALIZED CTE needs it.
   test:
+    name: test (Elixir ${{ matrix.elixir }}, OTP ${{ matrix.otp }}, Postgres ${{ matrix.postgres }}${{ matrix.lowest_deps && ', lowest deps' || '' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.20"
+            otp: "28"
+            postgres: "16"
+            gates: true
+            lowest_deps: false
+          - elixir: "1.17"
+            otp: "26"
+            postgres: "12"
+            gates: false
+            lowest_deps: false
+          - elixir: "1.17"
+            otp: "26"
+            postgres: "12"
+            gates: false
+            lowest_deps: true
     env:
       MIX_ENV: test
       DATABASE_URL: postgres://postgres:postgres@localhost/cupel_test
+      CUPEL_LOWEST_DEPS: ${{ matrix.lowest_deps && '1' || '' }}
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -28,41 +55,57 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
-          elixir-version: "1.20"
-          otp-version: "28"
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
 
       - name: Cache deps and build
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             deps
             _build
-          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock') }}
-          restore-keys: mix-${{ runner.os }}-
+          key: mix-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-lowest-${{ matrix.lowest_deps }}-${{ hashFiles('mix.exs', 'mix.lock') }}
+          restore-keys: mix-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-lowest-${{ matrix.lowest_deps }}-
 
       - name: Cache PLTs
-        uses: actions/cache@v4
+        if: matrix.gates
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: priv/plts
-          key: plt-${{ runner.os }}-${{ hashFiles('mix.lock') }}
-          restore-keys: plt-${{ runner.os }}-
+          key: plt-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('mix.lock') }}
+          restore-keys: plt-${{ runner.os }}-${{ matrix.elixir }}-${{ matrix.otp }}-
 
       - name: No application environment in lib/
+        if: matrix.gates
         run: |
           if git grep -nE 'Application\.(get|fetch|compile)_env' -- lib/; then
             echo "lib/ must not read the application environment (README Design principles 1)"
             exit 1
           fi
 
-      - run: mix deps.get
+      - name: Fetch the locked deps
+        if: ${{ !matrix.lowest_deps }}
+        run: mix deps.get
+
+      # The lock pins newer versions, so it is dropped and each runtime dependency resolves
+      # at exactly its floor. Only the test env's deps: dev-only bandit needs a newer plug.
+      - name: Fetch every runtime dependency at its floor
+        if: matrix.lowest_deps
+        run: |
+          mix deps.unlock --all
+          mix deps.get --only test
+
       - run: mix format --check-formatted
+        if: matrix.gates
       - run: mix compile --warnings-as-errors
       - run: mix credo --strict
+        if: matrix.gates
       - run: mix dialyzer
+        if: matrix.gates
       - run: mix test
 
   # A host without :opentelemetry compiles Cupel cleanly, and gets no exporter (US-1.7).
@@ -71,9 +114,9 @@ jobs:
     env:
       MIX_ENV: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.20"
           otp-version: "28"
@@ -90,15 +133,15 @@ jobs:
     env:
       MIX_ENV: dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.20"
           otp-version: "28"
 
       - name: Cache deps and build
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             deps
@@ -131,21 +174,21 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.20"
           otp-version: "28"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: e2e/package-lock.json
 
       - name: Cache deps and build
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             deps
