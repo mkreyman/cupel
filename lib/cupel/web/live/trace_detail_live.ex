@@ -566,7 +566,12 @@ defmodule Cupel.Web.TraceDetailLive do
   defp truncated(assigns) do
     ~H"""
     <p :if={@note} id={"span-truncated-#{@field}"} class="cupel-note">
-      Showing the first {@note.shown_kb} KB of {@note.total_kb} KB.
+      <%= case @note do %>
+        <% %{size_kb: size_kb} -> %>
+          Cupel stored only the size of this value: {size_kb} KB.
+        <% %{shown_kb: shown_kb, total_kb: total_kb} -> %>
+          Showing the first {shown_kb} KB of {total_kb} KB.
+      <% end %>
     </p>
     """
   end

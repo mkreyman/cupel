@@ -1,5 +1,11 @@
 defmodule Cupel.Experiment do
-  @moduledoc false
+  @moduledoc """
+  One run of an eval's task over a dataset (table `cupel_experiments`), as `Cupel.Eval`
+  runs and the `Cupel.Evals` functions return it. `stats` says what the run that returned
+  the struct did (`run`, `skipped`, `errors`, `timeouts`); `dataset_name`, `result_count`
+  and `stalled` are filled by `Cupel.Evals.list_experiments/1` and
+  `Cupel.Evals.get_experiment/2`.
+  """
 
   # One row of cupel_experiments: a named run of a task over a dataset. The scope is copied
   # from the dataset when the row is first written. `stats` is virtual: what the run that

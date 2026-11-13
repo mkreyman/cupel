@@ -66,4 +66,20 @@ defmodule Cupel.Web.SpanContentTest do
              note: %{shown_kb: 0, total_kb: 68}
            }
   end
+
+  # G28 (AC-1.12.9, AC-1.18.6): the writer's marker for a struct or tuple has no "head";
+  # the panel shows only the size it recorded, never the marker's own JSON.
+  test "a headless writer marker shows only its size" do
+    marker = %{"cupel.truncated" => true, "bytes" => 70_000}
+
+    assert SpanContent.build(marker) == %{blocks: [], note: %{size_kb: 68}}
+  end
+
+  # G28: a map that merely looks like a marker but has no integer size is a plain value.
+  test "a marker without a size is shown as a value" do
+    value = %{"cupel.truncated" => true, "bytes" => "many"}
+
+    assert %{blocks: [{:pre, pre}], note: nil} = SpanContent.build(value)
+    assert pre == Jason.encode!(value, pretty: true)
+  end
 end

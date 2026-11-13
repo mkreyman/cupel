@@ -10,6 +10,9 @@ defmodule Cupel.Web.SpanContent do
   #     any other part as pretty JSON
   #   * the writer's truncation marker (%{"cupel.truncated" => true, "bytes", "head"})
   #     shows its head
+  #   * the writer's headless marker (%{"cupel.truncated" => true, "bytes"}, kept for a
+  #     struct, a tuple or another term that is not plain JSON, US-1.18 AC-1.18.6) shows no
+  #     blocks, only a note with the size the writer recorded
   #   * a string shows as itself; any other value as pretty JSON
   #
   # Text is cut on a UTF-8 boundary. A cut, or a marker, adds a note with the KB shown and
@@ -23,11 +26,16 @@ defmodule Cupel.Web.SpanContent do
   @typedoc "One message (`role`, `pieces`) or one preformatted value."
   @type block :: {:message, String.t(), [piece()]} | {:pre, String.t()}
 
+  @typedoc """
+  The note under a field: how much of a cut value is shown, or, for a headless marker,
+  only the size the writer recorded.
+  """
+  @type note ::
+          %{shown_kb: non_neg_integer(), total_kb: non_neg_integer()}
+          | %{size_kb: non_neg_integer()}
+
   @typedoc "What the panel renders for one field."
-  @type t :: %{
-          blocks: [block()],
-          note: nil | %{shown_kb: non_neg_integer(), total_kb: non_neg_integer()}
-        }
+  @type t :: %{blocks: [block()], note: nil | note()}
 
   @doc "The byte limit on one field's rendered text."
   @spec max_bytes() :: pos_integer()
@@ -46,6 +54,11 @@ defmodule Cupel.Web.SpanContent do
 
     {[{:pre, [{:text, text}]}], shown} = cut([{:pre, [{:text, head}]}])
     %{blocks: [{:pre, text}], note: note(shown, max(total, shown))}
+  end
+
+  def build(%{"cupel.truncated" => true, "bytes" => bytes} = marker)
+      when is_integer(bytes) and bytes >= 0 and map_size(marker) == 2 do
+    %{blocks: [], note: %{size_kb: kb(bytes)}}
   end
 
   def build(value) do

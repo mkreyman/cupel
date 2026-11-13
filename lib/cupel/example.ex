@@ -1,5 +1,11 @@
 defmodule Cupel.Example do
-  @moduledoc false
+  @moduledoc """
+  One example of a dataset (table `cupel_examples`): the `input` a task gets, the
+  `expected` value a scorer compares with, and `metadata`. Each is stored as a JSON object;
+  a value that is not one is stored wrapped as `%{"value" => v}`, and `unwrap/1` gives it
+  back. A `Cupel.Scorer` receives the example as the first argument of `score/3`.
+  `source_trace_id` and `source_span_id` name the span it was copied from, if any.
+  """
 
   # One row of cupel_examples: an input, the expected output and metadata, each a JSON
   # object. A value that is not an object is stored wrapped as %{"value" => v}; unwrap/1
@@ -35,12 +41,11 @@ defmodule Cupel.Example do
     timestamps(type: :utc_datetime_usec)
   end
 
-  @doc """
-  The changeset `Cupel.Datasets.add_example/3` inserts for `dataset_id`: `:input`,
-  `:expected` and `:metadata` are JSON objects (default `%{}`) that Postgres can store
-  (`Cupel.Span.json?/1`). `nil` and a struct (a `Date` or `Decimal` casts as a map but
-  is stored as a JSON scalar that no `:map` field loads) are invalid.
-  """
+  @doc false
+  # The changeset Cupel.Datasets.add_example/3 inserts for dataset_id: :input, :expected
+  # and :metadata are JSON objects (default %{}) that Postgres can store
+  # (Cupel.Span.json?/1). nil and a struct (a Date or Decimal casts as a map but is stored
+  # as a JSON scalar that no :map field loads) are invalid.
   @spec changeset(t(), pos_integer(), map()) :: Ecto.Changeset.t()
   def changeset(example, dataset_id, attrs) do
     example

@@ -35,16 +35,57 @@ for (const width of [390, 1440]) {
       await noHorizontalScroll(page, width);
 
       if (width === 390) {
-        const first = rows.first();
-        const link = first.locator(".cupel-cell-name a");
-        const linkBox = await link.boundingBox();
-        expect(linkBox!.height).toBeGreaterThanOrEqual(44);
+        // G30 (AC-1.11.8): every card, not only the first, has a link target at least
+        // 44 px tall, name and status on its first line, and model, tokens, cost and
+        // latency on one second line below it.
+        const count = await rows.count();
+        expect(count).toBeGreaterThan(1);
 
-        // Name and status share the card's first line.
-        const status = await first.locator(".cupel-status").boundingBox();
-        const statusMid = status!.y + status!.height / 2;
-        expect(statusMid).toBeGreaterThan(linkBox!.y);
-        expect(statusMid).toBeLessThan(linkBox!.y + linkBox!.height);
+        for (let i = 0; i < count; i++) {
+          const card = rows.nth(i);
+          const linkBox = await card.locator(".cupel-cell-name a").boundingBox();
+          expect(linkBox!.height, `card ${i} link height`).toBeGreaterThanOrEqual(44);
+
+          // Name and status share the card's first line.
+          const status = await card.locator(".cupel-status").boundingBox();
+          const statusMid = status!.y + status!.height / 2;
+          expect(statusMid).toBeGreaterThan(linkBox!.y);
+          expect(statusMid).toBeLessThan(linkBox!.y + linkBox!.height);
+
+          // The second line: model, tokens, cost and latency, in that order, side by side
+          // on one row below the first line. A blank cell (a trace with no model, an
+          // unpriced model) is hidden by the card CSS; latency is never blank.
+          const mids: number[] = [];
+          let left = -1;
+          for (const cell of ["models", "tokens", "cost", "latency"]) {
+            const locator = card.locator(`.cupel-cell-${cell}`);
+            const text = (await locator.textContent())!.trim();
+            const box = await locator.boundingBox();
+
+            if (text === "") {
+              expect(cell, `card ${i}: latency is never blank`).not.toBe("latency");
+              expect(box, `card ${i} blank ${cell} is hidden`).toBeNull();
+              continue;
+            }
+
+            expect(box, `card ${i} ${cell} is shown`).not.toBeNull();
+            expect(box!.y, `card ${i} ${cell} below the first line`).toBeGreaterThanOrEqual(
+              linkBox!.y + linkBox!.height - 1
+            );
+            expect(box!.x, `card ${i} ${cell} after the previous cell`).toBeGreaterThan(left);
+            left = box!.x;
+            mids.push(box!.y + box!.height / 2);
+          }
+          expect(Math.max(...mids) - Math.min(...mids), `card ${i} second line`).toBeLessThan(4);
+        }
+
+        // The seeded traces fill the second line: a model, a token count, a cost and a
+        // latency all show on the first card.
+        const first = rows.first();
+        await expect(first.locator(".cupel-cell-models")).not.toBeEmpty();
+        await expect(first.locator(".cupel-cell-tokens")).toHaveText(/\d/);
+        await expect(first.locator(".cupel-cell-cost")).toHaveText(/^\$\d/);
+        await expect(first.locator(".cupel-cell-latency")).toHaveText(/\d (ms|s)$/);
 
         // The filters stack in one column.
         const fields = page.locator("#cupel-trace-filters .cupel-field");

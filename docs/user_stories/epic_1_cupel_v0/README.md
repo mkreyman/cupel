@@ -127,7 +127,7 @@ How the lanes share one branch:
 
 ## Shared screen rules
 
-Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while the count is positive moves to the last page with `push_patch` (a live redirect on first load), never an empty state. A viewer with `@cupel_scopes == []` gets no store call, the no-scopes string in the screen's empty element, and no filter form or pagination controls.
+Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while the count is positive moves to the last page with `push_patch` (LiveView 1.2 applies a `push_patch` made inside `mount`, so a first load lands on the last page too, with no redirect), never an empty state. A viewer with `@cupel_scopes == []` gets no store call, the no-scopes string in the screen's empty element, and no filter form or pagination controls.
 
 ## Failure design
 
@@ -216,9 +216,14 @@ and a review finding against one is fixed in the story that broke it.
    Processes exist only for runtime concerns: the writer (batching), the pruner (schedule) and an
    eval run (concurrency). No process is started for code organisation.
 5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Context`,
-   `Cupel.Router`, `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
-   `Cupel.Datasets`, `Cupel.Evals` and `Cupel.OpenTelemetry.Exporter` is
-   `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
+   `Cupel.Router`, `Cupel.Migration`, `Cupel.Redactor` and its built-ins
+   (`Cupel.Redactor.DropKeys`, `.Mask`, `.HashContent`), `Cupel.Resolver`, `Cupel.Scorer` and
+   its built-ins (`Cupel.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`),
+   `Cupel.Eval`, `Cupel.Datasets`, `Cupel.Evals`, the structs they return and a scorer
+   receives (`Cupel.Dataset`, `Cupel.Example`, `Cupel.Experiment`, `Cupel.Result`) and
+   `Cupel.OpenTelemetry.Exporter` is `@moduledoc false`. Each module on this list has a
+   `@moduledoc`, and each of its public functions a `@spec` and a `@doc` (or `@doc false`
+   for a helper only Cupel calls). Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
 6. **Let it crash inside, never into the host.** Cupel's work tree (writer, pruner)
    restarts at most 3 times in 5 s; past that it exits, and `Cupel.Guardian` restarts it
