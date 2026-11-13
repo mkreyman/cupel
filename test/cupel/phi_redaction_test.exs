@@ -118,7 +118,7 @@ defmodule Cupel.PhiRedactionTest do
       end)
 
       {:messages, messages} = Process.info(pid, :messages)
-      assert [{:"$gen_cast", {:span, span}}] = messages
+      assert [{:"$gen_cast", {:span, span, _size}}] = messages
       assert span.input == "SSN [REDACTED]"
       refute inspect(messages, limit: :infinity, printable_limit: :infinity) =~ @ssn
       :ok = :sys.resume(pid)
@@ -163,7 +163,7 @@ defmodule Cupel.PhiRedactionTest do
       formatted =
         Writer.format_status(%{
           state: :sys.get_state(writer),
-          message: {:"$gen_cast", {:span, span}},
+          message: {:"$gen_cast", {:span, span, 100}},
           reason: :normal,
           log: []
         })

@@ -53,7 +53,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       {:ok, s3} = Exporter.init(%{instance: inst})
       s3.sink.(Cupel.Fixtures.span(%{input: "SSN 123-45-6789"}))
 
-      assert {:messages, [{:"$gen_cast", {:span, %{trace_id: _, input: input}}}]} =
+      assert {:messages, [{:"$gen_cast", {:span, %{trace_id: _, input: input}, _size}}]} =
                Process.info(writer, :messages)
 
       assert input == "SSN [REDACTED]"
@@ -122,17 +122,22 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert_received {:dropped, :overloaded}
     end
 
-    # G12: the default sink passes the instance's max_writer_bytes as well, as Cupel's own
-    # enqueue path does, so the writer's memory bound is the instance's, not 256 MiB.
-    test "the default sink bounds the writer's memory by the instance's max_writer_bytes" do
+    # G12: the default sink bounds the writer by the instance's max_writer_bytes, as Cupel's
+    # own enqueue path does, not by a default.
+    test "the default sink bounds the writer's bytes by the instance's max_writer_bytes" do
       inst = Cupel.DataCase.unique_name()
 
-      # One byte: any running writer is over it, so the first span drops.
+      # Two spans fit in the suspended writer's mailbox, a third does not.
+      span = Cupel.Fixtures.span(%{input: String.duplicate("x", 500)})
+      bound = div(:erlang.external_size(span) * 5, 2)
+
       capture_log(fn ->
-        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: 1})
+        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: bound})
       end)
 
-      Cupel.Fixtures.await_work_tree(inst)
+      writer = Cupel.Fixtures.await_work_tree(inst)
+      :ok = :sys.suspend(writer)
+      on_exit(fn -> if Process.alive?(writer), do: :sys.resume(writer) end)
       ref = make_ref()
       test_pid = self()
 
@@ -148,7 +153,10 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
 
       {:ok, state} = Exporter.init(%{instance: inst})
-      state.sink.(Cupel.Fixtures.span(%{}))
+      state.sink.(span)
+      state.sink.(%{span | span_id: "b"})
+      refute_received {:dropped, _}
+      state.sink.(%{span | span_id: "c"})
 
       assert_received {:dropped, :overloaded}
     end

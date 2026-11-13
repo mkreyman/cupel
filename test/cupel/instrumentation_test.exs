@@ -420,7 +420,7 @@ defmodule Cupel.InstrumentationTest do
 
   defp cast_names(writer) do
     {:messages, messages} = Process.info(writer, :messages)
-    for {:"$gen_cast", {:span, span}} <- messages, do: span.name
+    for {:"$gen_cast", {:span, span, _size}} <- messages, do: span.name
   end
 
   test "an :instance of true or false is ignored like nil" do

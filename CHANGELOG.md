@@ -313,3 +313,20 @@ All notable changes to this project are documented in this file. The format foll
   its column's 10 places; a chunk Postgres still refuses with a data error (SQLSTATE class
   22, 23 or 54) or that cannot be encoded is written row by row, the refused rows counted
   `invalid` (hardening, #11 item 8).
+- The caller of `Cupel.Writer.enqueue/2` bounds each field (`max_field_bytes`), sized with
+  `:erlang.external_size/1` instead of `inspect/2`, so the one writer no longer spends its
+  time on it; the overload gate counts the bytes sent to the writer and not yet taken in on
+  a `:counters` ref held by the instance's configuration, so large prompts held off-heap
+  count, where `Process.info(:memory)` saw none of them (hardening, #11 item 9).
+- A span is bounded before its size is checked, so a call with a large base64 image is
+  stored with its fields truncated instead of being dropped whole; `max_span_bytes`
+  (default 1 MiB) is a configuration option, and a span larger than `max_writer_bytes` is
+  dropped as `:too_large` (hardening, #11 item 11).
+- `name`, `model` and `provider` are cut to 1 KB like `error` (a tool span's name is chosen
+  by the model); `scope` is not cut, so two long scopes never merge into one tenant, and
+  `Span.to_row/1` refuses one over 1 KB (hardening, #11 item 5).
+- `max_writer_bytes` defaults to 32 MiB instead of 256 MiB; an instance holds at most about
+  twice that (buffer and mailbox), sized in DESIGN.md's failure design (hardening, #11
+  item 12).
+- `Cupel.Config` refuses an Ecto repo whose adapter is not `Ecto.Adapters.Postgres`
+  (hardening, #11 item 15).

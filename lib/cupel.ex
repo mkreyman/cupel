@@ -494,27 +494,11 @@ defmodule Cupel do
     :ok
   end
 
-  # The writer of the span's instance, its mailbox bounded by that instance's buffer size.
-  # enqueue/2 runs the instance's redactors here, in the caller's process.
+  # The writer of the span's instance. enqueue/2 reads the instance's configuration and runs
+  # its redactors and bounds here, in the caller's process.
   defp default_sink(instance) do
     fn span ->
-      bound =
-        case Config.fetch(instance) do
-          {:ok, config} ->
-            [
-              config: config,
-              max_queue: config.writer_buffer_size,
-              max_writer_bytes: config.max_writer_bytes
-            ]
-
-          :error ->
-            []
-        end
-
-      Cupel.Writer.enqueue(
-        span,
-        [instance: instance, server: Module.concat(instance, "Writer")] ++ bound
-      )
+      Cupel.Writer.enqueue(span, instance: instance, server: Module.concat(instance, "Writer"))
     end
   end
 

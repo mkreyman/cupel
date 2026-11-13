@@ -1,21 +1,26 @@
 defmodule Cupel.Writer do
   @moduledoc false
 
-  # One buffered writer per instance and node. The host's process redacts a span and casts
-  # it here (enqueue/2 never waits and never raises), so the writer never holds unredacted
+  # One buffered writer per instance and node. The host's process redacts a span, bounds its
+  # fields (Cupel.Redactor.Pipeline.prepare/2) and casts it here with its size (enqueue/2
+  # never waits and never raises), so the writer never holds unredacted or unbounded
   # content, not in its mailbox, its state or a crash report (format_status/1 shows counts
-  # only). The writer bounds each span's fields, prices it, buffers it, and sends batches to
-  # the insert function (Cupel.Store.insert_all/2) in a task, so it keeps receiving and
-  # enforcing its bound while the database is slow.
+  # only), and the one writer never spends CPU on a field bound (hardening #11 item 9). The
+  # writer prices each span, buffers it, and sends batches to the insert function
+  # (Cupel.Store.insert_all/2) in a task, so it keeps receiving and enforcing its bound
+  # while the database is slow.
   #
-  # Bounded in three places: the caller drops when the writer's mailbox is past max_queue,
-  # the buffer drops its oldest spans past writer_buffer_size spans or max_writer_bytes
-  # bytes, and an insert that does not answer within writer_insert_timeout_ms is killed and
-  # counted as a failure. The byte bound is a counter the writer keeps: each buffered span
-  # carries its :erlang.external_size/1, taken once after truncation and pricing, added on
-  # buffer and subtracted when it leaves (sent or dropped). Process.info(:memory) is not
-  # used for it because it does not count off-heap binaries, which is where large prompts
-  # live. Failures
+  # Bounded in four places, all by counts and by :erlang.external_size/1 bytes, never by
+  # Process.info(:memory), which does not count off-heap binaries, where large prompts live:
+  # the caller drops a span when the writer's mailbox is past max_queue messages, or when
+  # the bytes sent and not yet taken in (config.writer_bytes, a :counters ref the caller
+  # adds to and the writer subtracts from on receipt) would pass max_writer_bytes; the
+  # buffer drops its oldest spans past writer_buffer_size spans or max_writer_bytes bytes;
+  # and an insert that does not answer within writer_insert_timeout_ms is killed and counted
+  # as a failure. A writer that starts sets the counter to zero: what a dead writer's
+  # mailbox held is gone. A span sent while the old writer died and counted after the reset
+  # is subtracted once too often, so the count can sit below the truth by such spans until
+  # the next restart; it never sits above it for longer than a restart. Failures
   # back off through Cupel.Backoff with jitter, each one emitting [:cupel, :writer,
   # :insert_error]; a retried batch is the same, already redacted spans, and
   # Store.insert_all/2 is ON CONFLICT DO NOTHING, so a batch whose first attempt did commit
@@ -31,12 +36,7 @@ defmodule Cupel.Writer do
   alias Cupel.Config
   alias Cupel.Cost
   alias Cupel.InternalError
-  alias Cupel.Redactor
   alias Cupel.Redactor.Pipeline
-
-  @default_max_queue 10_000
-  @default_max_span_bytes 1_048_576
-  @default_max_writer_bytes 268_435_456
 
   @type stats :: %{
           buffered: non_neg_integer(),
@@ -71,21 +71,23 @@ defmodule Cupel.Writer do
   end
 
   @doc """
-  Redacts `span_map` in the calling process, hands it to the writer and returns `:ok`
-  without waiting on the writer. Options: `:server` (default `Cupel.Writer`), `:instance`
-  (default `Cupel`, for the telemetry metadata and to find the configuration), `:config`
-  (the `%Cupel.Config{}` whose `:redactors` run; default the configuration of `:instance`),
-  `:max_queue` (default 10,000 messages), `:max_span_bytes` (default 1 MiB, by
-  `:erlang.external_size/1`) and `:max_writer_bytes` (default 256 MiB, compared with the
-  writer process's `:memory`, its heap and mailbox; the writer bounds its buffer by
-  `config.max_writer_bytes` on its own count, see `Cupel.Config`).
+  Redacts `span_map` and bounds its fields in the calling process, hands it to the writer
+  and returns `:ok` without waiting on the writer. Options: `:server` (default
+  `Cupel.Writer`), `:instance` (default `Cupel`, for the telemetry metadata and to find the
+  configuration), `:config` (the `%Cupel.Config{}` whose `:redactors`, `:max_field_bytes`
+  and bounds apply; default the configuration of `:instance`), and, each defaulting to the
+  configuration's, `:max_queue` (`writer_buffer_size` messages in the writer's mailbox),
+  `:max_span_bytes` and `:max_writer_bytes` (the bytes sent to the writer and not yet taken
+  in, by `:erlang.external_size/1`).
 
   The span is dropped before it is sent, emitting `[:cupel, :writer, :dropped]` with
   `%{count: 1}`, with reason `:not_running` when no writer runs or no configuration is
-  found (so the redactors are unknown), `:too_large` when the span is over
-  `:max_span_bytes`, `:overloaded` when the writer's mailbox is over `:max_queue` or its
-  memory over `:max_writer_bytes`, and `:redactor_error` when a redactor fails. A fault
-  inside enqueue emits `[:cupel, :internal_error]`. Never raises.
+  found (so the redactors are unknown), `:overloaded` when the writer's mailbox is over
+  `:max_queue` or the bytes on their way to it would pass `:max_writer_bytes`,
+  `:redactor_error` when a redactor fails, and `:too_large` when the span is still over
+  `:max_span_bytes` or `:max_writer_bytes` after redaction and the `max_field_bytes`
+  bound. A fault inside
+  enqueue emits `[:cupel, :internal_error]`. Never raises.
   """
   @spec enqueue(term(), keyword()) :: :ok
   def enqueue(span_map, opts \\ []) do
@@ -98,48 +100,62 @@ defmodule Cupel.Writer do
     InternalError.safely(instance, :enqueue, :ok, fn -> do_enqueue(span_map, instance, opts) end)
   end
 
+  # Without a configuration the redactors are unknown, and an unredacted span is never
+  # sent: Cupel.init/1 stores the configuration before it starts the writer, so this happens
+  # only for a writer no instance started.
   defp do_enqueue(span_map, instance, opts) do
     server = Keyword.get(opts, :server, __MODULE__)
-    max_queue = Keyword.get(opts, :max_queue, @default_max_queue)
-    max_span_bytes = Keyword.get(opts, :max_span_bytes, @default_max_span_bytes)
-    max_writer_bytes = Keyword.get(opts, :max_writer_bytes, @default_max_writer_bytes)
 
-    case writer_load(server) do
-      nil ->
-        dropped(server, instance, 1, :not_running)
-
-      {len, memory} ->
-        cond do
-          :erlang.external_size(span_map) > max_span_bytes ->
-            dropped(server, instance, 1, :too_large)
-
-          len > max_queue or memory > max_writer_bytes ->
-            dropped(server, instance, 1, :overloaded)
-
-          true ->
-            redact_and_send(span_map, server, instance, opts)
-        end
+    with {:ok, pid} <- writer_pid(server),
+         {:ok, config} <- config(instance, opts) do
+      send_span(span_map, pid, server, instance, config, opts)
+    else
+      :error -> dropped(server, instance, 1, :not_running)
     end
 
     :ok
   end
 
-  # Redaction runs here, in the caller's process, so the writer only ever receives a
-  # redacted span (gap analysis G2). Without a configuration the redactors are unknown, and
-  # an unredacted span is never sent: Cupel.init/1 stores the configuration before it starts
-  # the writer, so this happens only for a writer no instance started.
-  defp redact_and_send(span_map, server, instance, opts) do
-    case config(instance, opts) do
-      {:ok, config} ->
-        case Redactor.run(span_map, config.redactors) do
-          {:ok, redacted} -> GenServer.cast(server, {:span, redacted})
-          {:error, _} -> dropped(server, instance, 1, :redactor_error)
-        end
+  # Redaction and the field bound run here, in the caller's process, so the writer only
+  # ever receives a redacted, bounded span (gap analysis G2, hardening #11 item 9). The
+  # mailbox length is checked first, so an overloaded writer costs its callers no redaction.
+  defp send_span(span_map, pid, server, instance, config, opts) do
+    max_queue = Keyword.get(opts, :max_queue, config.writer_buffer_size)
 
-      :error ->
-        dropped(server, instance, 1, :not_running)
+    if queue_len(pid) > max_queue do
+      dropped(server, instance, 1, :overloaded)
+    else
+      case Pipeline.prepare(span_map, config) do
+        {:ok, bounded} -> send_bounded(bounded, server, instance, config, opts)
+        {:error, _} -> dropped(server, instance, 1, :redactor_error)
+      end
     end
   end
+
+  defp send_bounded(span, server, instance, config, opts) do
+    max_span_bytes = Keyword.get(opts, :max_span_bytes, config.max_span_bytes)
+    max_writer_bytes = Keyword.get(opts, :max_writer_bytes, config.max_writer_bytes)
+    size = :erlang.external_size(span)
+
+    cond do
+      # A span past the whole byte bound would never fit, however idle the writer.
+      size > max_span_bytes or size > max_writer_bytes ->
+        dropped(server, instance, 1, :too_large)
+
+      pending(config) + size > max_writer_bytes ->
+        dropped(server, instance, 1, :overloaded)
+
+      true ->
+        add_pending(config, size)
+        GenServer.cast(server, {:span, span, size})
+    end
+  end
+
+  defp pending(%Config{writer_bytes: nil}), do: 0
+  defp pending(%Config{writer_bytes: counter}), do: :counters.get(counter, 1)
+
+  defp add_pending(%Config{writer_bytes: nil}, _size), do: :ok
+  defp add_pending(%Config{writer_bytes: counter}, size), do: :counters.add(counter, 1, size)
 
   defp config(instance, opts) do
     case Keyword.get(opts, :config) do
@@ -181,6 +197,8 @@ defmodule Cupel.Writer do
   def init(opts) do
     Process.flag(:trap_exit, true)
     %Config{} = config = Keyword.fetch!(opts, :config)
+    # What a previous writer's mailbox held died with it.
+    if config.writer_bytes, do: :counters.put(config.writer_bytes, 1, 0)
 
     {:ok,
      %{
@@ -206,13 +224,12 @@ defmodule Cupel.Writer do
   end
 
   @impl GenServer
-  # The span arrives redacted (enqueue/2). Bounded here, after redaction, so a redactor
-  # always sees the whole value; priced once, after that and before buffering, so a retry
-  # never reprices.
-  def handle_cast({:span, span}, state) do
-    bounded = Pipeline.bound(span, state.config.max_field_bytes)
-    {priced, warned} = Cost.apply(bounded, state.config.prices, state.warned)
-    size = :erlang.external_size(priced)
+  # The span arrives redacted and bounded, with its size (enqueue/2); taking it in moves its
+  # bytes from the caller's count to the buffer's. Priced once, before buffering, so a retry
+  # never reprices; the price's few bytes are not counted.
+  def handle_cast({:span, span, size}, state) do
+    if state.config.writer_bytes, do: :counters.sub(state.config.writer_bytes, 1, size)
+    {priced, warned} = Cost.apply(span, state.config.prices, state.warned)
     was_empty = state.len == 0
 
     state =
@@ -261,8 +278,11 @@ defmodule Cupel.Writer do
 
   defp status_state(_other), do: :hidden
 
-  defp status_message({:"$gen_cast", {:span, _}}), do: {:"$gen_cast", {:span, :hidden}}
-  defp status_message({:span, _}), do: {:span, :hidden}
+  # Any {:span, ...} message is hidden, whatever its arity.
+  defp status_message({:"$gen_cast", span}) when is_tuple(span) and elem(span, 0) == :span,
+    do: {:"$gen_cast", {:span, :hidden}}
+
+  defp status_message(span) when is_tuple(span) and elem(span, 0) == :span, do: {:span, :hidden}
   defp status_message(message), do: message
 
   @impl GenServer
@@ -563,18 +583,19 @@ defmodule Cupel.Writer do
     })
   end
 
-  # The writer's mailbox length and memory, read in one Process.info/2 call; nil when no
-  # writer runs under `server` on this node.
-  defp writer_load(server) do
+  # The writer's pid when one runs under `server` on this node.
+  defp writer_pid(server) do
     case GenServer.whereis(server) do
-      pid when is_pid(pid) and node(pid) == node() ->
-        case Process.info(pid, [:message_queue_len, :memory]) do
-          [message_queue_len: len, memory: memory] -> {len, memory}
-          nil -> nil
-        end
+      pid when is_pid(pid) and node(pid) == node() -> {:ok, pid}
+      _ -> :error
+    end
+  end
 
-      _ ->
-        nil
+  # A writer that died since writer_pid/1 has an empty mailbox; the cast is then lost.
+  defp queue_len(pid) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} -> len
+      nil -> 0
     end
   end
 end

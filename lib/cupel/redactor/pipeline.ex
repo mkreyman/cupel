@@ -2,22 +2,29 @@ defmodule Cupel.Redactor.Pipeline do
   @moduledoc false
 
   # What every write of host content goes through: the instance's redactors (Redactor.run/2),
-  # then the max_field_bytes bound. Spans run the redactors in the caller's process
-  # (Cupel.Writer.enqueue/2) and the bound in the writer; examples (Cupel.Datasets) and
-  # results (Cupel.Evals) run both here before their insert (gap analysis G2, G3).
+  # then the max_field_bytes bound (prepare/2). All of it runs in the process that writes:
+  # for a span the caller of Cupel.Writer.enqueue/2, so the single writer never pays for it
+  # and its mailbox never holds an unbounded field (hardening #11 item 9); examples
+  # (Cupel.Datasets) and results (Cupel.Evals) before their insert (gap analysis G2, G3).
   #
   # The bound replaces a value larger than max_field_bytes with a marker holding its size and
-  # a head, so one huge prompt never fills the buffer or a row. A non-binary's size is that of
-  # its inspect/2 text. Its head is the start of its JSON only when it is plain JSON
+  # a head, so one huge prompt never fills the buffer or a row. A non-binary's size is its
+  # :erlang.external_size/1, which counts a binary by its length and walks the term once
+  # without printing it. Its head is the start of its JSON only when it is plain JSON
   # (plain_json?/1); any other value (a struct, a tuple), which a redactor may have passed
   # through unchanged and which the store would refuse whole, gets no head, so the marker
   # never carries its content to storage. Text that must stay text (a span's or a result's
-  # error) is cut to its first max_field_bytes bytes instead, with a note of its size.
+  # error) is cut to its first max_field_bytes bytes instead, with a note of its size, and
+  # name, model and provider, which a model can choose (a tool span's name), to 1 KB.
+  # scope is not cut: two long scopes cut to one prefix would merge two tenants, so
+  # Cupel.Span.to_row/1 refuses one over 1 KB instead.
 
   alias Cupel.Config
   alias Cupel.Redactor
 
   @content_fields [:input, :output, :attributes]
+  @label_fields [:name, :model, :provider]
+  @max_label_bytes 1_024
 
   @doc """
   Runs `config.redactors` over `span`, then bounds every field (`bound/2`). Returns
@@ -62,13 +69,24 @@ defmodule Cupel.Redactor.Pipeline do
     )
   end
 
-  @doc "Bounds `:input`, `:output` and `:attributes` (`value/2`) and `:error` (`text/2`)."
+  @doc """
+  Bounds `:input`, `:output` and `:attributes` (`value/2`) and `:error` (`text/2`) to `max`
+  bytes, and `:name`, `:model` and `:provider` to 1 KB (`text/2`).
+  """
   @spec bound(map(), pos_integer()) :: map()
   def bound(span, max) do
     span =
       Enum.reduce(@content_fields, span, fn key, acc ->
         case acc do
           %{^key => value} when not is_nil(value) -> %{acc | key => value(value, max)}
+          _ -> acc
+        end
+      end)
+
+    span =
+      Enum.reduce(@label_fields, span, fn key, acc ->
+        case acc do
+          %{^key => value} when is_binary(value) -> %{acc | key => text(value, @max_label_bytes)}
           _ -> acc
         end
       end)
@@ -86,7 +104,7 @@ defmodule Cupel.Redactor.Pipeline do
   end
 
   def value(value, max) do
-    bytes = byte_size(inspect(value, limit: :infinity, printable_limit: :infinity))
+    bytes = :erlang.external_size(value)
 
     cond do
       bytes <= max -> value

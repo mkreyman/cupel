@@ -141,6 +141,19 @@ root span is the one with no parent.
 - **Retry.** Span inserts are `ON CONFLICT DO NOTHING` on `(trace_id, span_id)`. An eval
   result is unique on `(experiment_id, example_id)`, so re-running an interrupted
   experiment fills in only the missing examples. The pruner's delete is idempotent.
+- **Memory.** The calling process redacts each span and bounds its fields
+  (`max_field_bytes`, default 64 KiB; name, model and provider 1 KiB), then drops it when
+  it is still over `max_span_bytes` (default 1 MiB). The writer's buffer holds at most
+  `writer_buffer_size` spans and `max_writer_bytes` bytes (default 32 MiB), and the spans
+  sent to it but not yet taken in are bounded by the same byte count, all measured with
+  `:erlang.external_size/1` so large prompts held off-heap count. An instance therefore
+  holds about twice `max_writer_bytes` at worst during an outage: size it to a few percent
+  of the node's memory (64 MiB on a 512 MB machine at the default).
+- **Poison rows.** A span the database refuses (an index row too large, jsonb too deep, a
+  value out of range) is refused by `Cupel.Span.to_row/1` before the insert; one that
+  still reaches Postgres and fails with a data error is written again row by row, and the
+  refused rows are counted `invalid` in `[:cupel, :writer, :flush]`. No row is retried
+  forever.
 - **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
   buffer, which is bounded. Dashboard queries are paginated and indexed on
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
@@ -177,7 +190,8 @@ epic, written after release 2, not part of this repository.
 
 - Name: Cupel (free on Hex on 2026-11-12). License: Apache-2.0.
 - Repository private until the owner chooses to publish it and the Hex package.
-- Writer: batch 100 spans or 1 s; buffer bound 10,000 spans; insert timeout 15 s.
+- Writer: batch 100 spans or 1 s; buffer bound 10,000 spans and 32 MiB; one span at most
+  1 MiB; insert timeout 15 s.
 - Retention: 30 days; pruner every hour, 5,000 rows per delete.
 - Dashboard page size 50.
 - Eval concurrency 4; per-example timeout 60 s.
