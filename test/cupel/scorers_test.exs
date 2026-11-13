@@ -59,7 +59,7 @@ defmodule Cupel.ScorersTest do
   # TC-1.14.4
   describe "Cupel.Evals.score_example/3" do
     test "stores a number, a boolean as 1.0/0.0, an error and a raise" do
-      scores = Evals.score_example(example(%{}), "out", [Half, Bool, Err, Boom])
+      {:ok, scores} = Evals.score_example(example(%{}), "out", [Half, Bool, Err, Boom])
 
       assert scores["half"] == %{"score" => 0.5, "details" => %{"r" => 1}}
       assert scores["bool"] == %{"score" => 0.0, "details" => %{}}
@@ -70,7 +70,7 @@ defmodule Cupel.ScorersTest do
     end
 
     test "true is 1.0, an integer becomes a float, and a bad reply is an error" do
-      scores =
+      {:ok, scores} =
         Evals.score_example(example(%{}), "out", [
           {Odd, name: "t", reply: {:ok, true, %{}}},
           {Odd, name: "i", reply: {:ok, 1, %{}}},
@@ -87,7 +87,7 @@ defmodule Cupel.ScorersTest do
     end
 
     test "an exit or a throw in a scorer is an error too" do
-      scores =
+      {:ok, scores} =
         Evals.score_example(example(%{}), "out", [
           {Odd, name: "exit", reply: fn -> exit(:gone) end},
           {Odd, name: "throw", reply: fn -> throw(:thrown) end}
@@ -95,6 +95,24 @@ defmodule Cupel.ScorersTest do
 
       assert scores["exit"] == %{"error" => ":gone"}
       assert scores["throw"] == %{"error" => ":thrown"}
+    end
+
+    test "refuses two scorers of one name instead of letting the last one win" do
+      for scorers <- [
+            [Half, Half],
+            [{Half, name: "x"}, {Bool, name: "x"}],
+            [ExactMatch, {Half, name: "exact_match"}]
+          ] do
+        assert Evals.score_example(example(%{}), "out", scorers) ==
+                 {:error, {:invalid_option, :scorers}}
+      end
+    end
+
+    test "refuses an entry that is not a scorer instead of raising" do
+      for scorers <- [["x"], [NotLoaded.Anywhere], :nope, [{Half, :x}]] do
+        assert Evals.score_example(example(%{}), "out", scorers) ==
+                 {:error, {:invalid_option, :scorers}}
+      end
     end
   end
 
