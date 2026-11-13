@@ -515,6 +515,70 @@ defmodule Cupel.StoreTest do
     end
   end
 
+  # Hardening #11 item 6: Cupel's own queries are not logged with their parameters (span
+  # content) and are tagged for the host's Ecto telemetry handlers.
+  describe "repo options" do
+    defmodule OptsRepo do
+      @moduledoc false
+      # Cupel.Test.Repo, sending each call's options to the calling test.
+      alias Cupel.Test.Repo
+
+      @spec all(Ecto.Queryable.t(), keyword()) :: [term()]
+      def all(query, opts),
+        do: tap(Repo.all(query, opts), fn _ -> send(self(), {:opts, opts}) end)
+
+      @spec one(Ecto.Queryable.t(), keyword()) :: term()
+      def one(query, opts),
+        do: tap(Repo.one(query, opts), fn _ -> send(self(), {:opts, opts}) end)
+
+      @spec insert_all(module(), [map()], keyword()) :: {non_neg_integer(), nil | [term()]}
+      def insert_all(schema, rows, opts) do
+        send(self(), {:opts, opts})
+        Repo.insert_all(schema, rows, opts)
+      end
+    end
+
+    test "every call passes log: false and telemetry_options: [cupel: true]" do
+      cfg = config(repo: OptsRepo)
+      [root | _] = spans = trace(spans: 2, kind: :llm)
+
+      calls = [
+        fn -> Store.insert_all(spans, config: cfg) end,
+        fn -> Store.list_traces(config: cfg) end,
+        fn -> Store.count_traces(config: cfg) end,
+        fn -> Store.get_trace(root.trace_id, config: cfg) end,
+        fn -> Store.trace_totals([root.trace_id], config: cfg) end,
+        fn -> Store.usage(config: cfg) end
+      ]
+
+      for call <- calls do
+        assert {:ok, _} = call.()
+        assert_received {:opts, opts}
+        assert opts[:log] == false
+        assert opts[:telemetry_options] == [cupel: true]
+      end
+    end
+
+    test "the host's Ecto telemetry sees the tag on Cupel's queries" do
+      test = self()
+      id = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        id,
+        [:cupel, :test, :repo, :query],
+        fn _event, _measurements, metadata, _ ->
+          if self() == test, do: send(test, {:query_options, metadata.options})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      assert {:ok, _} = Store.insert_all([span(%{})], config: config([]))
+      assert_received {:query_options, [cupel: true]}
+    end
+  end
+
   # G9: Store.usage joins each LLM span to its trace root only when the root's scope is
   # needed (group_by :scope, or a scopes list); grouping by model or name under :all reads
   # the spans alone.

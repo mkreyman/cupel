@@ -14,7 +14,12 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
   end
 
   defp export_one(record, init \\ %{}) do
-    {:ok, state} = Exporter.init(Map.put_new(init, :sink, capture_sink()))
+    {:ok, state} =
+      init
+      |> Map.put_new(:sink, capture_sink())
+      |> Map.put_new(:keep_all, true)
+      |> Exporter.init()
+
     assert Exporter.export(:traces, table([record]), @resource, state) == :ok
     assert_received {:span, span}
     span
@@ -53,7 +58,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       {:ok, s3} = Exporter.init(%{instance: inst})
       s3.sink.(Cupel.Fixtures.span(%{input: "SSN 123-45-6789"}))
 
-      assert {:messages, [{:"$gen_cast", {:span, %{trace_id: _, input: input}}}]} =
+      assert {:messages, [{:"$gen_cast", {:span, %{trace_id: _, input: input}, _size}}]} =
                Process.info(writer, :messages)
 
       assert input == "SSN [REDACTED]"
@@ -122,17 +127,22 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert_received {:dropped, :overloaded}
     end
 
-    # G12: the default sink passes the instance's max_writer_bytes as well, as Cupel's own
-    # enqueue path does, so the writer's memory bound is the instance's, not 256 MiB.
-    test "the default sink bounds the writer's memory by the instance's max_writer_bytes" do
+    # G12: the default sink bounds the writer by the instance's max_writer_bytes, as Cupel's
+    # own enqueue path does, not by a default.
+    test "the default sink bounds the writer's bytes by the instance's max_writer_bytes" do
       inst = Cupel.DataCase.unique_name()
 
-      # One byte: any running writer is over it, so the first span drops.
+      # Two spans fit in the suspended writer's mailbox, a third does not.
+      span = Cupel.Fixtures.span(%{input: String.duplicate("x", 500)})
+      bound = div(:erlang.external_size(span) * 5, 2)
+
       capture_log(fn ->
-        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: 1})
+        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: bound})
       end)
 
-      Cupel.Fixtures.await_work_tree(inst)
+      writer = Cupel.Fixtures.await_work_tree(inst)
+      :ok = :sys.suspend(writer)
+      on_exit(fn -> if Process.alive?(writer), do: :sys.resume(writer) end)
       ref = make_ref()
       test_pid = self()
 
@@ -148,7 +158,10 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
 
       {:ok, state} = Exporter.init(%{instance: inst})
-      state.sink.(Cupel.Fixtures.span(%{}))
+      state.sink.(span)
+      state.sink.(%{span | span_id: "b"})
+      refute_received {:dropped, _}
+      state.sink.(%{span | span_id: "c"})
 
       assert_received {:dropped, :overloaded}
     end
@@ -173,7 +186,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       continued =
         record(name: "continued", parent_span_id: remote_parent, parent_span_is_remote: true)
 
-      {:ok, state} = Exporter.init(%{sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{sink: capture_sink(), keep_all: true})
 
       assert Exporter.export(:traces, table([parent, child, error, continued]), @resource, state) ==
                :ok
@@ -214,7 +227,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
     test "export/3, the call the SDK's span processors make, exports traces" do
       # opentelemetry 1.7.0 otel_exporter_traces:export/3 calls Module:export(Tab, Resource,
       # Config); with only export/4 the batch processor fails with undefined function.
-      {:ok, state} = Exporter.init(%{sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{sink: capture_sink(), keep_all: true})
       assert Exporter.export(table([record(name: "via-sdk")]), @resource, state) == :ok
       assert_received {:span, %{name: "via-sdk"}}
 
@@ -228,7 +241,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
     end
 
     test "logs and metrics are ignored" do
-      {:ok, state} = Exporter.init(%{sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{sink: capture_sink(), keep_all: true})
       tab = table([record(name: "x")])
 
       assert Exporter.export(:logs, tab, @resource, state) == :ok
@@ -637,7 +650,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
         record(name: "none")
       ]
 
-      {:ok, state} = Exporter.init(%{sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{sink: capture_sink(), keep_all: true})
       assert Exporter.export(:traces, table(records), @resource, state) == :ok
 
       spans = Map.new(for(_ <- 1..4, do: assert_received_span()), &{&1.name, &1})
@@ -684,7 +697,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
     test "a bad record is skipped and the rest of the batch is sent", %{inst: inst} do
       good = record(name: "good")
       bad = record(name: "bad", attributes: %{"gen_ai.usage.input_tokens" => "many"})
-      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink(), keep_all: true})
 
       # capture_log sees every process's lines, and other async tests log too (the
       # no-redactor warning), so only lines carrying this process's pid count.
@@ -718,7 +731,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
         span -> send(test_pid, {:span, span})
       end
 
-      {:ok, state} = Exporter.init(%{instance: inst, sink: sink})
+      {:ok, state} = Exporter.init(%{instance: inst, sink: sink, keep_all: true})
       records = [record(name: "good"), record(name: "other")]
 
       assert Exporter.export(:traces, table(records), @resource, state) == :ok
@@ -729,14 +742,14 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
 
     test "a sink that exits or throws is caught the same way", %{inst: inst} do
       for {sink, kind} <- [{fn _ -> exit(:gone) end, :exit}, {fn _ -> throw(:nope) end, :throw}] do
-        {:ok, state} = Exporter.init(%{instance: inst, sink: sink})
+        {:ok, state} = Exporter.init(%{instance: inst, sink: sink, keep_all: true})
         assert Exporter.export(:traces, table([record(name: "x")]), @resource, state) == :ok
         assert_received {:internal_error, _, %{kind: ^kind, span_name: "x"}}
       end
     end
 
     test "an unreadable table ends the batch with one event", %{inst: inst} do
-      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink(), keep_all: true})
       tab = table([record(name: "x")])
       :ets.delete(tab)
 
@@ -746,7 +759,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
     end
 
     test "a record that is not a span is skipped with span_name nil", %{inst: inst} do
-      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink()})
+      {:ok, state} = Exporter.init(%{instance: inst, sink: capture_sink(), keep_all: true})
       tab = :ets.new(:junk, [:set, :public])
       :ets.insert(tab, {:not_a_span, 1})
 
@@ -758,6 +771,147 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
   defp assert_received_span do
     assert_received {:span, span}
     span
+  end
+
+  defp exported_names(records, init) do
+    {:ok, state} = Exporter.init(Map.put(init, :sink, capture_sink()))
+    assert Exporter.export(:traces, table(records), @resource, state) == :ok
+    received_names([])
+  end
+
+  defp received_names(acc) do
+    receive do
+      {:span, %{name: name}} -> received_names([name | acc])
+    after
+      0 -> Enum.sort(acc)
+    end
+  end
+
+  # Hardening #11 item 10: a host's HTTP and SQL spans are not LLM spans and are not stored.
+  describe "which records are stored" do
+    setup do
+      root = record(name: "GET /chat", trace_id: 7, attributes: %{"http.method" => "GET"})
+
+      sql =
+        record(
+          name: "my_app.repo.query:orders",
+          trace_id: 7,
+          parent_span_id: span_id(root),
+          attributes: %{"db.statement" => "SELECT 1", "db.sql.table" => "orders"}
+        )
+
+      agent =
+        record(
+          name: "agent",
+          trace_id: 7,
+          parent_span_id: span_id(root),
+          attributes: %{"openinference.span.kind" => "AGENT"}
+        )
+
+      chat =
+        record(
+          name: "chat",
+          trace_id: 7,
+          parent_span_id: span_id(agent),
+          attributes: %{"gen_ai.operation.name" => "chat", "gen_ai.request.model" => "m"}
+        )
+
+      other_root = record(name: "GET /health", attributes: %{"http.method" => "GET"})
+
+      other_sql =
+        record(
+          name: "my_app.repo.query:users",
+          parent_span_id: span_id(other_root),
+          attributes: %{"db.sql.table" => "users"}
+        )
+
+      own =
+        record(
+          name: "my_app.repo.query:cupel_spans",
+          attributes: %{"db.sql.table" => "cupel_spans", "db.statement" => "INSERT"}
+        )
+
+      %{records: [root, sql, agent, chat, other_root, other_sql, own]}
+    end
+
+    test "by default, records with a GenAI or OpenInference attribute and their ancestors",
+         %{records: records} do
+      assert exported_names(records, %{}) == ["GET /chat", "agent", "chat"]
+    end
+
+    test "with keep_all: true, every record but Cupel's own queries", %{records: records} do
+      assert exported_names(records, %{keep_all: true}) ==
+               Enum.sort([
+                 "GET /chat",
+                 "my_app.repo.query:orders",
+                 "agent",
+                 "chat",
+                 "GET /health",
+                 "my_app.repo.query:users"
+               ])
+    end
+
+    test "a GenAI span whose parent is in a later batch is stored without it" do
+      chat =
+        record(
+          name: "chat",
+          parent_span_id: 0xDEAD,
+          attributes: %{"gen_ai.system" => "openai"}
+        )
+
+      assert exported_names([chat], %{}) == ["chat"]
+    end
+
+    test "an ancestor chain is followed through records that are not LLM spans" do
+      root = record(name: "root", trace_id: 9)
+      mid = record(name: "mid", trace_id: 9, parent_span_id: span_id(root))
+
+      leaf =
+        record(
+          name: "leaf",
+          trace_id: 9,
+          parent_span_id: span_id(mid),
+          attributes: %{"gen_ai.usage.input_tokens" => 3}
+        )
+
+      lone = record(name: "lone", trace_id: 9, parent_span_id: span_id(root))
+      assert exported_names([root, mid, leaf, lone], %{}) == ["leaf", "mid", "root"]
+    end
+
+    # Hardening #11 item 13, reproduced: the trace id is the caller's. Documented in the
+    # moduledoc ("Trace ids come from the caller"); not rewritten, since the request's
+    # child spans carry it too and may arrive in later batches.
+    test "two requests continuing one remote trace id are stored as roots of one trace" do
+      forged = 0xF00D
+
+      records =
+        for {tenant, parent} <- [{"a", 0x1}, {"b", 0x2}] do
+          record(
+            name: "chat-#{tenant}",
+            trace_id: forged,
+            parent_span_id: parent,
+            parent_span_is_remote: true,
+            attributes: %{"gen_ai.system" => "openai", "cupel.scope" => tenant}
+          )
+        end
+
+      {:ok, state} = Exporter.init(%{sink: capture_sink()})
+      assert Exporter.export(:traces, table(records), @resource, state) == :ok
+      spans = [assert_received_span(), assert_received_span()]
+
+      assert Enum.map(spans, & &1.trace_id) |> Enum.uniq() ==
+               ["0000000000000000000000000000f00d"]
+
+      assert Enum.all?(spans, &is_nil(&1.parent_span_id))
+
+      assert spans |> Enum.map(& &1.attributes["cupel.remote_parent_span_id"]) |> Enum.sort() ==
+               ["0000000000000001", "0000000000000002"]
+    end
+
+    test "init/1 refuses a keep_all that is not a boolean by keeping the default" do
+      {:ok, state} = Exporter.init(%{keep_all: "yes"})
+      assert state.keep_all == false
+    end
   end
 
   defp span_id(record), do: span(record, :span_id)

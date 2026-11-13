@@ -217,6 +217,26 @@ defmodule Cupel do
 
   def record_llm_call(_fields), do: {:error, {:missing, :model}}
 
+  @doc """
+  Writes the spans the writer of `instance` (default `Cupel`) still buffers, and returns
+  `:ok` when its buffer is empty, or when an insert failed (the batch stays buffered and is
+  retried with backoff). Call it before a script, a release task or a short-lived machine
+  exits, which would otherwise lose up to one flush interval of spans.
+
+  Returns `{:error, :not_running}` when the instance's writer is not running, and
+  `{:error, :timeout}` when `timeout` (milliseconds or `:infinity`, default 5,000) passes
+  first; each insert is bounded by `writer_insert_timeout_ms` either way.
+
+      Cupel.flush()
+      Cupel.flush(MyApp.Cupel, 30_000)
+  """
+  @spec flush(atom(), timeout()) :: :ok | {:error, :not_running | :timeout}
+  def flush(instance \\ __MODULE__, timeout \\ 5_000)
+      when is_atom(instance) and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    Cupel.Writer.flush(Module.concat(instance, "Writer"), timeout)
+  end
+
   defp send_llm_call(fields) do
     case Context.current() do
       # Inside a span refused for its scope: the refusal was already reported.
@@ -495,27 +515,11 @@ defmodule Cupel do
     :ok
   end
 
-  # The writer of the span's instance, its mailbox bounded by that instance's buffer size.
-  # enqueue/2 runs the instance's redactors here, in the caller's process.
+  # The writer of the span's instance. enqueue/2 reads the instance's configuration and runs
+  # its redactors and bounds here, in the caller's process.
   defp default_sink(instance) do
     fn span ->
-      bound =
-        case Config.fetch(instance) do
-          {:ok, config} ->
-            [
-              config: config,
-              max_queue: config.writer_buffer_size,
-              max_writer_bytes: config.max_writer_bytes
-            ]
-
-          :error ->
-            []
-        end
-
-      Cupel.Writer.enqueue(
-        span,
-        [instance: instance, server: Module.concat(instance, "Writer")] ++ bound
-      )
+      Cupel.Writer.enqueue(span, instance: instance, server: Module.concat(instance, "Writer"))
     end
   end
 

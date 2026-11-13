@@ -354,8 +354,9 @@ defmodule Cupel.CrashIsolationTest do
     end
   end
 
-  # TC-1.18.6
-  test "enqueue refuses an oversized span and a writer over its memory bound" do
+  # TC-1.18.6. The gate counts the bytes sent to the writer and not yet taken in, by
+  # :erlang.external_size/1 (hardening #11 item 9).
+  test "enqueue refuses an oversized span and a writer over its byte bound" do
     {name, writer} = start_writer(max_field_bytes: 10_000_000)
     pid = Process.whereis(writer)
 
@@ -364,24 +365,24 @@ defmodule Cupel.CrashIsolationTest do
     assert enqueue(big, server: writer, instance: name, max_span_bytes: 1_048_576) == :ok
     assert_receive {:event, _, %{count: 1}, %{reason: :too_large}}
     assert {:message_queue_len, 0} = Process.info(pid, :message_queue_len)
-    :ok = :sys.resume(pid)
 
-    # About 100 KB each on the writer's heap (a list, not an off-heap binary).
+    # About 100 KB each in the suspended writer's mailbox.
     for _ <- 1..3 do
-      assert enqueue(span(%{input: Enum.to_list(1..6_400)}),
+      assert enqueue(span(%{input: Enum.to_list(1_000..21_000)}),
                server: writer,
                instance: name
              ) ==
                :ok
     end
 
-    assert %{buffered: 3} = Writer.stats(writer)
     refute_received {:event, _, _, %{reason: :overloaded}}
 
     assert enqueue(span(%{}), server: writer, instance: name, max_writer_bytes: 200_000) ==
              :ok
 
     assert_receive {:event, _, %{count: 1}, %{reason: :overloaded}}
+    :ok = :sys.resume(pid)
+    assert %{buffered: 3} = Writer.stats(writer)
   end
 
   # Design principle 6: large string inputs are off-heap refc binaries, which
@@ -413,7 +414,8 @@ defmodule Cupel.CrashIsolationTest do
     assert %{buffered: 3} = Writer.stats(writer)
     refute_received {:event, _, _, %{reason: :buffer_full}}
 
-    # One span past the whole bound is dropped too, with everything older than it.
+    # One span past the whole bound could never fit: the caller drops it as too large, and
+    # the buffer keeps what it holds.
     enqueue(
       span(%{name: "huge", input: String.duplicate("y", 1_100_000)}),
       server: writer,
@@ -421,8 +423,9 @@ defmodule Cupel.CrashIsolationTest do
       max_span_bytes: 2_000_000
     )
 
-    assert %{buffered: 0} = Writer.stats(writer)
-    assert_receive {:event, _, %{count: 4}, %{reason: :buffer_full}}
+    assert_receive {:event, _, %{count: 1}, %{reason: :too_large}}
+    assert %{buffered: 3} = Writer.stats(writer)
+    refute_received {:event, _, _, %{reason: :buffer_full}}
   end
 
   # TC-1.18.7
@@ -441,11 +444,9 @@ defmodule Cupel.CrashIsolationTest do
     assert Writer.flush(writer) == :ok
     assert_receive {:inserted, [stored_a, stored_b]}
 
-    redacted = inspect(%{"notes" => notes}, limit: :infinity, printable_limit: :infinity)
-
     assert %{"cupel.truncated" => true, "bytes" => bytes, "head" => head_a} = stored_a.input
     # Measured on the redacted value: the ssn was gone before the size was taken.
-    assert bytes == byte_size(redacted)
+    assert bytes == :erlang.external_size(%{"notes" => notes})
     refute head_a =~ "123-45-6789"
     assert byte_size(head_a) == 1_024
 
@@ -479,7 +480,7 @@ defmodule Cupel.CrashIsolationTest do
 
     assert stored.input == %{
              "cupel.truncated" => true,
-             "bytes" => byte_size(inspect(messages, limit: :infinity, printable_limit: :infinity))
+             "bytes" => :erlang.external_size(messages)
            }
 
     {_name, hashed} =

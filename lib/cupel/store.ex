@@ -44,9 +44,12 @@ defmodule Cupel.Store do
   @doc """
   Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
   each idempotent, so a retry after a partial success writes only what is missing. Spans
-  `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. Options: `:config`
-  (default: the instance started as `Cupel`, else `{:error, :not_started}`), `:timeout`
-  per chunk (default 15,000 ms).
+  `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. A chunk the database
+  refuses with a data error (SQLSTATE class 22, 23 or 54) or that cannot be encoded is
+  written again one row at a time, and the rows refused alone are counted as `invalid` too,
+  so no row can make the writer retry a batch forever. Options: `:config` (default: the
+  instance started as `Cupel`, else `{:error, :not_started}`), `:timeout` per chunk
+  (default 15,000 ms).
   """
   @spec insert_all([map()], keyword()) ::
           {:ok, %{inserted: non_neg_integer(), invalid: non_neg_integer()}} | error()
@@ -60,7 +63,8 @@ defmodule Cupel.Store do
           [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
 
       wrap(fn ->
-        {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
+        {inserted, refused} = insert_chunks(rows, config.repo, repo_opts)
+        {:ok, %{inserted: inserted, invalid: invalid + refused}}
       end)
     else
       [] -> {:ok, %{inserted: 0, invalid: invalid}}
@@ -71,11 +75,47 @@ defmodule Cupel.Store do
   defp insert_chunks(rows, repo, repo_opts) do
     rows
     |> Enum.chunk_every(@chunk_size)
-    |> Enum.reduce(0, fn chunk, acc ->
-      {count, _} = repo.insert_all(Span, chunk, repo_opts)
-      acc + count
+    |> Enum.reduce({0, 0}, fn chunk, {inserted, refused} ->
+      {chunk_inserted, chunk_refused} = insert_chunk(chunk, repo, repo_opts)
+      {inserted + chunk_inserted, refused + chunk_refused}
     end)
   end
+
+  # Any other failure propagates to wrap/1, and the writer retries the whole batch: rows a
+  # row-by-row pass already wrote are skipped then by ON CONFLICT DO NOTHING.
+  defp insert_chunk(chunk, repo, repo_opts) do
+    {count, _} = repo.insert_all(Span, chunk, repo_opts)
+    {count, 0}
+  rescue
+    e ->
+      if data_error?(e), do: insert_rows(chunk, repo, repo_opts), else: reraise(e, __STACKTRACE__)
+  end
+
+  defp insert_rows(chunk, repo, repo_opts) do
+    Enum.reduce(chunk, {0, 0}, fn row, {inserted, refused} ->
+      case insert_row(row, repo, repo_opts) do
+        {:ok, count} -> {inserted + count, refused}
+        :refused -> {inserted, refused + 1}
+      end
+    end)
+  end
+
+  defp insert_row(row, repo, repo_opts) do
+    {count, _} = repo.insert_all(Span, [row], repo_opts)
+    {:ok, count}
+  rescue
+    e -> if data_error?(e), do: :refused, else: reraise(e, __STACKTRACE__)
+  end
+
+  # A refusal that depends on the rows, not on the database's health: data exceptions
+  # (class 22), integrity violations (23), program limits such as an index row or jsonb
+  # depth past its limit (54), and a value the driver cannot encode.
+  defp data_error?(%Postgrex.Error{postgres: %{pg_code: <<class::binary-size(2), _::binary>>}}),
+    do: class in ["22", "23", "54"]
+
+  defp data_error?(%DBConnection.EncodeError{}), do: true
+  defp data_error?(%Jason.EncodeError{}), do: true
+  defp data_error?(_), do: false
 
   @doc """
   Lists root spans (one per trace), newest first (`started_at` then `id`, descending).
@@ -488,7 +528,10 @@ defmodule Cupel.Store do
 
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
-  # :raise), with the instance's prefix.
+  # :raise), with the instance's prefix. Cupel's queries are not logged (an insert's
+  # parameters are span content) and carry telemetry_options: [cupel: true], so a host's
+  # Ecto telemetry handler (opentelemetry_ecto among them) can tell them from its own
+  # (hardening #11 item 6).
   @store_opts [
     :config,
     :scopes,
@@ -509,6 +552,8 @@ defmodule Cupel.Store do
     |> Keyword.drop(@store_opts)
     |> Keyword.put(:prefix, config.prefix)
     |> Keyword.put_new(:timeout, default_timeout)
+    |> Keyword.put_new(:log, false)
+    |> Keyword.put_new(:telemetry_options, cupel: true)
   end
 
   defp to_rows(spans) do

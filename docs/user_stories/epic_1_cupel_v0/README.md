@@ -233,7 +233,7 @@ and a review finding against one is fixed in the story that broke it.
    database or restart, goes through `Cupel.Backoff` with jitter, so nodes never retry in
    lock step. No public function raises
    because of Cupel's own code (only the host's own exception leaves `trace/3` and
-   `span/3`). Span size, the writer's mailbox and memory, and each stored field are bounded, so it
+   `span/3`). Span size, the writer's mailbox (messages and bytes) and buffer, and each stored field are bounded, so it
    cannot exhaust the host's memory; truncation runs after redaction, never before. Inside, a crashed writer, pruner or eval task is simply restarted
    or recorded as an error. US-1.18 owns this; every other story keeps to it.
 7. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are
