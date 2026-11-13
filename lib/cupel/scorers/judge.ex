@@ -29,6 +29,7 @@ defmodule Cupel.Scorers.Judge do
 
   @behaviour Cupel.Scorer
 
+  alias Cupel.ErrorText
   alias Cupel.Example
 
   @format ~s(Answer with one JSON object and nothing else: {"score": <a number from 0 to 1>, "reason": "<one sentence>"})
@@ -136,9 +137,9 @@ defmodule Cupel.Scorers.Judge do
   defp guarded(judge_fn, prompt) do
     {:returned, judge_fn.(prompt)}
   rescue
-    e -> {:raised, Exception.message(e)}
+    e -> {:raised, ErrorText.message(:error, e, __STACKTRACE__)}
   catch
-    kind, reason -> {:raised, Exception.format_banner(kind, reason)}
+    kind, reason -> {:raised, ErrorText.banner(kind, reason, __STACKTRACE__)}
   end
 
   ## Parsing

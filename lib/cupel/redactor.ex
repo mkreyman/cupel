@@ -24,9 +24,9 @@ defmodule Cupel.Redactor do
 
   | redactor | `:input`, `:output` | `:attributes` | `:error` |
   | --- | --- | --- | --- |
-  | `Cupel.Redactor.DropKeys` | removes entries by key, any depth | the same | untouched (a string has no keys) |
+  | `Cupel.Redactor.DropKeys` | removes entries by key, any depth, also inside strings that hold a JSON object or array | the same | untouched (a string has no keys) |
   | `Cupel.Redactor.Mask` | replaces matches in every string, any depth | the same | the same |
-  | `Cupel.Redactor.HashContent` | hashes every string (a message's role and a part's type stay) | hashes every string except under its allowlist of call-identifying keys | hashed |
+  | `Cupel.Redactor.HashContent` | hashes every string, map keys included (a message's own keys, a known role and a part's type name stay); numbers and dates on request | hashes every string except under its allowlist of call-identifying keys | hashed |
 
   None of them touches `:name`, `:model`, `:provider`, `:scope`, the ids, kind, status,
   times, token counts or cost.
@@ -53,6 +53,10 @@ defmodule Cupel.Redactor do
   A redactor that raises, throws, exits or returns something other than a map fails the
   span: Cupel drops it rather than store it unredacted. On an example it fails the
   `add_example/3` call, and on a result it stores the result as an error with no output.
+
+  A redactor runs in the process that records the span (the host's request), with no time
+  limit, so it must bound its own work: a slow one delays that request, and one that never
+  returns blocks it.
 
   With no redactor configured, Cupel logs once at start, at warning level:
   "No redactor is configured. Message content is stored as sent."

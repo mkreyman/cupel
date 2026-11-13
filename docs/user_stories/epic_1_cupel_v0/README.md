@@ -182,7 +182,7 @@ Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while t
    columns, with the difference.
 8. **Warnings they can act on.** "No redactor is configured. Message content is stored as
    sent." (boot log and a banner on the trace list, 1.4 and 1.11) tells them to set
-   `:redactors`. "No price for model X: cost is blank." tells them to add it to `:prices`.
+   `:redactors`. `No price for model "X": cost is blank.` tells them to add it to `:prices`.
 9. **Phone width.** At 390 px the trace list and detail are readable (one column, span tree
    collapses to a list); comparing experiments is desktop only and says so.
 

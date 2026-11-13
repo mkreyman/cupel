@@ -59,6 +59,38 @@ defmodule Cupel.PhiRedactionTest do
     Repo.get_by!(Cupel.Span, trace_id: trace_id, name: name)
   end
 
+  # Hardening #11 item 2: with DropKeys as the only redactor, the error text and stack
+  # trace of a failed call carry no argument or matched value.
+  test "a failed trace stores the error's shape and arity, never the values" do
+    {inst, writer} = start_instance(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+    ssn = Enum.random([@ssn])
+
+    assert_raise FunctionClauseError, fn ->
+      Cupel.trace("lookup", [instance: inst], fn -> Lookup.by_ssn(ssn) end)
+    end
+
+    assert_raise MatchError, fn ->
+      Cupel.trace("match", [instance: inst], fn ->
+        {:ok, _} = Enum.random([{:error, %{"ssn" => ssn}}])
+      end)
+    end
+
+    assert Writer.flush(writer) == :ok
+
+    %{rows: rows} =
+      Repo.query!(
+        "SELECT row_to_json(s)::text FROM cupel_spans s WHERE name IN ('lookup', 'match')"
+      )
+
+    assert length(rows) == 2
+    for [row] <- rows, do: refute(row =~ @ssn)
+
+    lookup = Repo.get_by!(Cupel.Span, name: "lookup")
+    assert lookup.attributes["exception.stacktrace"] =~ "Lookup.by_ssn/1"
+    match = Repo.get_by!(Cupel.Span, name: "match")
+    assert match.error =~ "** (MatchError) no match of right hand side value: {:error, %{"
+  end
+
   describe "G1: HashContent covers error and attributes, end to end" do
     test "a raised error, its stacktrace, annotate keys and record_llm_call keys" do
       {inst, writer} = start_instance(redactors: [{HashContent, salt: "s"}])
@@ -101,7 +133,8 @@ defmodule Cupel.PhiRedactionTest do
 
       llm = stored_span(trace_id, "llm")
       assert llm.error =~ ~r/^sha256:/
-      assert llm.attributes["chart"]["ssn"] =~ ~r/^sha256:/
+      # Hardening #11 item 4: the key of a map that is not a message is hashed too.
+      assert [{"sha256:" <> _, "sha256:" <> _}] = Map.to_list(llm.attributes["chart"])
       assert llm.attributes["gen_ai.response.id"] == "resp_1"
       assert llm.model == "m"
     end
@@ -147,6 +180,22 @@ defmodule Cupel.PhiRedactionTest do
       assert {:messages, []} = Process.info(pid, :messages)
       :ok = :sys.resume(pid)
       assert %{buffered: 0} = Writer.stats(writer)
+    end
+
+    # Hardening #11 item 1: the issue's probe, end to end.
+    test "a Mask pattern that hits PCRE's match limit drops the span, nothing is stored" do
+      catastrophic = ~r/\d{3}-\d{2}-\d{4}|(a|aa)+b/
+      hostile = String.duplicate("a", 40) <> "! patient ssn #{@ssn}"
+      {inst, writer} = start_instance(redactors: [{Mask, patterns: [catastrophic]}])
+      forward([[:cupel, :writer, :dropped]], inst)
+
+      assert Cupel.trace("t", [instance: inst, input: hostile], fn -> :ok end) == :ok
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :redactor_error, writer: ^writer}}
+
+      assert Writer.flush(writer) == :ok
+      assert Repo.aggregate(Cupel.Span, :count) == 0
     end
 
     test "the writer's status shows counts, never the buffered spans or the last message" do
@@ -331,8 +380,70 @@ defmodule Cupel.PhiRedactionTest do
       assert ok.scores["reason"]["score"] == 0.5
       assert ok.scores["boom"]["error"] =~ "[REDACTED]"
 
+      # A non-string reason is stored as its shape before any redactor sees it (#11 item 2).
       [err] = Repo.all(from_results(x.id, :error))
-      assert err.error =~ "[REDACTED]"
+      assert err.error == "{:lookup_failed, <binary>}"
+    end
+
+    # Hardening #11 item 2, eval class: with DropKeys only, a task's or a scorer's failure
+    # is stored as the shape of the value, never the value.
+    test "eval error text shows shapes, never the values a task or scorer handled" do
+      plain = config([])
+      {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
+
+      for q <- ["raise", "error", "other", "throw", "exit", "not_json"] do
+        {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => q}}, config: plain)
+      end
+
+      cfg = config(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+      record = Enum.random([%{"ssn" => @ssn}])
+
+      task = fn
+        %{"q" => "raise"} -> {:ok, _} = Enum.random([{:error, record}])
+        %{"q" => "error"} -> {:error, {:lookup_failed, @ssn}}
+        %{"q" => "other"} -> {:found, @ssn}
+        %{"q" => "throw"} -> throw({:found, record})
+        %{"q" => "exit"} -> exit({:found, @ssn})
+        %{"q" => "not_json"} -> {:ok, {:tuple, @ssn}}
+      end
+
+      assert {:ok, x} = Evals.run(ds.id, task, [], name: "e", config: cfg)
+
+      errors = x.id |> from_results(:error) |> Repo.all() |> Enum.map(& &1.error)
+      assert length(errors) == 6
+      for error <- errors, do: refute(error =~ @ssn, error)
+
+      assert "no match of right hand side value: {:error, %{<binary> => <binary>}}" in errors
+      assert "{:lookup_failed, <binary>}" in errors
+    end
+
+    test "scorer error text shows shapes, never the values" do
+      plain = config([])
+      {:ok, ds} = Datasets.create_dataset(dataset(), config: plain)
+      {:ok, _} = Datasets.add_example(ds, %{input: %{"q" => "x"}}, config: plain)
+      cfg = config(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+
+      scorers = [
+        FunScorer.new(name: "err", fun: fn _ex, _out -> {:error, {:bad, @ssn}} end),
+        FunScorer.new(name: "other", fun: fn _ex, _out -> {:odd, @ssn} end),
+        FunScorer.new(name: "nan", fun: fn _ex, _out -> {:ok, @ssn, %{}} end),
+        FunScorer.new(name: "details", fun: fn _ex, _out -> {:ok, 1, [@ssn]} end),
+        FunScorer.new(
+          name: "raise",
+          fun: fn _ex, _out -> Map.fetch!(Enum.random([%{"ssn" => @ssn}]), "x") end
+        )
+      ]
+
+      assert {:ok, x} =
+               Evals.run(ds.id, fn _ -> {:ok, "out"} end, scorers, name: "s", config: cfg)
+
+      [result] = Repo.all(from_results(x.id, :ok))
+
+      for {_name, %{"error" => error}} <- result.scores, do: refute(error =~ @ssn, error)
+      assert map_size(result.scores) == 5
+      assert result.scores["details"]["error"] == "scorer details are not a map: [<binary>]"
+      assert result.scores["err"]["error"] == "{:bad, <binary>}"
+      assert result.scores["nan"]["error"] =~ "not a number: <binary>"
     end
 
     test "a result whose redactor fails is stored as an error with no content" do

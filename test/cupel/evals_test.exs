@@ -110,7 +110,7 @@ defmodule Cupel.EvalsTest do
     assert {raised.status, raised.error} == {:error, "the model said no"}
     assert {exited.status, exited.error} == {:error, ":boom"}
     assert pid.status == :error
-    assert pid.error =~ "#PID<"
+    assert pid.error == "output is not JSON-encodable: <pid>"
     assert other.status == :error
     assert other.error =~ ":unexpected"
 

@@ -244,7 +244,7 @@ defmodule Cupel.MCP.Tools do
     }
   end
 
-  # The error text can quote the content and Cupel.Redactor.HashContent leaves it in clear,
+  # The error text can quote the content, and only Mask and HashContent redact it,
   # so without mcp_include_content a non-nil error is the omitted marker.
   defp span_row(span, content?) do
     %{

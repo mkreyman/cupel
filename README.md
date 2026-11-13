@@ -59,7 +59,10 @@ children = [
 
 Configure redactors on the child spec; they run on every span in the process that
 records it, before the span reaches Cupel's writer, so unredacted content never sits in a
-Cupel process or reaches the database:
+Cupel process or reaches the database. Recording a span never waits on the database, but
+it does wait on the redactors, which have no time limit: a slow pattern or a custom
+redactor that loops delays the request that records the span. `Mask` drops a span rather
+than run into PCRE's backtracking limit; a custom redactor must bound its own work.
 
 ```elixir
 {Cupel,
@@ -72,7 +75,11 @@ Cupel process or reaches the database:
 ```
 
 `Mask` and `HashContent` cover a span's input, output, attributes and error text;
-`DropKeys` removes map entries from input, output and attributes. `HashContent` keeps a
+`DropKeys` removes map entries from input, output and attributes (also inside strings that
+hold a JSON object or array, such as tool-call arguments), and does not touch error
+text. A failed span's error text and stack trace never quote the call's arguments or the
+value a match failed on (frames show arity, a `MatchError` the term's shape), but an
+exception's own message is stored as raised, cut to 1 KB. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,
 finish reason, request ids) readable. The same redactors run over the examples you add
 with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and

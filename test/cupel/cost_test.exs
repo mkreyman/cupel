@@ -131,7 +131,40 @@ defmodule Cupel.CostTest do
         {_, ^w} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, w)
       end)
 
-    assert length(String.split(log, "No price for model #{model}: cost is blank.")) == 2
+    assert length(String.split(log, "No price for model #{inspect(model)}: cost is blank.")) == 2
+  end
+
+  # Hardening #11 item 7: the model string is the caller's, so it is quoted, and the set
+  # of warned models is bounded.
+  test "the warning quotes the model, so a newline or escape code cannot forge a log line" do
+    model = "evil-#{System.unique_integer([:positive])}\n[error] forged\e[31m"
+    tag = "pid=#{:erlang.pid_to_list(self())}"
+
+    log =
+      capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+        Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, MapSet.new())
+      end)
+
+    own = log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
+    assert [line] = own
+    assert line =~ ~S(\n[error] forged\e[31m")
+    refute log =~ "\e[31m"
+  end
+
+  test "past 1,000 warned models no model is added or logged" do
+    full = MapSet.new(1..1_000, &"m#{&1}")
+    model = "late-#{System.unique_integer([:positive])}"
+
+    log =
+      capture_log(fn ->
+        assert {_, ^full} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, full)
+      end)
+
+    refute log =~ model
+
+    almost = MapSet.delete(full, "m1")
+    assert {_, grown} = Cost.apply(%{model: model, input_tokens: 1, cost: nil}, %{}, almost)
+    assert MapSet.size(grown) == 1_000
   end
 
   test "no warning without tokens or without a model" do

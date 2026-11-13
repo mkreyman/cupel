@@ -37,7 +37,8 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    hash. A host that handles PHI configures it; with none configured Cupel stores
    what it is given and logs once at boot that no redactor is set.
 3. **Writer.** One buffered writer process per node batches spans into the database.
-   The calling process only sends a message; it never waits on the database.
+   The calling process runs the redactors and sends a message; it never waits on the
+   database. The redactors have no time limit (see Failure design).
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
    the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
 5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
@@ -131,7 +132,12 @@ root span is the one with no parent.
 - **Partition.** Cupel talks to one thing, the host's database. When it cannot be
   reached the writer keeps its buffer, retries with backoff, and past the buffer's
   bound drops the oldest spans and counts them (`[:cupel, :writer, :dropped]`).
-  The host's request never waits on Cupel and never fails because of it.
+  The host's request never waits on the database or the writer and never fails because
+  of Cupel. It does run the redactors: they run in the calling process, before the span
+  is sent, with no time limit, so a slow regex or a looping custom redactor delays that
+  request by as long as it takes. `Cupel.Redactor.Mask` fails the span rather than
+  backtrack without end (PCRE's match limit), but a custom redactor must bound its own
+  work.
 - **State.** Spans in flight live in the writer's memory and are lost if the node dies
   before a flush (at most one flush interval, default 1 s, or one batch). Everything
   written lives in Postgres. Configuration is the options of the host's child spec

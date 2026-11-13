@@ -25,6 +25,7 @@ defmodule Cupel.Evals do
   alias Cupel.Config
   alias Cupel.Dataset
   alias Cupel.Datasets
+  alias Cupel.ErrorText
   alias Cupel.Example
   alias Cupel.Experiment
   alias Cupel.Migration
@@ -351,10 +352,10 @@ defmodule Cupel.Evals do
         scored(example, output, scorers)
 
       {:ok, {:error, reason}} ->
-        failed(inspect(reason))
+        failed(ErrorText.reason(reason))
 
       {:ok, other} ->
-        failed("task returned " <> inspect(other) <> ", not {:ok, _} or {:error, _}")
+        failed("task returned " <> ErrorText.shape(other) <> ", not {:ok, _} or {:error, _}")
 
       {:caught, message} ->
         failed(message)
@@ -370,7 +371,7 @@ defmodule Cupel.Evals do
         scores: score_all(example, output, scorers)
       }
     else
-      failed("output is not JSON-encodable: " <> inspect(output))
+      failed("output is not JSON-encodable: " <> ErrorText.shape(output))
     end
   end
 
@@ -385,14 +386,18 @@ defmodule Cupel.Evals do
       else: text |> String.replace_invalid() |> String.replace(<<0>>, "�")
   end
 
-  # A raise's message, or the inspected reason of an exit or a throw.
+  # The shape of a task's or scorer's term for error text, never its values (#11 item 2).
+  defp shape(term), do: ErrorText.shape(term)
+
+  # A raise's message, or the shape of an exit reason or a thrown value (Cupel.ErrorText:
+  # never the values the task or scorer handled).
   defp call(fun) do
     {:ok, fun.()}
   rescue
-    e -> {:caught, Exception.message(e)}
+    e -> {:caught, ErrorText.message(:error, e, __STACKTRACE__)}
   catch
-    :exit, reason -> {:caught, inspect(reason)}
-    :throw, value -> {:caught, inspect(value)}
+    :exit, reason -> {:caught, ErrorText.message(:exit, reason, [])}
+    :throw, value -> {:caught, ErrorText.message(:throw, value, [])}
   end
 
   defp outcome({:ok, outcome}, _timeout), do: outcome
@@ -414,7 +419,7 @@ defmodule Cupel.Evals do
       example_id: example.id,
       status: :error,
       output: nil,
-      error: safe(inspect(reason)),
+      error: safe(ErrorText.message(:exit, reason, [])),
       scores: %{},
       duration_us: nil
     }
@@ -542,8 +547,8 @@ defmodule Cupel.Evals do
   defp score_one(module, example, output, opts) do
     case call(fn -> module.score(example, output, opts) end) do
       {:ok, {:ok, score, details}} -> stored_score(score, details)
-      {:ok, {:error, reason}} -> score_error(inspect(reason))
-      {:ok, other} -> score_error("scorer returned " <> inspect(other))
+      {:ok, {:error, reason}} -> score_error(ErrorText.reason(reason))
+      {:ok, other} -> score_error("scorer returned " <> ErrorText.shape(other))
       {:caught, message} -> score_error(message)
     end
   end
@@ -553,12 +558,12 @@ defmodule Cupel.Evals do
       not Span.json?(details) -> score_error("scorer details are not JSON-encodable")
       is_boolean(score) -> %{"score" => if(score, do: 1.0, else: 0.0), "details" => details}
       is_number(score) -> float_score(score, details)
-      true -> score_error("scorer returned a score that is not a number: " <> inspect(score))
+      true -> score_error("scorer returned a score that is not a number: " <> shape(score))
     end
   end
 
   defp stored_score(_score, details),
-    do: score_error("scorer details are not a map: " <> inspect(details))
+    do: score_error("scorer details are not a map: " <> shape(details))
 
   # An integer past the float range (10 ** 400) cannot become a float.
   defp float_score(score, details) do

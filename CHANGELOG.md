@@ -41,7 +41,7 @@ All notable changes to this project are documented in this file. The format foll
   a Task (US-1.6).
 - `:prices` option (USD per 1M input and output tokens per model) and `Cupel.Cost`: the
   writer sets each LLM span's cost after redaction, leaves it blank for an unpriced model,
-  and logs "No price for model X: cost is blank." once per model (US-1.8).
+  and logs `No price for model "X": cost is blank.` once per model (US-1.8).
 - Retention: each instance runs a pruner that deletes spans older than `:retention`
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
@@ -306,3 +306,31 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- `Cupel.Redactor.Mask` fails closed when a pattern hits PCRE's match or recursion limit:
+  it raises `Cupel.Redactor.Mask.MatchLimitError`, so the span is dropped as
+  `:redactor_error` instead of stored unmasked (hardening, #11 item 1).
+- A failed span's stack trace shows each frame's arity instead of its arguments, and its
+  error text shows the shape of the term a `MatchError`, `CaseClauseError`, `KeyError`,
+  throw or exit carried (atoms kept, other values as `<binary>`, `<integer>`, ...), with an
+  exception's own message cut to 1 KB, so a DropKeys-only setup no longer stores the
+  values the failed call handled (hardening, #11 item 2).
+- `Cupel.Redactor.DropKeys` also removes keys inside strings that hold a JSON object or
+  array (OpenAI tool-call `arguments`, exporter attributes such as
+  `llm.invocation_parameters`), at any depth; such a string is re-encoded only when an
+  entry was dropped (hardening, #11 item 3).
+- `Cupel.Redactor.HashContent` hashes the string keys of every map that is not a message
+  (a tool result shaped `%{"Jane Doe" => ...}`), hashes a role outside the known set and a
+  part type that is not a short lowercase name, and takes `hash_numbers: true` and
+  `hash_dates: true` to hash numbers and dates; its moduledoc no longer claims more than
+  it does (hardening, #11 item 4).
+- The unpriced-model warning quotes the model (`No price for model "X": cost is blank.`),
+  so a model string carrying a newline or an escape code cannot forge a log line, and a
+  writer warns about and remembers at most 1,000 unpriced models (hardening, #11 item 7).
+- README, `docs/DESIGN.md` and `Cupel.Redactor` say that redactors run in the recording
+  process with no time limit, beside the promise that a request never waits on the
+  database (hardening, #11 item 46).
+- An eval result's error and a scorer's error store the shape of the term a task or
+  scorer failed on (a `MatchError`, a non-string `{:error, reason}`, a throw, an exit, a
+  non-JSON output), never its values; a string reason or an exception's own message is
+  kept, cut to 1 KB. The judge's raised-error text is built the same way
+  (hardening, #11 item 2).

@@ -229,7 +229,8 @@ defmodule Cupel.Scorers.JudgeTest do
       assert result.example_id == ex.id
       assert result.status == :ok
       assert result.output == %{"value" => "reply"}
-      assert result.scores["helpful"] == %{"error" => "{:judge_raised, \"client down\"}"}
+      # A non-string error reason is stored as its shape (hardening #11 item 2).
+      assert result.scores["helpful"] == %{"error" => "{:judge_raised, <binary>}"}
     end
   end
 
