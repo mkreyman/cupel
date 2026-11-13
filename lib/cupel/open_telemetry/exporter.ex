@@ -23,7 +23,8 @@ if Code.ensure_loaded?(:otel_exporter) do
 
       * `:scope_attribute` - the span attribute whose value becomes the Cupel `scope`.
         Default `"cupel.scope"`. A span without it has scope `nil`; the store shows an
-        untagged span under its trace root's scope, so tagging only the root is enough.
+        untagged span under its trace root's scope, so tagging only the root Cupel stores is
+        enough (see Which spans are stored for which root that is).
       * `:instance` - the name of the Cupel instance whose writer receives the spans.
         Default `Cupel`.
       * `:sink` - a one-argument function given each span map. Default: hand it to the
@@ -36,9 +37,17 @@ if Code.ensure_loaded?(:otel_exporter) do
     attribute or any `gen_ai.*` attribute, together with its ancestors exported in the same
     batch, so an LLM call keeps the request span it ran under as its trace root. A host's
     HTTP, SQL and other spans without an LLM span below them are skipped, so they never fill
-    `cupel_spans` or push LLM spans out of the writer's buffer. A parent that ends after the
-    batch holding its LLM child was exported is not stored; the child then has no root and
-    shows only on its trace's page.
+    `cupel_spans` or push LLM spans out of the writer's buffer.
+
+    A parent ends after its children, so it is often exported in a later batch. A stored
+    span whose parent is not in its batch is stored as a root (`parent_span_id` `nil`), with
+    the parent's id kept as `attributes["cupel.parent_span_id"]`, so its trace is listed
+    whatever batch the parent ends in. When that parent is itself an LLM span (an agent
+    that ends after its calls), it is stored in its own batch and the trace shows more than
+    one root in the list; its page still holds every span. The scope tag must therefore be
+    on the spans Cupel stores: a tag only on the host's request span, which is not stored,
+    leaves them with scope `nil`, seen only by a viewer of every scope. `keep_all: true`
+    stores every parent and keeps every link.
 
     With `keep_all: true` every record is stored except queries on Cupel's own tables (a
     record whose name contains `:cupel_` or whose `db.sql.table`, `db.collection.name` or
@@ -257,6 +266,7 @@ if Code.ensure_loaded?(:otel_exporter) do
     @not_content ["gen_ai.prompt.name"]
 
     @remote_parent_key "cupel.remote_parent_span_id"
+    @parent_key "cupel.parent_span_id"
 
     # Where opentelemetry_ecto puts a query's table (old and current semantic conventions).
     @table_keys ["db.sql.table", "db.collection.name", "source"]
@@ -286,10 +296,9 @@ if Code.ensure_loaded?(:otel_exporter) do
     @impl :otel_exporter
     @spec export(:traces | :logs | :metrics, :ets.tab(), term(), state()) :: :ok
     def export(:traces, tab, _resource, state) do
-      tab
-      |> :ets.tab2list()
-      |> kept(state)
-      |> Enum.each(&export_record(&1, state))
+      records = tab |> :ets.tab2list() |> kept(state)
+      stored = stored_ids(records, state)
+      Enum.each(records, &export_record(&1, stored, state))
     rescue
       exception -> report(state, :error, exception, nil)
     catch
@@ -352,7 +361,8 @@ if Code.ensure_loaded?(:otel_exporter) do
 
     ## Selection
 
-    # By default, the LLM records and their ancestors in the same batch; with keep_all,
+    # By default, the LLM records and their ancestors in the same batch (so a stored record's
+    # parent is stored in this batch or not in it at all, see unlink/3); with keep_all,
     # every record but Cupel's own queries. A record that cannot be read here is kept, so
     # export_record/2 reports it as before.
     defp kept(records, %{keep_all: true}), do: Enum.reject(records, &own_query?/1)
@@ -416,15 +426,42 @@ if Code.ensure_loaded?(:otel_exporter) do
       _ -> nil
     end
 
+    # The span ids this batch stores, or :all with keep_all, where a parent missing from the
+    # batch is stored when its own batch is exported.
+    defp stored_ids(_records, %{keep_all: true}), do: :all
+    defp stored_ids(records, _state), do: MapSet.new(records, &safe_span_id/1)
+
     ## Export
 
-    defp export_record(record, state) do
-      state.sink.(to_span_map(record, state.scope_attribute))
+    defp export_record(record, stored, state) do
+      record
+      |> to_span_map(state.scope_attribute)
+      |> unlink(record, stored)
+      |> state.sink.()
+
       :ok
     rescue
       exception -> report(state, :error, exception, record_name(record))
     catch
       kind, reason -> report(state, kind, reason, record_name(record))
+    end
+
+    # By default a parent that is not in this batch is never stored: it ends later and, the
+    # batch holding its LLM descendants already gone, is filtered as a host span. The span is
+    # stored as a root, so its trace is listed, and keeps the parent's id as an attribute.
+    defp unlink(%{parent_span_id: nil} = span_map, _record, _stored), do: span_map
+    defp unlink(span_map, _record, :all), do: span_map
+
+    defp unlink(span_map, record, stored) do
+      if MapSet.member?(stored, span(record, :parent_span_id)) do
+        span_map
+      else
+        %{
+          span_map
+          | parent_span_id: nil,
+            attributes: Map.put(span_map.attributes, @parent_key, span_map.parent_span_id)
+        }
+      end
     end
 
     defp report(state, kind, reason, span_name) do

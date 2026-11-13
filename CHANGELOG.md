@@ -336,8 +336,11 @@ All notable changes to this project are documented in this file. The format foll
 - The OpenTelemetry exporter stores by default only LLM spans (a record with
   `openinference.span.kind` or any `gen_ai.*` attribute) and their ancestors in the same
   export batch, instead of every HTTP and SQL span the host emits; `keep_all: true` stores
-  every record except queries on Cupel's own tables. The moduledoc runs the exporter as an
-  additional span processor beside the host's own (hardening, #11 item 10).
+  every record except queries on Cupel's own tables. A stored span whose parent is not in
+  its batch is stored as a root with the parent's id in `attributes["cupel.parent_span_id"]`,
+  so its trace is listed even when the host's request span ends in a later batch. The
+  moduledoc runs the exporter as an additional span processor beside the host's own
+  (hardening, #11 item 10).
 - The exporter's moduledoc says that a client's `traceparent` chooses the trace id and that
   a public endpoint should not extract it from untrusted requests (hardening, #11 item 13).
 - `Cupel.flush(instance \\ Cupel, timeout \\ 5_000)` writes the buffered spans now, for a
