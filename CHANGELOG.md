@@ -112,7 +112,8 @@ All notable changes to this project are documented in this file. The format foll
   task_version: ...` (options checked at compile time) and run them with
   `mix cupel.eval MyApp.SomeEval [--name N] [--concurrency C] [--timeout MS]` (US-1.14).
   Two scorers with the same name are refused, by `run/4` and at compile time, since the
-  second would overwrite the first one's score.
+  second would overwrite the first one's score; `score_example/3` returns `{:ok, scores}` and
+  refuses such a list, or an entry that is not a scorer, the same way.
 - `Cupel.Scorers.Judge`: an LLM-judge scorer over a host-supplied `judge_fn`, with a rubric
   whose `{{input}}`, `{{expected}}` and `{{output}}` are filled in one pass; parses
   `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge

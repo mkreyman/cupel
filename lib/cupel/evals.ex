@@ -315,7 +315,7 @@ defmodule Cupel.Evals do
         status: :ok,
         output: %{"value" => output},
         error: nil,
-        scores: score_example(example, output, scorers)
+        scores: score_all(example, output, scorers)
       }
     else
       failed("output is not JSON-encodable: " <> inspect(output))
@@ -397,22 +397,28 @@ defmodule Cupel.Evals do
   ## Scoring
 
   @doc """
-  Scores `output` for `example` with each scorer and returns the scores map stored on a
-  result: each scorer's name (`Cupel.Scorer.name/1`) maps to
+  Scores `output` for `example` with each scorer and returns `{:ok, scores}`, the scores
+  map stored on a result: each scorer's name (`Cupel.Scorer.name/1`) maps to
   `%{"score" => float, "details" => map}`, a boolean score becoming `1.0` or `0.0`, or to
   `%{"error" => reason}` when the scorer returns `{:error, reason}`, raises, exits or
-  answers outside the `Cupel.Scorer` contract. Never raises.
+  answers outside the `Cupel.Scorer` contract.
+
+  Returns `{:error, {:invalid_option, :scorers}}`, as `run/4` does, when an entry is not a
+  scorer or two scorers share a name (the second would overwrite the first one's score).
+  Never raises.
   """
-  @spec score_example(Example.t(), term(), [Scorer.t()]) :: %{optional(String.t()) => map()}
+  @spec score_example(Example.t(), term(), [Scorer.t()]) ::
+          {:ok, %{optional(String.t()) => map()}} | {:error, {:invalid_option, :scorers}}
   def score_example(example, output, scorers) do
-    Map.new(scorers, fn entry ->
-      {module, opts} = entry(entry)
+    with {:ok, entries} <- scorers(scorers), do: {:ok, score_all(example, output, entries)}
+  end
+
+  # Entries already normalized and checked by scorers/1.
+  defp score_all(example, output, entries) do
+    Map.new(entries, fn {module, opts} ->
       {Scorer.name({module, opts}), score_one(module, example, output, opts)}
     end)
   end
-
-  defp entry({module, opts}), do: {module, opts}
-  defp entry(module), do: {module, []}
 
   defp score_one(module, example, output, opts) do
     case call(fn -> module.score(example, output, opts) end) do
