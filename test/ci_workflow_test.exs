@@ -29,4 +29,12 @@ defmodule Cupel.CIWorkflowTest do
     assert ci =~ "git diff --exit-code priv/static"
     assert ci =~ "npx playwright test"
   end
+
+  # TC-1.7.1: the package compiles without the optional OpenTelemetry deps.
+  test "the CI workflow compiles without the optional deps and checks the exporter is absent" do
+    ci = File.read!(".github/workflows/ci.yml")
+
+    assert ci =~ "mix compile --no-optional-deps --warnings-as-errors"
+    assert ci =~ "false = Code.ensure_loaded?(Cupel.OpenTelemetry.Exporter)"
+  end
 end

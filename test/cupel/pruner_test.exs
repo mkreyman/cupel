@@ -251,6 +251,61 @@ defmodule Cupel.PrunerTest do
     assert committed(fn -> started_ats(prefix) end) == []
   end
 
+  # AC-1.9.4's "each batch selects its rows FOR UPDATE SKIP LOCKED": a row another
+  # connection holds is skipped, not waited on. With a plain FOR UPDATE the prune blocks
+  # until the lock is released, and the yield below times out.
+  test "a prune skips a row another connection has locked instead of waiting on it" do
+    {prefix, version} = committed(fn -> migrate_prefix!() end)
+
+    on_exit(fn ->
+      committed(fn ->
+        Repo.query!(~s(DROP SCHEMA IF EXISTS "#{prefix}" CASCADE))
+        Repo.query!("DELETE FROM schema_migrations WHERE version = $1", [version])
+      end)
+    end)
+
+    day = ~U[2000-01-01 00:00:00.000000Z]
+    [held | _] = spans = for i <- 1..3, do: span(started_at: DateTime.add(day, i, :second))
+    committed(fn -> insert!(spans, config(prefix: prefix)) end)
+
+    test = self()
+
+    locker =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Repo.transaction(fn ->
+            Repo.query!(
+              ~s(SELECT 1 FROM "#{prefix}".cupel_spans WHERE span_id = $1 FOR UPDATE),
+              [held.span_id]
+            )
+
+            send(test, :locked)
+
+            receive do
+              :release -> :ok
+            end
+          end)
+        end)
+      end)
+
+    assert_receive :locked, 5_000
+
+    pruner =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Pruner.prune(Repo, cutoff: ~U[2000-01-03 00:00:00Z], batch_size: 500, prefix: prefix)
+        end)
+      end)
+
+    result = Task.yield(pruner, 5_000)
+    send(locker.pid, :release)
+    Task.await(locker)
+    if result == nil, do: Task.shutdown(pruner, :brutal_kill)
+
+    assert {:ok, {:ok, %{deleted: 2}}} = result
+    assert length(committed(fn -> started_ats(prefix) end)) == 1
+  end
+
   describe "the Pruner process" do
     # TC-1.9.6 (AC-1.9.6)
     test "computes the cutoff from the injected clock and reschedules" do

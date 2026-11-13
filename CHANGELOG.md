@@ -45,3 +45,8 @@ All notable changes to this project are documented in this file. The format foll
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
   `[:cupel, :pruner, :run]` (US-1.9).
+- `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry traces exporter that stores GenAI and
+  OpenInference spans (ReqLLM, LangChain, agent_obs) as Cupel spans through the instance's
+  writer, with the scope read from a configurable attribute (`"cupel.scope"`). It compiles
+  only when the host has `:opentelemetry`; a record it cannot map is skipped and reported
+  as `[:cupel, :internal_error]` (US-1.7).
