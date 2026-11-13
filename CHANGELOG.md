@@ -324,3 +324,8 @@ All notable changes to this project are documented in this file. The format foll
 - `query_sql` refuses, naming the setting, while `mcp_include_content` is false: its rows are
   span content, which the other tools leave out without it. Every MCP tool error's text is
   cut to `mcp_max_result_bytes`, as results already were (hardening, #11 item 29).
+- `Cupel.Scorers.Judge` takes the judge's last verdict (the last balanced JSON object of
+  its last fenced block, or of the whole answer), so a judge that quotes an output's own
+  `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
+  `{{expected}}` and `{{output}}` now sits between `<input>`, `<expected>`, `<output>`
+  tags it cannot close, under a line saying the text inside is data (hardening, #11 item 31).
