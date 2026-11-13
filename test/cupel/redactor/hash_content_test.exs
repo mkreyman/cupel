@@ -99,13 +99,79 @@ defmodule Cupel.Redactor.HashContentTest do
 
     assert redacted.input == %{
              role: :user,
-             content: [%{type: "image_url", url: "u"}, %{type: "text", text: sha("a")}]
+             content: [%{type: "image_url", url: sha("u")}, %{type: "text", text: sha("a")}]
            }
 
     assert redacted.output == %{"role" => "assistant", "content" => nil}
 
     assert Map.take(redacted, [:attributes, :error, :name]) ==
              Map.take(span, [:attributes, :error, :name])
+  end
+
+  # TC-1.4.5 (AC-1.4.7): fail closed, no string leaf of input or output is stored in clear
+  test "hashes bare strings in a list" do
+    span = span(%{input: ["hi", ["nested"], 3, nil], output: ["bye"]})
+    redacted = HashContent.redact(span, [])
+
+    assert redacted.input == [sha("hi"), [sha("nested")], 3, nil]
+    assert redacted.output == [sha("bye")]
+  end
+
+  # TC-1.4.5 (AC-1.4.7)
+  test "hashes through a wrapper map, keeping the role and type of the messages inside" do
+    span =
+      span(%{
+        input: %{
+          "model" => "gpt-x",
+          "temperature" => 0.2,
+          "messages" => [
+            %{"role" => "system", "content" => "be brief"},
+            %{"role" => "user", "parts" => [%{"type" => "text", "content" => "hi"}]}
+          ]
+        }
+      })
+
+    assert HashContent.redact(span, []).input == %{
+             "model" => sha("gpt-x"),
+             "temperature" => 0.2,
+             "messages" => [
+               %{"role" => "system", "content" => sha("be brief")},
+               %{"role" => "user", "parts" => [%{"type" => "text", "content" => sha("hi")}]}
+             ]
+           }
+  end
+
+  # TC-1.4.5 (AC-1.4.7)
+  test "hashes every string leaf of a map that is not a message, and a message's other keys" do
+    span =
+      span(%{
+        output: %{"result" => %{"ticket" => "T-1", "notes" => ["patient Jane"]}, "ok" => true},
+        input: [
+          %{
+            "role" => "assistant",
+            "content" => nil,
+            "tool_calls" => [%{"id" => "c1", "function" => %{"arguments" => "{\"q\":1}"}}]
+          }
+        ]
+      })
+
+    redacted = HashContent.redact(span, salt: "s")
+    h = &hmac("s", &1)
+
+    assert redacted.output == %{
+             "result" => %{"ticket" => h.("T-1"), "notes" => [h.("patient Jane")]},
+             "ok" => true
+           }
+
+    assert redacted.input == [
+             %{
+               "role" => "assistant",
+               "content" => nil,
+               "tool_calls" => [
+                 %{"id" => h.("c1"), "function" => %{"arguments" => h.("{\"q\":1}")}}
+               ]
+             }
+           ]
   end
 
   test "nil input and output stay nil" do
