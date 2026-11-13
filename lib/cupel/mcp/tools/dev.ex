@@ -14,6 +14,9 @@ defmodule Cupel.MCP.Tools.Dev do
 
   @one_statement "Send one SQL statement at a time."
   @empty "Send one SQL statement; this one is empty."
+  @content_off "query_sql is off because Cupel runs with mcp_include_content: false and " <>
+                 "its rows hold span content. Start Cupel with mcp_include_content: true " <>
+                 "to use it; describe_tables and the other tools work without it."
 
   @doc "describe_tables and query_sql."
   @spec tools() :: [Tools.tool()]
@@ -107,11 +110,17 @@ defmodule Cupel.MCP.Tools.Dev do
   @doc false
   @spec query_sql(map(), Tools.context()) :: {:ok, map()} | {:tool_error, String.t()}
   def query_sql(%{"sql" => sql, "limit" => limit}, %{config: config}) do
-    with {:ok, body} <- one_statement(sql),
-         {:ok, calls} <- allowed_text(body) do
-      run(body, calls, limit, config)
+    with :ok <- content_allowed(config),
+         {:ok, body} <- one_statement(sql),
+         {:ok, code} <- allowed_text(body) do
+      run(body, code, limit, config)
     end
   end
+
+  # Hardening #11 item 29: a row of cupel_spans is span content (input, output, error,
+  # attributes), which every other tool leaves out unless the host turns content on.
+  defp content_allowed(%{mcp_include_content: true}), do: :ok
+  defp content_allowed(_config), do: {:tool_error, @content_off}
 
   defp one_statement(sql) do
     case statement(sql) do
@@ -120,85 +129,201 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  # G8: what query_sql may read. DESIGN says "read-only SQL over Cupel's tables", and the
-  # READ ONLY transaction alone stops writes, not reads: without these checks a dev mount
-  # read the host's own tables (in the default prefix, public, beside Cupel's), the
-  # catalogs, and the server's files (pg_read_file, as the superuser a dev database often
-  # runs as). Three checks, each refusing with a tool error that names what it refused:
+  # G8 and hardening #11 items 26, 27 and 30: what query_sql may read and call. DESIGN says
+  # "read-only SQL over Cupel's tables", and the READ ONLY transaction alone stops neither
+  # reads nor what survives its rollback: a session advisory lock, a replication slot, reset
+  # statistics. A deny list of such functions leaked the next one, so calls go through an
+  # allow list. Each check refuses with a tool error naming what it refused:
   #
-  #   1. before any query, on the text outside strings and comments: no function from
-  #      @denied (by name, quoted or not, schema-qualified or not) and no U&"..." identifier
-  #      (its escapes could spell a denied name);
-  #   2. every name called as a function resolves only to a built-in in pg_catalog (no
-  #      host function, whose body could read anything);
+  #   1. before any query, on the text outside strings and comments: no U&"..." identifier
+  #      (its escapes spell any name), and every name written before a "(" is a function
+  #      on @allowed, a keyword or type name that takes a "(" (@keywords), or a column list
+  #      after AS, WITH or RECURSIVE (an alias or a CTE, not a call);
+  #   2. before the statement is planned, from the catalogs: no called name resolves
+  #      outside pg_catalog; no name after a "." is a function off the allow list
+  #      (attribute notation calls a one-argument function: (42::bigint).pg_advisory_lock);
+  #      no operator written in the text is one of the prefix schema's (a host operator runs
+  #      host code, at plan time when it folds, and an inlined SQL one leaves no trace in the
+  #      plan); no name in the text is a type whose input, cast or domain check calls a
+  #      function outside pg_catalog;
   #   3. EXPLAIN (VERBOSE) of the statement reads only relations named cupel_* in the
   #      instance's prefix: the plan names each relation it scans with its schema, after
   #      views are expanded, so pg_catalog, information_schema (views over pg_catalog) and
-  #      the host's tables are all refused however the statement spells them.
+  #      the host's tables are all refused however the statement spells them; and checks 1
+  #      and 2 run again over the plan's expressions.
   #
-  # The search_path is the prefix alone (pg_catalog stays implicitly first), so an
-  # unqualified name finds Cupel's table or nothing outside the prefix.
-  # Refused because they run SQL from a string (the plan check cannot see the inner
-  # statement), read files, large objects, other databases or other sessions, or act on the
-  # server.
-  @denied_exact ~w(copy loread lowrite pg_stat_file pg_stat_get_activity ts_stat ts_rewrite
-                   pg_cancel_backend pg_terminate_backend pg_reload_conf pg_rotate_logfile
-                   pg_promote set_config)
-  @denied_prefixes ~w(pg_read_ pg_ls_ pg_file_ pg_logdir_ pg_logical_ pg_stat_get_backend_
-                      lo_ dblink query_to_xml cursor_to_xml table_to_xml schema_to_xml
-                      database_to_xml)
+  # The search_path is the prefix alone (pg_catalog stays implicitly first, and pg_temp is
+  # never searched for functions or operators), so an unqualified name finds Cupel's table,
+  # a built-in, or something in the prefix that check 2 sees.
+  # Not on the list (hardening #11 item 28): repeat, lpad, rpad and array_fill, whose
+  # output size a number sets. The planner folds an immutable call on constants and
+  # EXPLAIN VERBOSE prints the result whole. Functions whose output is bounded by their
+  # inputs stay (replace, regexp_replace and jsonb_pretty can grow it quadratically, and
+  # || alone doubles a constant per nested subquery): the plan's size is bounded in SQL
+  # by cupel_relations/4.
+  @allowed [
+    aggregates: ~w(count sum avg min max array_agg string_agg json_agg jsonb_agg json_agg_strict
+         jsonb_agg_strict json_object_agg jsonb_object_agg json_object_agg_strict
+         jsonb_object_agg_strict json_object_agg_unique jsonb_object_agg_unique
+         json_object_agg_unique_strict jsonb_object_agg_unique_strict bool_and bool_or every
+         bit_and bit_or bit_xor any_value stddev stddev_pop stddev_samp variance var_pop
+         var_samp corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept
+         regr_r2 regr_slope regr_sxx regr_sxy regr_syy percentile_cont percentile_disc mode
+         grouping),
+    window: ~w(row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value
+         last_value nth_value),
+    math: ~w(abs ceil ceiling floor round trunc sign sqrt cbrt exp ln log log10 power pow mod div
+         width_bucket random pi degrees radians sin cos tan asin acos atan atan2 gcd lcm
+         factorial scale min_scale trim_scale),
+    string:
+      ~w(length char_length character_length octet_length bit_length lower upper initcap left
+         right substr substring position strpos replace translate btrim ltrim rtrim
+         concat concat_ws split_part string_to_array array_to_string regexp_replace
+         regexp_match regexp_matches regexp_split_to_array regexp_split_to_table regexp_like
+         regexp_count regexp_substr regexp_instr starts_with reverse md5 sha224 sha256
+         sha384 sha512 encode decode format quote_ident quote_literal quote_nullable to_hex
+         ascii chr overlay normalize),
+    json: ~w(to_json to_jsonb row_to_json array_to_json json_build_object jsonb_build_object
+         json_build_array jsonb_build_array json_object jsonb_object json_array_length
+         jsonb_array_length json_each jsonb_each json_each_text jsonb_each_text
+         json_extract_path jsonb_extract_path json_extract_path_text jsonb_extract_path_text
+         json_object_keys jsonb_object_keys json_array_elements jsonb_array_elements
+         json_array_elements_text jsonb_array_elements_text json_typeof jsonb_typeof
+         json_strip_nulls jsonb_strip_nulls jsonb_pretty jsonb_set jsonb_set_lax jsonb_insert
+         jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array
+         jsonb_path_query_first json_to_record jsonb_to_record json_to_recordset
+         jsonb_to_recordset),
+    date_time:
+      ~w(now clock_timestamp statement_timestamp transaction_timestamp date_trunc date_part
+         date_bin extract age make_date make_time make_timestamp make_timestamptz
+         make_interval to_timestamp to_date to_char to_number justify_days justify_hours
+         justify_interval isfinite timezone date_add date_subtract generate_series),
+    arrays: ~w(array_length cardinality array_position array_positions array_append array_prepend
+         array_cat array_remove array_replace array_dims array_lower array_upper array_ndims
+         trim_array unnest generate_subscripts),
+    casts:
+      ~w(text int2 int4 int8 float4 float8 numeric bool date time timetz timestamp timestamptz
+         interval varchar bpchar name uuid jsonb pg_typeof),
+    comparison: ~w(num_nulls num_nonnulls),
+    settings: ~w(current_setting)
+  ]
+
+  @allowed_names @allowed |> Keyword.values() |> List.flatten() |> MapSet.new()
+
+  # Words that stand before a "(" in SQL, or in the expressions an EXPLAIN prints, without
+  # calling a function: clauses, CASE, ANY, ROW, ARRAY, the SQL-standard forms (COALESCE,
+  # EXTRACT, TRIM, JSON_OBJECT...) and type names with a modifier (numeric(10, 2),
+  # character varying(3)).
+  @keywords ~w(select from where and or not in exists any some all as on using join lateral
+               values row array cast case when then else end filter over within group by
+               order partition having union intersect except with recursive is distinct like
+               ilike similar to between coalesce nullif greatest least trim collation for zone
+               escape only rollup cube sets materialized varying character char varchar
+               numeric decimal dec float bit time timestamp interval second current_time
+               current_timestamp localtime localtimestamp limit offset fetch first next window
+               rows range groups json json_object json_array json_arrayagg json_objectagg
+               json_query json_value json_exists json_scalar json_serialize json_table columns)
+            |> MapSet.new()
 
   @doc false
-  # The functions query_sql refuses by name, for the guide and the story.
-  @spec denied() :: {[String.t()], [String.t()]}
-  def denied, do: {@denied_exact, @denied_prefixes}
+  # The functions query_sql allows, by group, for the guide and the story.
+  @spec allowed() :: keyword([String.t()])
+  def allowed, do: @allowed
 
+  # `code` is {text, names} from mask/1: the text holds no quote, comment or string, and
+  # each quoted identifier is a \0<n>\0 token naming elem(names, n).
   defp allowed_text(body) do
-    masked = mask(body)
-
-    cond do
-      Regex.match?(~r/u&"/i, masked) ->
-        {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
-
-      name = Enum.find(identifiers(masked), &denied?/1) ->
-        {:tool_error, "query_sql does not allow the function #{name}."}
-
-      true ->
-        {:ok, calls(masked)}
+    case mask(body) do
+      {:ok, text, names} -> allowed_code({text, names})
+      {:refused, message} -> {:tool_error, message}
     end
   end
 
-  defp denied?(name),
-    do: name in @denied_exact or String.starts_with?(name, @denied_prefixes)
+  defp allowed_code({text, _names} = code) do
+    cond do
+      # U&"..." is one token in PostgreSQL only when U& touches the quote.
+      Regex.match?(~r/u&\x00/i, text) ->
+        {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
 
-  @identifier ~r/"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*)/u
+      name = refused_call(code) ->
+        {:tool_error, refused_function(name)}
 
-  # Every identifier of the masked text: a quoted one as written ("" is one "), an unquoted
-  # one lower-cased, as Postgres folds it.
-  defp identifiers(masked) do
-    @identifier
-    |> Regex.scan(masked, capture: :all_but_first)
-    |> Enum.map(&identifier/1)
+      true ->
+        {:ok, code}
+    end
   end
 
-  defp identifier([quoted]), do: String.replace(quoted, ~s(""), ~s("))
-  defp identifier(["", plain]), do: String.downcase(plain)
+  defp refused_call(code),
+    do: Enum.find(calls(code), &(not MapSet.member?(@allowed_names, &1) and &1 not in @keywords))
 
-  # The names written before a "(": function calls, and also keywords and type names
-  # (count, in, numeric), which match no function outside pg_catalog.
-  @call ~r/(?:"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))\s*\(/u
+  defp refused_function(name), do: "query_sql does not allow the function #{name}."
 
-  defp calls(masked) do
-    @call
-    |> Regex.scan(masked, capture: :all_but_first)
-    |> Enum.map(&identifier/1)
+  # A quoted identifier's token, or an unquoted name. \0 is outside the unquoted class, so
+  # a token always matches whole and never joins the name before or after it.
+  @name ~S'(?:\x00(\d+)\x00|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))'
+  @identifier Regex.compile!(@name, "u")
+
+  # Every identifier of the code: a quoted one as PostgreSQL reads it, an unquoted one
+  # lower-cased, as Postgres folds it.
+  defp identifiers({text, names}) do
+    @identifier
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(&identifier(&1, names))
     |> Enum.uniq()
   end
 
-  defp run(body, calls, limit, config) do
+  defp identifier([index], names), do: elem(names, String.to_integer(index))
+  defp identifier(["", plain], _names), do: String.downcase(plain)
+
+  # The names written before a "(": function calls, and also keywords and type names
+  # (count, in, numeric). A name after AS, WITH or RECURSIVE is an alias's or a CTE's
+  # column list (generate_series(1, 3) AS g(n)), not a call.
+  @call Regex.compile!("(?:\\b(as|with|recursive)\\s+)?" <> @name <> "\\s*\\(", "iu")
+
+  defp calls({text, names}) do
+    @call
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.flat_map(fn
+      ["" | name] -> [identifier(name, names)]
+      [_alias | _name] -> []
+    end)
+    |> Enum.uniq()
+  end
+
+  # The names written after a ".": a schema's table, a table's column, or a function called
+  # by attribute notation.
+  @dotted Regex.compile!("\\.\\s*" <> @name, "u")
+
+  defp dotted({text, names}) do
+    @dotted
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(&identifier(&1, names))
+    |> Enum.uniq()
+  end
+
+  # Runs of operator characters, as PostgreSQL's scanner reads them (op_chars).
+  defp operators({text, _names}) do
+    ~r{[+\-*/<>=~!@#%^&|`?]+}
+    |> Regex.scan(text)
+    |> List.flatten()
+    |> Enum.uniq()
+  end
+
+  # Each row leaves PostgreSQL as its JSON text cut at this many characters, so a huge
+  # value never reaches the BEAM (hardening #11 item 28: the LIMIT bounded rows, not bytes).
+  @max_row_chars 8_192
+
+  defp run(body, code, limit, config) do
     %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
-    wrapped = "SELECT * FROM (\n" <> body <> "\n) AS cupel_q LIMIT #{limit + 1}"
+    subquery = "FROM (\n" <> body <> "\n) AS cupel_q"
+
+    statements = %{
+      rows:
+        "SELECT left(to_json(cupel_q)::text, #{@max_row_chars}) #{subquery} " <>
+          "LIMIT #{limit + 1}",
+      columns: "SELECT * #{subquery} LIMIT 0"
+    }
 
     result =
       Store.guard(fn ->
@@ -214,6 +339,10 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
+            # The catalog checks' recursive estimates are far off, and JIT compiling them
+            # took 300 to 600 ms a call.
+            repo.query!("SET LOCAL jit = off", [], timeout: ms, log: false)
+
             repo.query!(
               "SET LOCAL search_path TO #{Cupel.Migration.quote_ident(prefix)}",
               [],
@@ -221,24 +350,37 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, wrapped, calls, prefix, ms))
+            repo.rollback(checked_select(repo, statements, code, prefix, ms))
           end,
           timeout: ms + 2_000
         )
       end)
 
     case result do
-      {:error, {:rows, %{columns: columns, rows: rows}}} -> {:ok, payload(columns, rows, limit)}
-      {:error, {:postgres, message}} -> {:tool_error, message}
+      {:error, {:result, columns, rows}} -> {:ok, payload(columns, rows, limit)}
+      {:error, {:postgres, message, _sqlstate}} -> {:tool_error, message}
       {:error, {:refused, message}} -> {:tool_error, message}
       error -> Tools.store_error(error, :no_range)
     end
   end
 
-  defp checked_select(repo, wrapped, calls, prefix, ms) do
-    with :ok <- built_in_functions(repo, calls, ms),
-         :ok <- cupel_relations(repo, wrapped, prefix, ms) do
-      select(repo, wrapped, ms)
+  # The columns come from the statement with LIMIT 0 (to_json's keys would lose a result
+  # with no rows); the rows from the to_json wrapper, the one the plan check reads.
+  defp checked_select(repo, statements, code, prefix, ms) do
+    with :ok <- attribute_calls(repo, code, prefix, ms),
+         :ok <- catalog_checks(repo, code, prefix, ms),
+         :ok <- cupel_relations(repo, statements.rows, prefix, ms),
+         {:rows, %{columns: columns}} <- select(repo, statements.columns, ms),
+         {:rows, %{rows: rows}} <- select(repo, statements.rows, ms) do
+      {:result, columns || [], rows}
+    end
+  end
+
+  # Check 2, over the statement's text or a plan's expressions.
+  defp catalog_checks(repo, code, prefix, ms) do
+    with :ok <- built_in_functions(repo, calls(code), ms),
+         :ok <- built_in_operators(repo, operators(code), prefix, ms) do
+      built_in_types(repo, identifiers(code), ms)
     end
   end
 
@@ -263,17 +405,178 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  defp cupel_relations(repo, wrapped, prefix, ms) do
-    case select(repo, "EXPLAIN (VERBOSE, FORMAT JSON) " <> wrapped, ms) do
-      {:rows, %{rows: [[plan]]}} ->
-        plan = plan_json(plan)
+  # A name after a "." that is a function off the allow list, unless it is a column of one
+  # of Cupel's tables (a column wins over attribute notation).
+  @attribute_calls """
+  SELECT p.proname
+  FROM pg_catalog.pg_proc p
+  WHERE p.proname = ANY($1)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $2 AND left(c.relname, 6) = 'cupel_' AND a.attnum > 0
+        AND NOT a.attisdropped AND a.attname = p.proname)
+  ORDER BY 1
+  LIMIT 1
+  """
 
-        with :ok <- plan_relations(plan, prefix) do
-          plan_functions(repo, plan, ms)
+  defp attribute_calls(repo, code, prefix, ms) do
+    case Enum.reject(dotted(code), &MapSet.member?(@allowed_names, &1)) do
+      [] ->
+        :ok
+
+      names ->
+        case repo.query!(@attribute_calls, [names, prefix], timeout: ms, log: false).rows do
+          [] -> :ok
+          [[name]] -> {:refused, refused_function(name)}
         end
+    end
+  end
 
-      other ->
-        other
+  # Only the prefix's operators are reachable: OPERATOR(schema.op) is refused by name.
+  @foreign_operators """
+  SELECT n.nspname, o.oprname
+  FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+  WHERE n.nspname = $2 AND n.nspname <> 'pg_catalog'
+    AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS r(run) WHERE strpos(r.run, o.oprname) > 0)
+  ORDER BY 1, 2
+  LIMIT 1
+  """
+
+  defp built_in_operators(_repo, [], _prefix, _ms), do: :ok
+
+  defp built_in_operators(repo, runs, prefix, ms) do
+    case repo.query!(@foreign_operators, [runs, prefix], timeout: ms, log: false).rows do
+      [] ->
+        :ok
+
+      [[schema, name]] ->
+        {:refused,
+         "query_sql uses only PostgreSQL's built-in operators (pg_catalog); " <>
+           "#{schema}.#{name} is not one."}
+    end
+  end
+
+  # A type named in the text (by ::, CAST, a typed literal) runs its input function, its
+  # casts and, for a domain, its checks, some at plan time. Refused when any of those, for
+  # the type or a type it is built on (a domain's base, an array's element, a row's
+  # columns), is a function outside pg_catalog.
+  @foreign_types """
+  WITH RECURSIVE named AS (
+    SELECT t.oid, n.nspname, t.typname
+    FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE t.typname = ANY($1) AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  ), parts AS (
+    SELECT oid, nspname, typname FROM named
+    UNION
+    SELECT b.oid, parts.nspname, parts.typname
+    FROM parts
+    JOIN pg_catalog.pg_type x ON x.oid = parts.oid
+    CROSS JOIN LATERAL (
+      SELECT x.typbasetype UNION ALL SELECT x.typelem
+      UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = x.typrelid AND a.attnum > 0
+    ) AS b(oid)
+    WHERE b.oid <> 0
+  ), foreign_proc AS (
+    SELECT p.oid
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname <> 'pg_catalog'
+  )
+  SELECT DISTINCT parts.nspname, parts.typname
+  FROM parts
+  WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = parts.oid
+                  AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                  AND d.refobjid IN (SELECT oid FROM foreign_proc))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                JOIN pg_catalog.pg_depend d
+                  ON d.classid = 'pg_catalog.pg_constraint'::regclass AND d.objid = k.oid
+                WHERE k.contypid = parts.oid
+                  AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                  AND d.refobjid IN (SELECT oid FROM foreign_proc))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast c
+                WHERE parts.oid IN (c.castsource, c.casttarget)
+                  AND c.castfunc IN (SELECT oid FROM foreign_proc))
+  ORDER BY 1, 2
+  LIMIT 1
+  """
+
+  defp built_in_types(_repo, [], _ms), do: :ok
+
+  defp built_in_types(repo, names, ms) do
+    case repo.query!(@foreign_types, [names], timeout: ms, log: false).rows do
+      [] ->
+        :ok
+
+      [[schema, name]] ->
+        {:refused,
+         "query_sql uses only types whose functions are PostgreSQL's built-ins; " <>
+           "#{schema}.#{name} is not one."}
+    end
+  end
+
+  # Hardening #11 item 28, plan-time half: EXPLAIN VERBOSE prints a constant the planner
+  # folds whole, and the statement's text does not bound it (|| through nested subqueries
+  # doubles a constant per level). So the plan is read into a variable inside PostgreSQL
+  # and handed back through a transaction-local setting only when it is at most
+  # @max_plan_bytes; a bigger one comes back empty. The statement reaches the DO block as
+  # that setting's value, never spliced into the block's text.
+  @max_plan_bytes 262_144
+
+  @bounded_explain """
+  DO $cupel_explain$
+  DECLARE plan text;
+  BEGIN
+    EXECUTE 'EXPLAIN (VERBOSE, FORMAT JSON) ' || current_setting('cupel.explain') INTO plan;
+    IF octet_length(plan) > #{@max_plan_bytes} THEN
+      plan := '';
+    END IF;
+    PERFORM set_config('cupel.explain', plan, true);
+  END
+  $cupel_explain$
+  """
+
+  defp cupel_relations(repo, wrapped, prefix, ms) do
+    with {:rows, _} <- select(repo, "SELECT set_config('cupel.explain', $1, true)", [wrapped], ms),
+         {:rows, _} <- planned(select(repo, @bounded_explain, [], ms)),
+         {:rows, %{rows: [[plan]]}} <-
+           select(repo, "SELECT current_setting('cupel.explain')", [], ms) do
+      checked_plan(repo, plan, prefix, ms)
+    end
+  end
+
+  # Hardening #12 review 8 and 9: planning runs before check 3 and the plan checks, and it
+  # evaluates expressions (an immutable call folded to a constant, a stable one estimated
+  # for selectivity), so an error raised there can carry what a call read: a cast error
+  # quoted a host table's XML back to the agent. Its text is kept only for errors parse
+  # analysis raises (class 42: syntax, an unknown column or function; 0A: not supported),
+  # which name what the statement wrote and evaluate nothing; any other error is reported
+  # by its SQLSTATE alone. Errors after all checks pass keep their text.
+  defp planned({:postgres, _message, "42" <> _} = error), do: error
+  defp planned({:postgres, _message, "0A" <> _} = error), do: error
+
+  defp planned({:postgres, _message, sqlstate}) do
+    {:refused,
+     "query_sql: PostgreSQL raised SQLSTATE #{sqlstate} while planning the statement. " <>
+       "Planning evaluates expressions before the checks finish, so its message is withheld."}
+  end
+
+  defp planned(result), do: result
+
+  defp checked_plan(_repo, "", _prefix, _ms) do
+    {:refused,
+     "query_sql refuses a statement whose plan is over 262,144 bytes " <>
+       "(a constant the planner folds is printed whole)."}
+  end
+
+  defp checked_plan(repo, plan, prefix, ms) do
+    plan = plan_json(plan)
+
+    with :ok <- plan_relations(plan, prefix) do
+      plan_checks(repo, plan, prefix, ms)
     end
   end
 
@@ -289,18 +592,39 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  # The name checks again, over the expressions PostgreSQL itself parsed (the plan's
-  # Output, Filter, Function Call and the like): the deny list, then pg_catalog-only. This
-  # catches calls the statement's text does not show, such as one inside a view's
-  # definition. It is a second check, not the gate: planning has already run any call the
-  # planner folds into a constant or evaluates to estimate selectivity, so the text checks
-  # (and a lexer that ends quotes and comments where PostgreSQL does) must stop a call first.
-  defp plan_functions(repo, plan, ms) do
-    masked = plan |> plan_strings() |> Enum.map_join("\n", &mask/1)
+  # Checks 1 and 2 again, over the expressions PostgreSQL itself parsed (the plan's Output,
+  # Filter, Function Call and the like). This catches calls the statement's text does not
+  # show, such as one inside a view's definition. It is a second check, not the gate:
+  # planning has already run any call the planner folds into a constant or evaluates to
+  # estimate selectivity, so the text checks (and a lexer that ends quotes and comments
+  # where PostgreSQL does) must stop a call first. The plan prints every call as name(...),
+  # so attribute notation needs no check here.
+  defp plan_checks(repo, plan, prefix, ms) do
+    with {:ok, code} <- plan_code(plan_strings(plan)) do
+      case refused_call(code) do
+        nil -> catalog_checks(repo, code, prefix, ms)
+        name -> {:refused, refused_function(name)}
+      end
+    end
+  end
 
-    case Enum.find(identifiers(masked), &denied?/1) do
-      nil -> built_in_functions(repo, calls(masked), ms)
-      name -> {:refused, "query_sql does not allow the function #{name}."}
+  # Each string is lexed on its own, so a quote one leaves open (a raw Alias holding ")
+  # cannot run into the next; the names go into one tuple. The ; keeps one string's last
+  # word from reading as a call on the next one's "(".
+  defp plan_code(strings) do
+    Enum.reduce_while(strings, {[], [], 0}, fn string, {texts, names, count} ->
+      case lex(string, names, count) do
+        {:ok, text, names, count} -> {:cont, {[text | texts], names, count}}
+        refused -> {:halt, refused}
+      end
+    end)
+    |> case do
+      {:refused, _message} = refused ->
+        refused
+
+      {texts, names, _count} ->
+        text = texts |> Enum.reverse() |> Enum.join("\n;\n")
+        {:ok, {text, names |> Enum.reverse() |> List.to_tuple()}}
     end
   end
 
@@ -324,64 +648,61 @@ defmodule Cupel.MCP.Tools.Dev do
   defp relations(_value), do: []
 
   # A Postgres error in the statement (a write in a read-only transaction, an unknown
-  # column) is the agent's to read; a cancelled statement or a lost connection is raised,
-  # so Store.guard/1 turns it into :timeout or :unavailable.
-  defp select(repo, sql, ms) do
-    case repo.query(sql, [], timeout: ms + 1_000, log: false) do
+  # column) is the agent's to read, with its SQLSTATE for planned/1; a cancelled statement
+  # or a lost connection is raised, so Store.guard/1 turns it into :timeout or :unavailable.
+  defp select(repo, sql, params \\ [], ms) do
+    case repo.query(sql, params, timeout: ms + 1_000, log: false) do
       {:ok, result} ->
         {:rows, result}
 
-      {:error, %Postgrex.Error{postgres: %{code: code}} = error} when code != :query_canceled ->
-        {:postgres, Exception.message(error)}
+      {:error, %Postgrex.Error{postgres: %{code: code} = postgres} = error}
+      when code != :query_canceled ->
+        {:postgres, Exception.message(error), postgres.pg_code}
 
       {:error, error} ->
         raise error
     end
   end
 
+  # A whole row decodes to its values in column order, duplicate names included; a cut one
+  # is its JSON text with "…", in place of its values, counted in rows_cut.
   defp payload(columns, rows, limit) do
     {rows, truncated?} =
       if length(rows) > limit, do: {Enum.take(rows, limit), true}, else: {rows, false}
 
-    rows = Enum.map(rows, fn row -> Enum.map(row, &value/1) end)
-    base = %{columns: columns || [], rows: rows, row_count: length(rows)}
-    if truncated?, do: Map.put(base, :truncated, true), else: base
+    rows = Enum.map(rows, fn [json] -> row(json) end)
+    cut = Enum.count(rows, &match?({:cut, _}, &1))
+    rows = Enum.map(rows, fn {_whole_or_cut, values} -> values end)
+
+    %{columns: columns, rows: rows, row_count: length(rows)}
+    |> then(&if(truncated?, do: Map.put(&1, :truncated, true), else: &1))
+    |> then(&if(cut > 0, do: Map.put(&1, :rows_cut, cut), else: &1))
+  end
+
+  # Fractional numbers decode as Decimal, so value/1 returns them as exact strings.
+  defp row(json) do
+    case Jason.decode(json, floats: :decimals, objects: :ordered_objects) do
+      {:ok, %Jason.OrderedObject{values: values}} ->
+        {:whole, Enum.map(values, fn {_name, value} -> value(value) end)}
+
+      _cut ->
+        {:cut, [json <> "…"]}
+    end
   end
 
   @doc false
-  # A database value as JSON can hold it: Decimal as a string, dates and times as ISO 8601,
-  # a 16-byte binary that is not text as a hyphenated uuid, and anything else Jason cannot
-  # encode (an interval, non-UTF-8 bytes, a point) as inspect/1.
+  # A decoded JSON value as the tool returns it: an object as a map, and a number with a
+  # fraction or an exponent (decoded as Decimal) as its exact decimal string.
   @spec value(term()) :: term()
   def value(%Decimal{} = decimal),
     do: decimal |> Decimal.normalize() |> Decimal.to_string(:normal)
 
-  def value(%DateTime{} = value), do: DateTime.to_iso8601(value)
-  def value(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
-  def value(%Date{} = value), do: Date.to_iso8601(value)
-  def value(%Time{} = value), do: Time.to_iso8601(value)
-  def value(%{__struct__: _} = other), do: inspect(other)
-  def value(map) when is_map(map), do: Map.new(map, fn {k, v} -> {key(k), value(v)} end)
+  def value(%Jason.OrderedObject{values: values}),
+    do: Map.new(values, fn {name, value} -> {name, value(value)} end)
+
+  def value(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, value(v)} end)
   def value(list) when is_list(list), do: Enum.map(list, &value/1)
-
-  def value(binary) when is_binary(binary) do
-    cond do
-      String.valid?(binary) -> binary
-      byte_size(binary) == 16 -> uuid(binary)
-      true -> inspect(binary)
-    end
-  end
-
-  def value(other) when is_number(other) or is_boolean(other) or is_nil(other), do: other
-  def value(other) when is_atom(other), do: Atom.to_string(other)
-  def value(other), do: inspect(other)
-
-  defp key(key) when is_binary(key), do: key
-  defp key(key), do: inspect(key)
-
-  defp uuid(<<a::binary-4, b::binary-2, c::binary-2, d::binary-2, e::binary-6>>) do
-    [a, b, c, d, e] |> Enum.map_join("-", &Base.encode16(&1, case: :lower))
-  end
+  def value(other), do: other
 
   ## The statement splitter
 
@@ -477,58 +798,91 @@ defmodule Cupel.MCP.Tools.Dev do
   defp skip_escaped(<<"'", _::binary>>, count), do: count + 1
   defp skip_escaped(<<_, rest::binary>>, count), do: skip_escaped(rest, count + 1)
 
+  @nul "query_sql does not accept a NUL byte (\\0) in the SQL; PostgreSQL cannot read one."
+  @unterminated ~s(query_sql cannot read a quoted identifier with no closing "; ) <>
+                  "end it, or write the name plainly."
+
   @doc false
-  # `sql` with every string literal, dollar-quoted body and comment replaced by one space,
-  # so what is left is code: keywords, identifiers ("quoted" ones kept as written),
-  # operators and numbers. Uses the splitter's rules for where each one ends; an
-  # unterminated one runs to the end of the text.
-  @spec mask(String.t()) :: String.t()
-  def mask(sql), do: mask(sql, nil, [])
-
-  defp mask(<<>>, _prev, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-  defp mask(<<"--", rest::binary>>, _prev, acc), do: masked(rest, skip_line(rest), acc)
-  defp mask(<<"/*", rest::binary>>, _prev, acc), do: masked(rest, skip_block(rest, 1, 0), acc)
-
-  defp mask(<<e, "'", rest::binary>>, prev, acc) when e in [?E, ?e] do
-    if identifier_char?(prev) or prev == ?.,
-      do: masked(rest, skip_to(rest, "'"), [e | acc]),
-      else: masked(rest, skip_escaped(rest, 0), acc)
+  # `sql` as code, for the name checks: every string literal, dollar-quoted body and comment
+  # becomes one space, and every "quoted" identifier becomes the token \0<n>\0, where n is
+  # its index in the names tuple (the name as PostgreSQL reads it, "" as one "). What is
+  # left holds no quote character, so no later scan can open a quote where PostgreSQL does
+  # not (hardening #12 review 8 and 9: a "(", "." or AS inside a quoted name misaligned the
+  # call and attribute scans and hid calls between two identifiers). Uses the splitter's
+  # rules for where strings and comments end (an unterminated one runs to the end of the
+  # text). Refused, as it cannot be classified: a quoted identifier with no closing quote,
+  # and a NUL byte, which no PostgreSQL text holds and which would forge a token.
+  @spec mask(String.t()) :: {:ok, String.t(), tuple()} | {:refused, String.t()}
+  def mask(sql) do
+    with {:ok, text, names, _count} <- lex(sql, [], 0),
+         do: {:ok, text, names |> Enum.reverse() |> List.to_tuple()}
   end
 
-  defp mask(<<"'", rest::binary>>, _prev, acc), do: masked(rest, skip_to(rest, "'"), acc)
+  # The names are kept reversed with their count, so the plan's strings share one tuple.
+  defp lex(sql, names, count) do
+    if String.contains?(sql, <<0>>),
+      do: {:refused, @nul},
+      else: mask(sql, nil, {[], names, count})
+  end
 
-  defp mask(<<"\"", rest::binary>>, _prev, acc) do
-    case skip_to(rest, "\"") do
+  defp mask(<<>>, _prev, {acc, names, count}),
+    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), names, count}
+
+  defp mask(<<"--", rest::binary>>, _prev, state), do: masked(rest, skip_line(rest), state)
+
+  defp mask(<<"/*", rest::binary>>, _prev, state),
+    do: masked(rest, skip_block(rest, 1, 0), state)
+
+  defp mask(<<e, "'", rest::binary>>, prev, {acc, names, count} = state) when e in [?E, ?e] do
+    if identifier_char?(prev) or prev == ?.,
+      do: masked(rest, skip_to(rest, "'"), {[e | acc], names, count}),
+      else: masked(rest, skip_escaped(rest, 0), state)
+  end
+
+  defp mask(<<"'", rest::binary>>, _prev, state), do: masked(rest, skip_to(rest, "'"), state)
+
+  defp mask(<<"\"", rest::binary>>, _prev, {acc, names, count}) do
+    case skip_quoted(rest, 0) do
       nil ->
-        mask(<<>>, nil, [rest, ?" | acc])
+        {:refused, @unterminated}
 
-      n ->
-        <<quoted::binary-size(^n), after_quote::binary>> = rest
-        mask(after_quote, ?", [quoted, ?" | acc])
+      size ->
+        <<quoted::binary-size(^size), ?", after_quote::binary>> = rest
+        name = String.replace(quoted, ~s(""), ~s("))
+        token = [0, Integer.to_string(count), 0]
+        mask(after_quote, ?", {[token | acc], [name | names], count + 1})
     end
   end
 
-  defp mask(<<"$", _::binary>> = rest, prev, acc) do
+  defp mask(<<"$", _::binary>> = rest, prev, {acc, names, count} = state) do
     case dollar_tag(rest, prev) do
       nil ->
         <<_, after_dollar::binary>> = rest
-        mask(after_dollar, ?$, [?$ | acc])
+        mask(after_dollar, ?$, {[?$ | acc], names, count})
 
       tag ->
         size = byte_size(tag)
         <<_::binary-size(^size), body::binary>> = rest
-        masked(body, skip_to(body, tag), acc)
+        masked(body, skip_to(body, tag), state)
     end
   end
 
-  defp mask(<<char, rest::binary>>, _prev, acc), do: mask(rest, char, [char | acc])
+  defp mask(<<char, rest::binary>>, _prev, {acc, names, count}),
+    do: mask(rest, char, {[char | acc], names, count})
 
-  defp masked(_rest, nil, acc), do: mask(<<>>, nil, [?\s | acc])
+  defp masked(_rest, nil, {acc, names, count}), do: mask(<<>>, nil, {[?\s | acc], names, count})
 
-  defp masked(rest, skipped, acc) do
+  defp masked(rest, skipped, {acc, names, count}) do
     <<_::binary-size(^skipped), after_skip::binary>> = rest
-    mask(after_skip, nil, [?\s | acc])
+    mask(after_skip, nil, {[?\s | acc], names, count})
   end
+
+  # Bytes of a quoted identifier's body before its closing quote ("" is an escaped quote,
+  # as PostgreSQL's xddouble), or nil when it never closes.
+  defp skip_quoted(<<>>, _count), do: nil
+  defp skip_quoted(<<"\"\"", rest::binary>>, count), do: skip_quoted(rest, count + 2)
+  defp skip_quoted(<<"\"", _::binary>>, count), do: count
+  defp skip_quoted(<<_, rest::binary>>, count), do: skip_quoted(rest, count + 1)
 
   # $tag$ or $$ opens a dollar quote, unless the $ continues an identifier (foo$bar) or is
   # a parameter ($1). The tag follows PostgreSQL's scanner (dolq_start, dolq_cont), which

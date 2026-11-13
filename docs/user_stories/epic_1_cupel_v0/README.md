@@ -117,7 +117,7 @@ How the lanes share one branch:
 | element ids (shared) | `cupel-nav-traces`, `cupel-nav-datasets` (1.16), `cupel-nav-experiments` (1.17), `flash-error`, `cupel-span-panel` (1.12) |
 | router macro | `Cupel.Router.cupel_dashboard(path, opts)`, `Cupel.Router.cupel_mcp(path, opts)` (1.19) (`lib/cupel/router.ex`) |
 | MCP tools | `search_traces`, `get_trace`, `usage_summary` (1.19); `list_datasets`, `add_span_to_dataset`, `list_experiments`, `experiment_summary`, `compare_experiments` (1.20); `load_guide` on every mount, `describe_tables` and `query_sql` on a dev mount only (1.21) |
-| resolver | `Cupel.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
+| resolver | `Cupel.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]`, optional `can_edit?(user) :: boolean` (default: every viewer may edit; hardening #11 item 22) |
 | LiveViews | `Cupel.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/cupel/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
 | telemetry events | `[:cupel, :writer, :flush]`, `[:cupel, :writer, :dropped]`, `[:cupel, :writer, :insert_error]` (gap analysis G6: one per failed insert attempt, metadata `reason` kind, `attempt`, `backoff_ms`), `[:cupel, :pruner, :run]`, `[:cupel, :eval, :example]`, `[:cupel, :internal_error]`, `[:cupel, :tree, :down]`, `[:cupel, :tree, :up]` (1.18), `[:cupel, :resolver, :error]` (1.10), `[:cupel, :mcp, :call]` (1.19); every event's metadata carries `name:`, the instance name, so a handler (and an async test) filters on it |
@@ -182,7 +182,7 @@ Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while t
    columns, with the difference.
 8. **Warnings they can act on.** "No redactor is configured. Message content is stored as
    sent." (boot log and a banner on the trace list, 1.4 and 1.11) tells them to set
-   `:redactors`. "No price for model X: cost is blank." tells them to add it to `:prices`.
+   `:redactors`. `No price for model "X": cost is blank.` tells them to add it to `:prices`.
 9. **Phone width.** At 390 px the trace list and detail are readable (one column, span tree
    collapses to a list); comparing experiments is desktop only and says so.
 
@@ -233,7 +233,7 @@ and a review finding against one is fixed in the story that broke it.
    database or restart, goes through `Cupel.Backoff` with jitter, so nodes never retry in
    lock step. No public function raises
    because of Cupel's own code (only the host's own exception leaves `trace/3` and
-   `span/3`). Span size, the writer's mailbox and memory, and each stored field are bounded, so it
+   `span/3`). Span size, the writer's mailbox (messages and bytes) and buffer, and each stored field are bounded, so it
    cannot exhaust the host's memory; truncation runs after redaction, never before. Inside, a crashed writer, pruner or eval task is simply restarted
    or recorded as an error. US-1.18 owns this; every other story keeps to it.
 7. **Telemetry, not logging, for runtime signals.** Drops, flushes, prunes and eval progress are

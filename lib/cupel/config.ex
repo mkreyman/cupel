@@ -8,7 +8,8 @@ defmodule Cupel.Config do
   @schema [
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
-    prefix: [type: :string, default: "public"],
+    # A plain schema name (Cupel.Migration.prefix?/1), since it is interpolated into SQL.
+    prefix: [type: :prefix, default: "public"],
     # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
     dashboard_query_timeout: [type: :pos_integer, default: 5_000],
     dashboard_store: [type: :module, default: Cupel.Store],
@@ -27,8 +28,14 @@ defmodule Cupel.Config do
     # max_restarts times in max_seconds, then the Guardian restarts it with backoff.
     max_field_bytes: [type: :pos_integer, default: 65_536],
     # The writer's buffer, by the bytes it counts itself (:erlang.external_size/1 of each
-    # buffered span), so large off-heap binaries count too.
-    max_writer_bytes: [type: :pos_integer, default: 268_435_456],
+    # buffered span, and of the batch in flight), so large off-heap binaries count too. The
+    # spans sent to the writer and not yet taken in are bounded by the same number
+    # (writer_bytes below), so one instance holds at most about twice this (hardening #11
+    # items 9 and 12, #12 review 13).
+    max_writer_bytes: [type: :pos_integer, default: 33_554_432],
+    # One span, by :erlang.external_size/1 after redaction and the max_field_bytes bound
+    # (hardening #11 item 11).
+    max_span_bytes: [type: :pos_integer, default: 1_048_576],
     max_restarts: [type: :non_neg_integer, default: 3],
     max_seconds: [type: :pos_integer, default: 5],
     restart_backoff_min_ms: [type: :pos_integer, default: 1_000],
@@ -50,7 +57,12 @@ defmodule Cupel.Config do
 
   @keys Keyword.keys(@schema)
 
-  defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end)
+  # writer_bytes is no option: validate!/1 sets it to a fresh :counters ref, the bytes sent
+  # to the instance's writer and not yet taken in (hardening #11 item 9). Callers of
+  # Cupel.Writer.enqueue/2 add to it and the writer subtracts, so the overload gate counts
+  # off-heap binaries, which Process.info(:memory) does not.
+  defstruct Enum.map(@schema, fn {key, spec} -> {key, Keyword.get(spec, :default)} end) ++
+              [writer_bytes: nil]
 
   @type t :: %__MODULE__{
           name: atom(),
@@ -71,6 +83,7 @@ defmodule Cupel.Config do
           prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}},
           max_field_bytes: pos_integer(),
           max_writer_bytes: pos_integer(),
+          max_span_bytes: pos_integer(),
           max_restarts: non_neg_integer(),
           max_seconds: pos_integer(),
           restart_backoff_min_ms: pos_integer(),
@@ -82,7 +95,8 @@ defmodule Cupel.Config do
           mcp_max_result_bytes: pos_integer(),
           eval_concurrency: pos_integer(),
           eval_timeout_ms: pos_integer(),
-          now: (-> DateTime.t())
+          now: (-> DateTime.t()),
+          writer_bytes: :counters.counters_ref() | nil
         }
 
   @type type ::
@@ -95,6 +109,7 @@ defmodule Cupel.Config do
           | {:list, type()}
           | {:in, [term()]}
           | {:fun, non_neg_integer()}
+          | :prefix
           | :redactors
           | :retention
           | :prices
@@ -105,8 +120,9 @@ defmodule Cupel.Config do
 
   @doc """
   Validates `opts` and returns a `%Cupel.Config{}`, filling every key not given with its
-  default. Raises `ArgumentError` naming the option on an unknown key, a missing required
-  key or a value of the wrong type.
+  default, with a new writer byte counter. Raises `ArgumentError` naming the option on an
+  unknown key, a missing required key or a value of the wrong type, and on an Ecto repo
+  whose adapter is not `Ecto.Adapters.Postgres`.
   """
   @spec validate!(keyword()) :: t()
   def validate!(opts) when is_list(opts) do
@@ -125,10 +141,13 @@ defmodule Cupel.Config do
     end)
 
     Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
+    check_adapter!(Keyword.fetch!(opts, :repo))
 
     opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
 
-    struct!(__MODULE__, opts)
+    # Not :write_concurrency: Cupel.Writer's gate adds and then reads, which needs reads
+    # that see every add before them (hardening #12 review 4).
+    struct!(__MODULE__, [writer_bytes: :counters.new(1, [])] ++ opts)
   end
 
   def validate!(opts) do
@@ -143,8 +162,10 @@ defmodule Cupel.Config do
   def put(%__MODULE__{name: name} = config) do
     key = {__MODULE__, name}
 
-    # A restart with the same opts writes an equal struct; skip the write so the
-    # persistent_term global GC only runs when the configuration really changed.
+    # Skip a write of an equal struct, so the persistent_term global GC only runs when the
+    # configuration changed. Each start_link validates anew and so carries a new
+    # writer_bytes counter, which the writer started with it shares: an instance restarted
+    # by its host's supervisor writes once.
     case :persistent_term.get(key, nil) do
       ^config -> :ok
       _ -> :persistent_term.put(key, config)
@@ -186,6 +207,23 @@ defmodule Cupel.Config do
 
   defp raise_missing(key), do: raise(ArgumentError, "Cupel needs #{inspect(key)}")
 
+  # Cupel's SQL (jsonb, ON CONFLICT, MATERIALIZED, DO blocks) is Postgres only (hardening
+  # #11 item 15). Only a loaded Ecto repo is asked: a module that is not loaded, or does not
+  # export __adapter__/0 (a test double), is left to fail at its first query as before.
+  defp check_adapter!(repo) do
+    if Code.ensure_loaded?(repo) and function_exported?(repo, :__adapter__, 0) do
+      case repo.__adapter__() do
+        Ecto.Adapters.Postgres ->
+          :ok
+
+        adapter ->
+          raise ArgumentError,
+                "Cupel needs a Postgres repo: #{inspect(repo)} uses #{inspect(adapter)}, " <>
+                  "and Cupel's tables and queries need Ecto.Adapters.Postgres"
+      end
+    end
+  end
+
   defp check_type!(key, value, type) do
     unless valid?(value, type) do
       raise ArgumentError,
@@ -202,6 +240,7 @@ defmodule Cupel.Config do
   defp valid?(value, {:list, t}), do: is_list(value) and Enum.all?(value, &valid?(&1, t))
   defp valid?(value, {:in, values}), do: value in values
   defp valid?(value, {:fun, arity}), do: is_function(value, arity)
+  defp valid?(value, :prefix), do: Cupel.Migration.prefix?(value)
 
   defp valid?(value, :prices),
     do: is_map(value) and not is_struct(value) and Enum.all?(Map.keys(value), &is_binary/1)
@@ -286,6 +325,10 @@ defmodule Cupel.Config do
   defp describe({:list, t}), do: "a list of #{plural(t)}"
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
+
+  defp describe(:prefix),
+    do: "a schema name matching #{Cupel.Migration.prefix_format()}"
+
   defp describe(:prices), do: "a map of model name strings to %{input: price, output: price}"
   defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
 

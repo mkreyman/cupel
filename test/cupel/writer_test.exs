@@ -416,6 +416,41 @@ defmodule Cupel.WriterTest do
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
   end
 
+  # Hardening #12 review 3: a batch whose insert outlives the deadline (a slow database, or
+  # a refused row's bisection over a slow link) is retried in halves, so the writer always
+  # gets a batch through that one insert can finish, and grows back after successes.
+  test "a timed-out batch is retried in halves until one fits, then the size grows back" do
+    test = self()
+
+    # Inserts of more than 2 spans never answer; 2 or fewer succeed.
+    insert = fn spans, _ ->
+      send(test, {:attempt, length(spans)})
+
+      if length(spans) > 2,
+        do: Process.sleep(:infinity),
+        else: {:ok, %{inserted: length(spans), invalid: 0}}
+    end
+
+    writer = start_writer(insert_fun: insert, writer_batch_size: 8, rand: & &1)
+    :sys.suspend(writer)
+    for _ <- 1..16, do: enqueue(span(%{}), server: writer)
+    :sys.resume(writer)
+
+    for size <- [8, 4] do
+      assert_receive {:attempt, ^size}, 1_000
+      assert_receive {:scheduled, {:insert_deadline, ref}, _}, 1_000
+      send(writer, {:insert_deadline, ref})
+      assert_receive {:scheduled, {:retry, retry}, _}, 1_000
+      send(writer, {:retry, retry})
+    end
+
+    # 2 fits; each success doubles the batch again, up to writer_batch_size.
+    assert_receive {:attempt, 2}, 1_000
+    assert_receive {:attempt, 4}, 1_000
+    assert_receive {:event, [:cupel, :writer, :flush], %{count: 2}, _}, 1_000
+    assert %{in_flight: 4} = Writer.stats(writer)
+  end
+
   # TC-1.5.6
   test "the buffer drops the oldest past its bound" do
     {insert, agent} = scripted_insert([{:error, :unavailable}])
@@ -662,6 +697,213 @@ defmodule Cupel.WriterTest do
   test "the writer's child spec waits for the drain" do
     config = config(writer_insert_timeout_ms: 2_000)
     assert %{shutdown: 3_000} = Writer.child_spec(config: config)
+  end
+
+  # Hardening #11 items 9, 11, 5 and 12: the caller redacts, bounds and sizes the span; the
+  # overload gate counts the bytes in flight to the writer, off-heap binaries included.
+  describe "the caller bounds and the byte gate" do
+    defp mailbox_spans(writer) do
+      {:messages, messages} = Process.info(Process.whereis(writer), :messages)
+      for {:"$gen_cast", {:span, span, _size}} <- messages, do: span
+    end
+
+    defp pending_bytes(writer) do
+      %Cupel.Config{writer_bytes: counter} = Process.get({:writer_config, writer})
+      :counters.get(counter, 1)
+    end
+
+    test "a span's fields are bounded before it is sent to the writer" do
+      writer = start_writer(insert_fun: reporting_insert(), max_field_bytes: 1_024)
+      :sys.suspend(writer)
+
+      big = String.duplicate("x", 200_000)
+      enqueue(span(%{output: big, error: big}), server: writer)
+
+      assert [%{output: %{"cupel.truncated" => true, "bytes" => 200_000}, error: error}] =
+               mailbox_spans(writer)
+
+      assert byte_size(error) < 1_100
+      :sys.resume(writer)
+    end
+
+    test "the gate counts the bytes sent and not yet taken, off-heap binaries included" do
+      writer =
+        start_writer(
+          insert_fun: reporting_insert(),
+          max_writer_bytes: 1_000_000,
+          max_field_bytes: 1_000_000,
+          writer_batch_size: 100
+        )
+
+      :sys.suspend(writer)
+      blob = :crypto.strong_rand_bytes(300_000)
+
+      for _ <- 1..3, do: enqueue(span(%{output: blob}), server: writer)
+      refute_received {:event, _, _, %{reason: :overloaded}}
+
+      enqueue(span(%{output: blob}), server: writer)
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :overloaded, writer: ^writer}},
+                     1_000
+
+      assert pending_bytes(writer) > 900_000
+      :sys.resume(writer)
+      assert %{buffered: 3} = Writer.stats(writer)
+      assert pending_bytes(writer) == 0
+
+      # Taken in, the bytes no longer count against the gate (the buffer bounds them).
+      enqueue(span(%{output: "small"}), server: writer)
+      assert %{buffered: 4} = Writer.stats(writer)
+      refute_received {:event, _, _, %{reason: :overloaded}}
+    end
+
+    # Hardening #12 review 4: the gate adds first and checks the sum, so callers running at
+    # once cannot all pass on one reading.
+    test "concurrent callers never send more than max_writer_bytes" do
+      writer =
+        start_writer(
+          insert_fun: reporting_insert(),
+          max_writer_bytes: 1_000_000,
+          max_field_bytes: 1_000_000,
+          writer_batch_size: 100
+        )
+
+      config = Process.get({:writer_config, writer})
+      :sys.suspend(writer)
+      blob = :crypto.strong_rand_bytes(300_000)
+
+      tasks =
+        for _ <- 1..64 do
+          Task.async(fn ->
+            receive do
+              :go -> Writer.enqueue(span(%{output: blob}), server: writer, config: config)
+            end
+          end)
+        end
+
+      Enum.each(tasks, &send(&1.pid, :go))
+      Task.await_many(tasks, 5_000)
+
+      assert pending_bytes(writer) <= 1_000_000
+      assert length(mailbox_spans(writer)) <= 3
+      :sys.resume(writer)
+    end
+
+    # Hardening #12 review 13: the batch in flight counts against max_writer_bytes, so the
+    # buffer and that batch together stay inside it.
+    test "the buffer and the batch in flight together stay inside max_writer_bytes" do
+      hanging = fn _, _ -> Process.sleep(:infinity) end
+
+      writer =
+        start_writer(
+          insert_fun: hanging,
+          max_writer_bytes: 1_000_000,
+          max_field_bytes: 1_000_000,
+          writer_batch_size: 2
+        )
+
+      blob = :crypto.strong_rand_bytes(300_000)
+      for _ <- 1..2, do: enqueue(span(%{output: blob}), server: writer)
+      assert %{in_flight: 2, buffered: 0} = Writer.stats(writer)
+
+      :sys.suspend(writer)
+      for _ <- 1..3, do: enqueue(span(%{output: blob}), server: writer)
+      :sys.resume(writer)
+
+      assert %{in_flight: 2, buffered: 1} = Writer.stats(writer)
+    end
+
+    test "a restarted writer starts its byte count at zero" do
+      writer = start_writer(insert_fun: reporting_insert())
+      %Cupel.Config{writer_bytes: counter} = Process.get({:writer_config, writer})
+      :counters.add(counter, 1, 5_000)
+
+      pid = Process.whereis(writer)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+
+      assert wait_restarted(writer, pid) != pid
+      assert pending_bytes(writer) == 0
+    end
+
+    test "a span larger than max_span_bytes before bounding is stored truncated (item 11)" do
+      writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 1)
+      image = Base.encode64(:crypto.strong_rand_bytes(900_000))
+
+      enqueue(span(%{input: image}), server: writer)
+
+      assert_receive {:inserted, [%{input: %{"cupel.truncated" => true, "head" => head}}]},
+                     1_000
+
+      assert byte_size(head) == 65_536
+      refute_received {:event, _, _, %{reason: :too_large}}
+    end
+
+    test "a span still over max_span_bytes after bounding is dropped as too large" do
+      writer =
+        start_writer(
+          insert_fun: reporting_insert(),
+          max_field_bytes: 1_000_000,
+          max_span_bytes: 100_000
+        )
+
+      enqueue(span(%{input: String.duplicate("x", 200_000)}), server: writer)
+
+      assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
+                      %{reason: :too_large, writer: ^writer}},
+                     1_000
+
+      assert pending_bytes(writer) == 0
+    end
+
+    test "name, model and provider are cut to 1 KB; scope is not cut (item 5)" do
+      writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 1)
+      long = String.duplicate("é", 3_000)
+
+      enqueue(span(%{name: long, model: long, provider: long}), server: writer)
+      assert_receive {:inserted, [stored]}, 1_000
+
+      for field <- [:name, :model, :provider] do
+        value = Map.fetch!(stored, field)
+        assert String.valid?(value)
+        assert byte_size(value) < 1_100
+        assert value =~ "(truncated, 6000 bytes)"
+      end
+
+      scope = String.duplicate("s", 2_000)
+      enqueue(span(%{scope: scope}), server: writer)
+      assert_receive {:inserted, [%{scope: ^scope}]}, 1_000
+    end
+  end
+
+  # Hardening #11 item 8: a span Postgres refuses is counted invalid; the batch is not
+  # retried and nothing else waits behind it.
+  test "a span the database refuses does not hold the buffer" do
+    writer = start_writer(insert_fun: &Cupel.Store.insert_all/2)
+    Sandbox.allow(Repo, self(), Process.whereis(writer))
+
+    enqueue(span(%{scope: Base.encode16(:crypto.strong_rand_bytes(1_500))}), server: writer)
+    enqueue(span(%{input: ["a" | "b"]}), server: writer)
+    enqueue(span(%{}), server: writer)
+    assert Writer.flush(writer) == :ok
+
+    assert_receive {:event, [:cupel, :writer, :flush], %{count: 1, invalid: 2}, _}, 1_000
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+    refute_received {:event, [:cupel, :writer, :insert_error], _, _}
+  end
+
+  # Waits, without sleeping, until the supervisor has restarted the writer under its name.
+  defp wait_restarted(writer, old) do
+    case Process.whereis(writer) do
+      pid when is_pid(pid) and pid != old ->
+        _ = Writer.stats(writer)
+        pid
+
+      _ ->
+        wait_restarted(writer, old)
+    end
   end
 
   # Waits until the attempt in flight has settled, without sleeping: a stats call is

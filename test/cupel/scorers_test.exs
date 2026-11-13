@@ -66,7 +66,9 @@ defmodule Cupel.ScorersTest do
       assert scores["bool"] == %{"score" => 0.0, "details" => %{}}
       assert scores["err"] == %{"error" => ":no_answer"}
       assert %{"error" => message} = scores["boom"]
-      assert message =~ "scorer exploded"
+      # score_example/3 runs with no instance, so no host app: the message is withheld
+      # (hardening #12 review 1).
+      assert message == "(message withheld, raised in Cupel.ScorersTest.Boom.score/3)"
       assert map_size(scores) == 4
     end
 
@@ -122,8 +124,11 @@ defmodule Cupel.ScorersTest do
           {Odd, name: "details", reply: {:ok, 1.0, %{"r" => <<0xFF>>}}}
         ])
 
-      assert scores["nul"] == %{"error" => "a�b"}
-      assert scores["bad"] == %{"error" => "c�"}
+      # With no host app a raise's message is withheld, so its bytes never arrive here;
+      # Cupel.EvalsTest covers a host app's message with a NUL byte through run/4.
+      assert scores["nul"]["error"] =~ "(message withheld, raised in "
+      assert scores["bad"]["error"] =~ "(message withheld, raised in "
+      assert scores["err"] == %{"error" => "x�y"}
       assert scores["details"] == %{"error" => "scorer details are not JSON-encodable"}
 
       for {_name, %{"error" => message}} <- scores do

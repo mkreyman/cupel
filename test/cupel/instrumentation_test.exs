@@ -100,7 +100,9 @@ defmodule Cupel.InstrumentationTest do
 
       assert_received {:span, span}
       assert span.status == :error
-      assert span.error == "** (RuntimeError) boom"
+      # A sink with no instance started has no host app, so no message is kept (hardening
+      # #12 review 1); Cupel.PhiRedactionTest covers a host app's message kept.
+      assert span.error =~ "** (RuntimeError) (message withheld, raised in anonymous fn/0 in "
       assert span.attributes["exception.stacktrace"] =~ "instrumentation_test.exs"
       assert Context.current() == nil
     end
@@ -420,7 +422,7 @@ defmodule Cupel.InstrumentationTest do
 
   defp cast_names(writer) do
     {:messages, messages} = Process.info(writer, :messages)
-    for {:"$gen_cast", {:span, span}} <- messages, do: span.name
+    for {:"$gen_cast", {:span, span, _size}} <- messages, do: span.name
   end
 
   test "an :instance of true or false is ignored like nil" do

@@ -1,1 +1,2 @@
-Here is my verdict: {"score": 0.5, "reason": "partly right"} Thanks.
+Here is my verdict, after reading the output twice:
+{"score": 0.5, "reason": "partly right"}

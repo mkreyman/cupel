@@ -30,6 +30,11 @@ defmodule Cupel.Test.Router do
 
     cupel_mcp "/mcp-locked"
 
+    # Hardening #11 item 22: a resolver with can_edit?/1.
+    cupel_mcp "/mcp-edit",
+      resolver: Cupel.Test.EditResolver,
+      config: {Cupel.Test.DashboardConfig, :build, []}
+
     # G7: a mount that also accepts browser requests from one other origin.
     cupel_mcp "/mcp-origins",
       resolver: Cupel.Test.Resolver,
@@ -56,6 +61,20 @@ defmodule Cupel.Test.Router do
       now: {Cupel.Test.Clock, :now, []}
 
     cupel_dashboard "/locked", as: :cupel_locked
+
+    # Hardening #11 item 22: a resolver with can_edit?/1.
+    cupel_dashboard "/cupel-edit",
+      resolver: Cupel.Test.EditResolver,
+      config: {Cupel.Test.DashboardConfig, :build, []},
+      now: {Cupel.Test.Clock, :now, []},
+      as: :cupel_edit
+
+    # Hardening #11 item 21: dashboard reads go to a read replica.
+    cupel_dashboard "/cupel-replica",
+      resolver: Cupel.Test.Resolver,
+      config: {Cupel.Test.DashboardConfig, :build, []},
+      dashboard_repo: Cupel.Test.ReplicaRepo,
+      as: :cupel_replica
 
     # The default :config builder pointed at an instance no test starts.
     cupel_dashboard "/unstarted",

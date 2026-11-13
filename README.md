@@ -16,13 +16,20 @@ you can still send the same traces to Arize Phoenix or Langfuse.
 
 ```elixir
 def deps do
-  [{:cupel, github: "mkreyman/cupel"}]
+  [{:cupel, "~> 0.1"}]
 end
 ```
 
+Cupel needs Elixir 1.17 or later on OTP 26 or later, and PostgreSQL 12 or later (the pruner
+uses a `MATERIALIZED` common table expression). CI tests the oldest and newest of each, and
+once with every runtime dependency, the optional OpenTelemetry ones included, at the lowest
+version `mix.exs` allows.
+
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
-version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration:
+version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
+version 3 adds the trace list's indexes, built `CONCURRENTLY` so a large table keeps taking
+inserts, which needs a migration without a DDL transaction or migration lock:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -38,13 +45,24 @@ defmodule MyApp.Repo.Migrations.AddCupelEvals do
   def up, do: Cupel.Migration.up(version: 2)
   def down, do: Cupel.Migration.down(version: 2)
 end
+
+defmodule MyApp.Repo.Migrations.AddCupelTraceIndexes do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def up, do: Cupel.Migration.up(version: 3)
+  def down, do: Cupel.Migration.down(version: 3)
+end
 ```
 
 `up(version: 2)` also applies version 1 when it is missing, and `down(version: 2)` removes
-only the eval tables.
+only the eval tables. Without the two attributes, version 3 still builds on an empty
+`cupel_spans` and raises naming them when the table holds rows.
 
 Pass `prefix: "cupel"` to both calls to keep the tables in their own Postgres schema, and
-give Cupel the same `prefix:` option.
+give Cupel the same `prefix:` option. A prefix is a plain schema name: a letter or `_`, then
+up to 62 letters, digits or `_`.
 
 Then add Cupel to your application's supervision tree, after your repo:
 
@@ -55,11 +73,20 @@ children = [
 ]
 ```
 
+Spans are written in batches, at most a second after they end. A script or release task
+that exits right after its work calls `Cupel.flush()` first. While the database is
+unreachable Cupel buffers up to `max_writer_bytes` (default 32 MiB, the batch being
+inserted included) and drops the oldest spans past it; size it for the node, since an
+instance can hold about twice that (the buffer, and the spans on their way to it).
+
 ## Redaction
 
 Configure redactors on the child spec; they run on every span in the process that
 records it, before the span reaches Cupel's writer, so unredacted content never sits in a
-Cupel process or reaches the database:
+Cupel process or reaches the database. Recording a span never waits on the database, but
+it does wait on the redactors, which have no time limit: a slow pattern or a custom
+redactor that loops delays the request that records the span. `Mask` drops a span rather
+than run into PCRE's backtracking limit; a custom redactor must bound its own work.
 
 ```elixir
 {Cupel,
@@ -72,7 +99,21 @@ Cupel process or reaches the database:
 ```
 
 `Mask` and `HashContent` cover a span's input, output, attributes and error text;
-`DropKeys` removes map entries from input, output and attributes. `HashContent` keeps a
+`DropKeys` removes map entries from input, output and attributes (also inside strings that
+hold a JSON object or array, such as tool-call arguments), and does not touch error
+text. For spans Cupel captures itself (`Cupel.trace/3`, `Cupel.span/3`, eval tasks and
+scorers), the error text and stack trace never quote the call's arguments or the value it
+failed on: frames show arity, and an exception is described from its fields, each term
+shown as its shape (`<binary>`, `<integer>`, ...), never from its message. That holds for
+Elixir's exceptions and for your dependencies' (an `Ecto.InvalidChangesetError` quoting
+the changeset, a `Postgrex.Error` quoting `Key (ssn)=(...)`). An exception's message is
+stored as raised, cut to 1 KB, only when it was raised in your application's own code:
+the top stack frame's module belongs to the application of the repo Cupel was started
+with (`raise "..."` or your exception's `message/1` there). With no instance started, as
+with `Cupel.Evals.score_example/3` or `Cupel.Scorers.Judge` called directly, no message
+is kept. A span that comes in through
+`Cupel.OpenTelemetry.Exporter` stores the OTel status message as your instrumentation set
+it: `Mask` or `HashContent` cover that text, `DropKeys` does not. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,
 finish reason, request ids) readable. The same redactors run over the examples you add
 with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and
@@ -106,8 +147,14 @@ end
 ```
 
 ```sh
-mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME]
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME] \
+  [--fail-on-error] [--min-score helpful=0.8]
 ```
+
+In CI, `--fail-on-error` exits 2 when an example errored or timed out, and each
+`--min-score SCORER=X` exits 2 when that scorer's mean is below X. With either flag, an
+experiment left unfinished (another run of it holds some examples) also exits 2, since its
+counts cover only part of the dataset. Without them the task exits 0 even when examples fail.
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass
@@ -119,7 +166,8 @@ the experiment and runs only the examples without a result. Change `task_version
 
 Mount the MCP endpoint in your router, behind the pipeline that authenticates your API
 callers. Access is decided by the same resolver as the dashboard, and every tool sees
-only the viewer's scopes:
+only the viewer's scopes. `add_span_to_dataset`, the one tool that writes, also needs the
+resolver's optional `can_edit?/1` to answer `true` when the resolver defines it:
 
 ```elixir
 scope "/" do
@@ -141,10 +189,14 @@ dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, wh
 default returns only the examples whose scores changed between two experiments.
 `load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
 question. Span input and output, and example inputs, expected values and outputs, stay out
-of tool results unless you start Cupel with `mcp_include_content: true`, and each result
-is capped at `mcp_max_result_bytes` (default 32,768).
+of tool results unless you start Cupel with `mcp_include_content: true` (the dev-only
+`query_sql` refuses to run without it), and each result or error text is capped at
+`mcp_max_result_bytes` (default 32,768).
 
-On a development host, mount with `allow_dev: true` and connect Claude Code with:
+On a development host, mount with `allow_dev: true` and connect Claude Code with the
+loopback address (`allow_dev` lets in only a request whose host and peer address are both
+loopback, so a dev server bound to `0.0.0.0` stays closed to other machines; behind a
+proxy, use a resolver):
 
 ```sh
 claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
@@ -172,6 +224,7 @@ claude mcp add --transport http cupel https://myapp.example/cupel/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-Status: in development. See `docs/DESIGN.md` and `docs/user_stories/`.
+Status: 0.1, the first public release. The API can change before 1.0; every change is listed
+in `CHANGELOG.md`. Report a security problem privately, as `SECURITY.md` says.
 
 License: Apache-2.0.

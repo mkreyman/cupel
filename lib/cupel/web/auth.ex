@@ -23,6 +23,7 @@ defmodule Cupel.Web.Auth do
   # :allowed_origins is cupel_mcp's only (G7): the origins a browser may call it from.
   @type access_opts :: %{
           optional(:allowed_origins) => [origin()],
+          optional(:dashboard_repo) => module() | nil,
           required(:resolver) => module() | nil,
           required(:allow_dev) => boolean(),
           required(:env) => atom(),
@@ -37,6 +38,9 @@ defmodule Cupel.Web.Auth do
   @type origin :: {String.t(), String.t(), :inet.port_number()}
 
   @type reason :: nil | :no_resolver | :refused | :not_started
+
+  # Seconds a session's issue time may be ahead of this node's clock and still be fresh.
+  @max_clock_skew 300
   @type access :: %{required(String.t()) => boolean() | reason() | :all | [String.t()]}
 
   @messages %{
@@ -49,6 +53,13 @@ defmodule Cupel.Web.Auth do
   @doc "The string the forbidden page shows for a refusal `reason`."
   @spec message(:no_resolver | :refused | :not_started) :: String.t()
   def message(reason), do: Map.fetch!(@messages, reason)
+
+  @doc """
+  The string shown, on the dashboard and as the MCP tool error, to a viewer who may read but
+  not change datasets (`c:Cupel.Resolver.can_edit?/1` answered `false`).
+  """
+  @spec read_only_message() :: String.t()
+  def read_only_message, do: "Your access to Cupel lets you view datasets but not change them."
 
   @doc """
   The default `:config` builder: the configuration of the instance started as `name`
@@ -106,14 +117,23 @@ defmodule Cupel.Web.Auth do
     end
   end
 
-  defp decide(_conn, %{resolver: nil, allow_dev: true, env: :dev}), do: allowed(:all)
+  # allow_dev lets everyone in with every scope, so it applies only to a request from this
+  # machine to this machine (hardening #11 item 19): the Host header and the peer address
+  # are both loopback. A dev server bound to 0.0.0.0 (Docker) or a staging box built in
+  # :dev is reached by another host name or from another address and is refused; a DNS
+  # rebinding page sends its own name as Host. Behind a proxy the peer is the proxy, so a
+  # proxied dev setup needs a resolver.
+  defp decide(conn, %{resolver: nil, allow_dev: true, env: :dev}) do
+    if local_request?(conn), do: allowed(:all, true), else: refused(:no_resolver)
+  end
+
   defp decide(_conn, %{resolver: nil}), do: refused(:no_resolver)
 
   defp decide(conn, %{resolver: resolver} = access) do
     with {:ok, user} <- invoke(:user, fn -> resolver.user(conn) end),
          {:ok, true} <- invoke(:can_view?, fn -> resolver.can_view?(user) end, &boolean/1),
          {:ok, scopes} <- invoke(:scopes, fn -> resolver.scopes(user) end, &scopes/1) do
-      allowed(scopes)
+      allowed(scopes, can_edit?(conn, access, user))
     else
       {:ok, false} ->
         refused(:refused)
@@ -124,8 +144,32 @@ defmodule Cupel.Web.Auth do
     end
   end
 
-  defp allowed(scopes), do: %{"allowed" => true, "reason" => nil, "scopes" => scopes}
-  defp refused(reason), do: %{"allowed" => false, "reason" => reason, "scopes" => []}
+  # Who may change datasets (hardening #11 item 22). A resolver without the optional
+  # can_edit?/1 lets every viewer edit, as before; one with it is asked only after the
+  # viewer is allowed in. A can_edit?/1 that fails denies edit alone, with telemetry: the
+  # viewer keeps read access.
+  defp can_edit?(conn, %{resolver: resolver} = access, user) do
+    with true <- Code.ensure_loaded?(resolver) and function_exported?(resolver, :can_edit?, 1),
+         {:error, callback, reason} <-
+           invoke(:can_edit?, fn -> resolver.can_edit?(user) end, &boolean/1) do
+      emit_error(conn, access, callback, reason)
+      false
+    else
+      false -> true
+      {:ok, can_edit?} -> can_edit?
+    end
+  end
+
+  defp local_request?(%Plug.Conn{host: host, remote_ip: remote_ip}) when is_binary(host),
+    do: Cupel.Router.loopback?(Cupel.Router.host(host)) and Cupel.Router.loopback_ip?(remote_ip)
+
+  defp local_request?(_conn), do: false
+
+  defp allowed(scopes, can_edit?),
+    do: %{"allowed" => true, "reason" => nil, "scopes" => scopes, "can_edit" => can_edit?}
+
+  defp refused(reason),
+    do: %{"allowed" => false, "reason" => reason, "scopes" => [], "can_edit" => false}
 
   defp invoke(callback, fun, validate \\ &{:ok, &1}) do
     case validate.(fun.()) do
@@ -183,8 +227,10 @@ defmodule Cupel.Web.Auth do
   @doc """
   Whether the access decision in a LiveView `session` is younger than its max age. A
   session without an issue time, a max age or a clock (signed before they existed) is not.
-  A decision from a clock ahead of this node's counts as fresh, so nodes whose clocks
-  differ by a little never reload each other's sessions in a loop.
+  A decision from a clock up to 300 s ahead of this node's counts as fresh, so nodes whose
+  clocks differ by a little never reload each other's sessions in a loop; one further
+  ahead does not, so a node whose clock runs hours fast cannot mint a session that stays
+  fresh for those hours plus the max age (hardening #11 item 24).
   """
   @spec fresh?(map()) :: boolean()
   def fresh?(
@@ -195,7 +241,8 @@ defmodule Cupel.Web.Auth do
         } = session
       )
       when is_integer(issued_at) and is_integer(max_age) do
-    unix_now(mfa, session) - issued_at <= max_age
+    age = unix_now(mfa, session) - issued_at
+    age <= max_age and -age <= @max_clock_skew
   end
 
   def fresh?(_session), do: false
@@ -204,7 +251,7 @@ defmodule Cupel.Web.Auth do
 
   @doc """
   The `on_mount` hook every dashboard LiveView runs last. Assigns `@cupel_scopes`,
-  `@cupel_config`, `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
+  `@cupel_can_edit`, `@cupel_config` (reads), `@cupel_write_config` (writes), `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
   redirects anyone else to `<path>/forbidden`. A session older than its max age mounts
   with no scopes and is redirected to its own URL with a full page load (see above).
   """
@@ -213,7 +260,7 @@ defmodule Cupel.Web.Auth do
   def on_mount(:default, _params, session, socket) do
     case session do
       %{
-        "cupel_access" => %{"allowed" => true, "scopes" => scopes},
+        "cupel_access" => %{"allowed" => true, "scopes" => scopes} = access,
         "cupel_path" => path,
         "cupel_config" => mfa,
         "cupel_live_socket_path" => socket_path
@@ -228,8 +275,12 @@ defmodule Cupel.Web.Auth do
              socket
              |> assign(
                cupel_scopes: if(expired?, do: [], else: scopes),
+               # A session signed before can_edit existed carries none, and is read-only
+               # until its next page load decides again.
+               cupel_can_edit: not expired? and Map.get(access, "can_edit") == true,
                cupel_session_expired: expired?,
-               cupel_config: config,
+               cupel_config: read_config(config, session),
+               cupel_write_config: config,
                cupel_path: path,
                cupel_live_socket_path: socket_path,
                cupel_nav: nil
@@ -238,6 +289,11 @@ defmodule Cupel.Web.Auth do
                :cupel_session_age,
                :handle_params,
                &reload_expired(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_dead_render,
+               :handle_params,
+               &skip_dead_render/3
              )
              |> Phoenix.LiveView.attach_hook(
                :cupel_session_age_events,
@@ -260,6 +316,21 @@ defmodule Cupel.Web.Auth do
       _ ->
         {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
     end
+  end
+
+  # Reads go through the mount's dashboard_repo when it has one (hardening #11 item 21); the
+  # two dashboard writes use @cupel_write_config, the instance's own repo.
+  defp read_config(config, %{"cupel_dashboard_repo" => repo}) when is_atom(repo) and repo != nil,
+    do: %{config | repo: repo}
+
+  defp read_config(config, _session), do: config
+
+  # The second handle_params hook (hardening #11 item 21): the dead (HTTP) render of a page
+  # reads nothing; it stops before the view's own handle_params, so the page renders its
+  # mount state and the connected mount, which follows at once, does the one read. The
+  # session-age hook above it still runs first, so an expired session reloads either way.
+  defp skip_dead_render(_params, _uri, socket) do
+    if Phoenix.LiveView.connected?(socket), do: {:cont, socket}, else: {:halt, socket}
   end
 
   # The handle_params hook: a session that was expired at mount, or has expired since,

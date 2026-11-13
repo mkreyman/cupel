@@ -16,7 +16,7 @@ All notable changes to this project are documented in this file. The format foll
   and `mix dev` runs a demo host on port 4040 (US-1.10).
 - `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
   its own migration, creating `cupel_spans` and its indexes; the installed version is the
-  table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
+  table comment (`Cupel.Migration.migrated_version!/2`). `Cupel.Span` and `Span.to_row/1`,
   the one check that turns a span map into a row (US-1.2).
 - `Cupel.Redactor` behaviour, the `:redactors` option and the built-in redactors
   `Cupel.Redactor.DropKeys`, `Cupel.Redactor.Mask` and `Cupel.Redactor.HashContent`; a
@@ -41,7 +41,7 @@ All notable changes to this project are documented in this file. The format foll
   a Task (US-1.6).
 - `:prices` option (USD per 1M input and output tokens per model) and `Cupel.Cost`: the
   writer sets each LLM span's cost after redaction, leaves it blank for an unpriced model,
-  and logs "No price for model X: cost is blank." once per model (US-1.8).
+  and logs `No price for model "X": cost is blank.` once per model (US-1.8).
 - Retention: each instance runs a pruner that deletes spans older than `:retention`
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
@@ -304,5 +304,237 @@ All notable changes to this project are documented in this file. The format foll
 - Adding a span to a new dataset by name, on the dashboard or over MCP, creates the dataset
   and copies the span in one transaction, so a span or root pruned meanwhile leaves no
   empty dataset (gap analysis, G16).
-- `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
+- `plug` is declared as a dependency (`~> 1.15`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- `Cupel.Redactor.Mask` fails closed when a pattern hits PCRE's match or recursion limit:
+  it raises `Cupel.Redactor.Mask.MatchLimitError`, so the span is dropped as
+  `:redactor_error` instead of stored unmasked (hardening, #11 item 1).
+- A failed span's stack trace shows each frame's arity instead of its arguments, and its
+  error text shows the shape of the term a `MatchError`, `CaseClauseError`, `KeyError`,
+  throw or exit carried (atoms kept, other values as `<binary>`, `<integer>`, ...), with an
+  exception's own message cut to 1 KB, so a DropKeys-only setup no longer stores the
+  values the failed call handled (hardening, #11 item 2).
+- `Cupel.Redactor.DropKeys` also removes keys inside strings that hold a JSON object or
+  array (OpenAI tool-call `arguments`, exporter attributes such as
+  `llm.invocation_parameters`), at any depth; such a string is re-encoded only when an
+  entry was dropped (hardening, #11 item 3).
+- `Cupel.Redactor.HashContent` hashes the string keys of every map that is not a message
+  (a tool result shaped `%{"Jane Doe" => ...}`), hashes a role outside the known set and a
+  part type that is not a short lowercase name, and takes `hash_numbers: true` and
+  `hash_dates: true` to hash numbers and dates; its moduledoc no longer claims more than
+  it does (hardening, #11 item 4).
+- The unpriced-model warning quotes the model (`No price for model "X": cost is blank.`),
+  so a model string carrying a newline or an escape code cannot forge a log line, and a
+  writer warns about and remembers at most 1,000 unpriced models (hardening, #11 item 7).
+- README, `docs/DESIGN.md` and `Cupel.Redactor` say that redactors run in the recording
+  process with no time limit, beside the promise that a request never waits on the
+  database (hardening, #11 item 46).
+- An eval result's error and a scorer's error store the shape of the term a task or
+  scorer failed on (a `MatchError`, a non-string `{:error, reason}`, a throw, an exit, a
+  non-JSON output), never its values; a string reason or an exception's own message is
+  kept, cut to 1 KB. The judge's raised-error text is built the same way
+  (hardening, #11 item 2).
+- The error text of a failed span, eval result, scorer or judge call fails closed: an
+  exception's text is built from its fields (term fields shaped), never from its message,
+  whether Elixir or a dependency defines it, so `Enum.OutOfBoundsError`, the
+  `ArgumentError` Elixir builds from an Erlang `{:badarg, term}`, `File.Error`'s path,
+  `Ecto.InvalidChangesetError`'s changeset, `Ecto.Query.CastError`'s value and
+  `Postgrex.Error`'s `Key (ssn)=(...)` detail no longer store the value. A message is kept
+  only when the top stack frame's module belongs to the host app, the application of the
+  instance's repo, and then only an exception the host app defines keeps `message/1`, an
+  Elixir one keeps its `:message` field, and a dependency's exception the host code raised
+  or re-raised (`raise e`) keeps nothing; otherwise it reads `(message withheld, raised in M.f/a)` with the other
+  fields' shape. With no instance (`Cupel.Evals.score_example/3`, a judge called directly,
+  a span with only a `:sink`) no message is kept (hardening, #12 review 1).
+- `Cupel.Redactor.DropKeys` replaces a string that starts like a JSON object or array, spells
+  a configured key in quotes (`"ssn"`, `\"ssn\"`, `'ssn'`, or through a `\u` escape) and
+  does not decode (tool-call arguments cut off at `max_tokens`, a trailing comma) with
+  `"[DropKeys: undecodable JSON removed]"` instead of storing it as it was; prose that only
+  starts with a bracket keeps its text (hardening, #12 review 2).
+- The pruner works through a backlog at most 10 batches (50,000 rows) per run and, when rows
+  may be left, runs again 5 s later instead of after `prune_interval`; `Cupel.Pruner.prune/2`
+  takes `:max_batches` and returns `more: true` when it stopped there (hardening, #11 item 34)
+- The pruner deletes through `Cupel.Store.guard/1`: a process with no sandbox connection, a
+  repo that is not started or a database failure is `{:error, :unavailable | :timeout}` in
+  the `[:cupel, :pruner, :run]` event, never a crash (hardening, #11 item 35)
+- The pruner reads the instance's `:now` clock (hardening, #11 item 36)
+- The pruner's deletes pass `log: false` and `telemetry_options: [cupel: true]`, so they are
+  not logged as host queries (hardening, #11 item 6)
+- `Cupel.Migration` and the `:prefix` option accept only a plain schema name matching
+  `^[A-Za-z_][A-Za-z0-9_]{0,62}$`, refused with `ArgumentError` before any SQL runs
+  (hardening, #11 item 37)
+- `Cupel.Migration.migrated_version/2` is renamed `migrated_version!/2`, since it raises when
+  its query fails (hardening, #11 item 38)
+- README and DESIGN.md state the PostgreSQL 12 floor (the pruner's `MATERIALIZED` CTE)
+  (hardening, #11 item 40)
+- Cupel installs on Elixir 1.17 / OTP 26 and later, with `ecto_sql ~> 3.12`,
+  `postgrex ~> 0.19`, `plug ~> 1.15`, `jason ~> 1.4`, `decimal ~> 2.0 or ~> 3.0` and
+  `telemetry ~> 1.0`, each the lowest version the suite passes at (hardening, #11 item 41)
+- CI runs the suite on Elixir 1.20 / OTP 28 with Postgres 16 and on Elixir 1.17 / OTP 26
+  with Postgres 12, the latter once more with every runtime dependency at its floor
+  (`CUPEL_LOWEST_DEPS=1`) (hardening, #11 item 42)
+- The lowest-deps job also pins `phoenix_live_view` at 1.2.0 and the optional
+  `opentelemetry_api` 1.5.0 and `opentelemetry` 1.7.0, so every floor `mix.exs` states is a
+  tested one (hardening, #12 review 16)
+- Every GitHub Action in CI is pinned to a full commit SHA, its release tag in a comment
+  (hardening, #11 item 43)
+- The README installs `{:cupel, "~> 0.1"}` from Hex and states the release status
+  (hardening, #11 item 44)
+- `SECURITY.md`: report a vulnerability privately through the repository's Security tab;
+  0.1.x is supported (hardening, #11 item 45)
+- A span the database would never accept no longer stalls the writer: `Span.to_row/1`
+  refuses an improper list, JSON nested more than 64 deep, a Decimal of more than 1,000
+  digits, a `started_at` outside years 1 to 9999 or in another calendar, an id over 128
+  bytes, a scope over 1 KB and a name, model or provider over 2 KB, and rounds `cost` to
+  its column's 10 places; a chunk Postgres still refuses with a data error (SQLSTATE class
+  22, 23 or 54) or that cannot be encoded is split until the refused rows stand alone, the
+  refused rows counted `invalid` (hardening, #11 item 8).
+- The caller of `Cupel.Writer.enqueue/2` bounds each field (`max_field_bytes`), sized with
+  `:erlang.external_size/1` instead of `inspect/2`, so the one writer no longer spends its
+  time on it; the overload gate counts the bytes sent to the writer and not yet taken in on
+  a `:counters` ref held by the instance's configuration, so large prompts held off-heap
+  count, where `Process.info(:memory)` saw none of them (hardening, #11 item 9).
+- A span is bounded before its size is checked, so a call with a large base64 image is
+  stored with its fields truncated instead of being dropped whole; `max_span_bytes`
+  (default 1 MiB) is a configuration option, and a span larger than `max_writer_bytes` is
+  dropped as `:too_large` (hardening, #11 item 11).
+- `name`, `model` and `provider` are cut to 1 KB like `error` (a tool span's name is chosen
+  by the model); `scope` is not cut, so two long scopes never merge into one tenant, and
+  `Span.to_row/1` refuses one over 1 KB (hardening, #11 item 5).
+- `max_writer_bytes` defaults to 32 MiB instead of 256 MiB; an instance holds at most about
+  twice that (buffer with the batch in flight, and mailbox), sized in DESIGN.md's failure design (hardening, #11
+  item 12).
+- `Cupel.Config` refuses an Ecto repo whose adapter is not `Ecto.Adapters.Postgres`
+  (hardening, #11 item 15).
+- `Cupel.Store` passes `log: false` and `telemetry_options: [cupel: true]` on every repo
+  call, so span content is no longer logged as query parameters and a host's Ecto
+  telemetry handlers can tell Cupel's queries from their own (hardening, #11 item 6).
+- The OpenTelemetry exporter stores by default only LLM spans (a record with
+  `openinference.span.kind` or any `gen_ai.*` attribute) and their ancestors in the same
+  export batch, instead of every HTTP and SQL span the host emits; `keep_all: true` stores
+  every record except queries on Cupel's own tables. A stored span whose parent is not in
+  its batch is stored as a root with the parent's id in `attributes["cupel.parent_span_id"]`,
+  so its trace is listed even when the host's request span ends in a later batch. The
+  moduledoc runs the exporter as an additional span processor beside the host's own
+  (hardening, #11 item 10).
+- The exporter's moduledoc says that a client's `traceparent` chooses the trace id and that
+  a public endpoint should not extract it from untrusted requests (hardening, #11 item 13).
+- `Cupel.flush(instance \\ Cupel, timeout \\ 5_000)` writes the buffered spans now, for a
+  script, release task or short-lived machine about to exit (hardening, #11 item 14).
+- The trace detail panel shows a value nested deeper than 32 levels as compact JSON instead
+  of pretty JSON, whose size grows with the square of the depth, so a deep value can no
+  longer stall the viewer's node before the 100 KB cut (hardening, #11 item 17)
+- The trace detail screen builds its tree from summary columns (`Cupel.Store.get_trace/2`
+  with `content: false`) and reads only the selected span's content (`get_span/3`), so a
+  viewer's LiveView no longer holds the input, output and error of up to 2,000 spans; a
+  span pruned since the page loaded says its content is gone (hardening, #11 item 18)
+- `allow_dev: true` lets in only a request whose `Host` header and peer address are both
+  loopback, on the dashboard and the MCP endpoint alike, so a dev server bound to `0.0.0.0`
+  or a staging box built in `:dev` no longer shows every scope and `query_sql` to anyone who
+  reaches it; a proxied dev setup needs a resolver (hardening, #11 item 19)
+- `Cupel.Migration` version 3 adds partial indexes on root spans (`started_at, id` and
+  `scope, started_at, id`, `WHERE parent_span_id IS NULL`), and the trace list loads its
+  page first, then counts with `Cupel.Store.count_traces_capped/1`, which stops past 10,000
+  traces ("of more than 10,000"); a failed count leaves the rows on screen with the error
+  flash (hardening, #11 item 20)
+- Version 3 builds its indexes `CONCURRENTLY`, so a large `cupel_spans` keeps taking the
+  writer's inserts; the migration that applies it sets `@disable_ddl_transaction true` and
+  `@disable_migration_lock true`. Without them it builds on an empty table and raises
+  naming the attributes when the table holds rows; an index a failed concurrent build left
+  invalid is rebuilt (hardening, #11 item 39)
+- A dashboard session whose access decision was made more than 300 s in this node's future
+  is no longer fresh, so a node with a fast clock cannot mint a session that outlives the
+  max age by its skew (hardening, #11 item 24)
+- A dataset name is at most 200 characters, its description at most 2,000 and its scope at
+  most 1,024 bytes, refused in the changeset before any query; a name that overflowed the
+  unique index used to read as "unavailable". The dashboard's name field and the MCP
+  `dataset_name` argument state the limit (hardening, #11 item 23)
+- A dataset name is also at most 800 bytes, so 200 characters heavy with combining marks
+  are refused with the validation message instead of failing the unique index as
+  "unavailable"; the dashboard and MCP messages state both limits (hardening, #12 review 6).
+- `cupel_dashboard`'s `:resolver` and `:dashboard_repo` must be module names: `true`,
+  `false` or a plain atom such as `:repo` now fails the router's compile instead of failing
+  on the first mount (hardening, #12 review 7).
+- `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
+  the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
+  (hardening, #11 item 25)
+- `Cupel.Resolver` gains the optional `can_edit?/1`. A viewer it answers `false` for reads
+  datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
+  tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as
+  before. A failing `can_edit?/1` keeps read access and denies edit (hardening, #11 item 22)
+- Dashboard pages read the database once per page view, in the connected mount; the HTTP
+  render no longer runs the same queries first. `cupel_dashboard` takes `dashboard_repo:`,
+  an Ecto repo (a read replica) for every dashboard read; deleting an example and adding a
+  span to a dataset still write through the instance's repo (hardening, #11 item 21)
+- MCP `get_trace` lists spans without their input, output or attributes (each error cut to
+  1,000 characters) and reads one span's content on its own, so a span past the
+  2,000-span list cap is found; `search_traces` counts at most 10,000 traces and adds
+  `total_capped` (hardening, #11 items 18, 20)
+- `query_sql` calls only the functions on an allow list (aggregates, window, math, string,
+  JSON, date/time, array, cast and comparison functions, `current_setting`) instead of
+  refusing a deny list, so `pg_advisory_lock`, `pg_create_physical_replication_slot`,
+  `pg_stat_reset`, `pg_hba_file_rules` and every other built-in off the list are refused by
+  name, including the attribute form `(42::bigint).pg_advisory_lock`; the plan check uses
+  the same list (hardening, #11 item 26, item 27).
+- `query_sql` refuses an operator defined in Cupel's schema, and a type whose input, cast
+  or domain check runs a function outside `pg_catalog`, before the statement is planned:
+  PostgreSQL ran such code while planning, and an inlined one left no trace in the plan
+  (hardening, #11 item 30).
+- `query_sql` cuts each row to 8,192 characters of its JSON text inside PostgreSQL, so a
+  huge value no longer reaches the BEAM before the 4,000-character cut; a cut row comes
+  back as that text with "…" and the result counts it in `rows_cut`. Values are now
+  PostgreSQL's JSON forms: an interval, uuid or bytea as Postgres text instead of Elixir
+  `inspect` output (hardening, #11 item 28).
+- `query_sql` refuses, naming the setting, while `mcp_include_content` is false: its rows are
+  span content, which the other tools leave out without it. Every MCP tool error's text is
+  cut to `mcp_max_result_bytes`, as results already were (hardening, #11 item 29).
+- `Cupel.Scorers.Judge` takes the judge's last verdict, so a judge that quotes an output's
+  own `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
+  `{{expected}}` and `{{output}}` now sits between `<input>`, `<expected>`, `<output>`
+  tags it cannot close, under a line saying the text inside is data (hardening, #11 item 31).
+- `Cupel.Scorers.Judge` reads the verdict from the end of the answer: the prompt asks the
+  judge to end with the JSON object and write nothing after it, and the verdict is the
+  object that ends the answer (only whitespace and a closing fence may follow), so quoted
+  fences, an odd number of them or an unclosed quote before it cannot steer the parser. An
+  answer with text after its last object is `:unparseable_judgement` (hardening, #12 review 10).
+- `mix cupel.eval` takes `--fail-on-error` (exit 2 when an example of the experiment errored
+  or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
+  below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
+  them the task still exits 0 when examples fail (hardening, #11 item 32).
+- `mix cupel.eval --fail-on-error` and `--min-score` exit 2 when the experiment is still
+  unfinished after the run (another run of it held some examples, or examples were added
+  during the run), naming how many examples have no result, or saying another run is still
+  finishing when every example already has one; a run without either flag
+  still exits 0 (hardening, #12 review 11).
+- Two runs of one experiment at once split the pending examples instead of both running
+  each one: a run claims an example with a Postgres advisory lock (on one extra connection
+  it opens with the repo's settings) before running it, and the claims end with the run
+  (hardening, #11 item 33).
+- `query_sql` no longer allows `repeat`, `lpad`, `rpad` or `array_fill`, and refuses a
+  statement whose plan is over 262,144 bytes inside PostgreSQL, so a constant the planner
+  folds never reaches the app's node whole (hardening, #11 item 28).
+- A batch holding a row Postgres refuses can no longer stall the writer on a slow
+  database: the refused chunk is split in halves down to the refused rows (one bad row
+  among n costs about 2 log2(n) round trips instead of n; when both halves of a split are
+  refused too, they go row by row, so a refusal in every row costs about n + 3, not 2n),
+  and an insert that times out is
+  retried with half as many spans, the size doubling back after each success
+  (hardening, #12 review 3).
+- The writer's byte gate adds a span's bytes and then checks the sum, giving them back on
+  overflow, so callers enqueueing at once can no longer pass `max_writer_bytes` together
+  (hardening, #12 review 4).
+- The OpenTelemetry exporter stores a span as a root when its parent is in the same batch
+  but cannot be mapped, so the trace is still listed; the moduledoc says that a parent the
+  writer drops later still leaves its children off the list (hardening, #12 review 5).
+- The batch the writer is inserting counts against `max_writer_bytes` with its buffer, so
+  an instance holds at most about twice `max_writer_bytes` during an outage, as documented,
+  instead of three times (hardening, #12 review 13).
+- `query_sql`'s lexer turns each quoted identifier into a token naming it, so a `(`, `.`
+  or `AS` inside a quoted name (`"a as "`, `"a."`) no longer hides the calls written
+  between two quoted identifiers from the allow-list, attribute-notation and pg_catalog
+  checks; a quoted identifier with no closing quote, a `"` in a relation's alias and a NUL
+  byte are refused (hardening, #12 review 8, 9).
+- An error PostgreSQL raises while planning a `query_sql` statement comes back as its
+  SQLSTATE alone, unless it is a syntax or name error (class 42) or an unsupported feature
+  (0A): planning evaluates expressions before the checks finish, and a cast error had
+  carried a host table's contents to the agent (hardening, #12 review 8, 9).

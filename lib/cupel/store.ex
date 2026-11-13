@@ -44,9 +44,13 @@ defmodule Cupel.Store do
   @doc """
   Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
   each idempotent, so a retry after a partial success writes only what is missing. Spans
-  `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. Options: `:config`
-  (default: the instance started as `Cupel`, else `{:error, :not_started}`), `:timeout`
-  per chunk (default 15,000 ms).
+  `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. A chunk the database
+  refuses with a data error (SQLSTATE class 22, 23 or 54) or that cannot be encoded is
+  split in halves and each half written again, down to single rows, and the rows refused
+  alone are counted as `invalid` too, so no row can make the writer retry a batch forever,
+  and one refused row among n costs about 2 log2(n) round trips. Options: `:config` (default: the
+  instance started as `Cupel`, else `{:error, :not_started}`), `:timeout` per chunk
+  (default 15,000 ms).
   """
   @spec insert_all([map()], keyword()) ::
           {:ok, %{inserted: non_neg_integer(), invalid: non_neg_integer()}} | error()
@@ -60,7 +64,8 @@ defmodule Cupel.Store do
           [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
 
       wrap(fn ->
-        {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
+        {inserted, refused} = insert_chunks(rows, config.repo, repo_opts)
+        {:ok, %{inserted: inserted, invalid: invalid + refused}}
       end)
     else
       [] -> {:ok, %{inserted: 0, invalid: invalid}}
@@ -71,11 +76,75 @@ defmodule Cupel.Store do
   defp insert_chunks(rows, repo, repo_opts) do
     rows
     |> Enum.chunk_every(@chunk_size)
-    |> Enum.reduce(0, fn chunk, acc ->
-      {count, _} = repo.insert_all(Span, chunk, repo_opts)
-      acc + count
+    |> Enum.reduce({0, 0}, fn chunk, {inserted, refused} ->
+      {chunk_inserted, chunk_refused} = insert_chunk(chunk, repo, repo_opts)
+      {inserted + chunk_inserted, refused + chunk_refused}
     end)
   end
+
+  # A chunk refused with a data error is split in halves and each half written again, down
+  # to the single rows refused alone, so k bad rows among n cost O(k log n) round trips, not
+  # n, and a refused row fits the writer's insert deadline (hardening #12 review 3). When
+  # both halves are refused too, the refusal is likely in most rows (a new CHECK constraint
+  # every span breaks), so those halves go row by row: about n + 3 round trips, not the 2n
+  # of bisecting to the end. Any other failure propagates to wrap/1, and the writer retries
+  # the whole batch: rows an earlier half already wrote are skipped then by ON CONFLICT DO
+  # NOTHING.
+  defp insert_chunk(chunk, repo, repo_opts) do
+    case try_insert(chunk, repo, repo_opts) do
+      {:ok, count} -> {count, 0}
+      :refused -> bisect(chunk, repo, repo_opts)
+    end
+  end
+
+  defp try_insert(chunk, repo, repo_opts) do
+    {count, _} = repo.insert_all(Span, chunk, repo_opts)
+    {:ok, count}
+  rescue
+    e -> if data_error?(e), do: :refused, else: reraise(e, __STACKTRACE__)
+  end
+
+  defp bisect([_row], _repo, _repo_opts), do: {0, 1}
+
+  defp bisect(chunk, repo, repo_opts) do
+    {left, right} = Enum.split(chunk, div(length(chunk), 2))
+
+    case {try_insert(left, repo, repo_opts), try_insert(right, repo, repo_opts)} do
+      {{:ok, l}, {:ok, r}} ->
+        {l + r, 0}
+
+      {{:ok, l}, :refused} ->
+        add({l, 0}, bisect(right, repo, repo_opts))
+
+      {:refused, {:ok, r}} ->
+        add(bisect(left, repo, repo_opts), {r, 0})
+
+      {:refused, :refused} ->
+        add(row_by_row(left, repo, repo_opts), row_by_row(right, repo, repo_opts))
+    end
+  end
+
+  defp row_by_row(rows, repo, repo_opts) do
+    Enum.reduce(rows, {0, 0}, fn row, acc ->
+      case try_insert([row], repo, repo_opts) do
+        {:ok, count} -> add(acc, {count, 0})
+        :refused -> add(acc, {0, 1})
+      end
+    end)
+  end
+
+  defp add({inserted_a, refused_a}, {inserted_b, refused_b}),
+    do: {inserted_a + inserted_b, refused_a + refused_b}
+
+  # A refusal that depends on the rows, not on the database's health: data exceptions
+  # (class 22), integrity violations (23), program limits such as an index row or jsonb
+  # depth past its limit (54), and a value the driver cannot encode.
+  defp data_error?(%Postgrex.Error{postgres: %{pg_code: <<class::binary-size(2), _::binary>>}}),
+    do: class in ["22", "23", "54"]
+
+  defp data_error?(%DBConnection.EncodeError{}), do: true
+  defp data_error?(%Jason.EncodeError{}), do: true
+  defp data_error?(_), do: false
 
   @doc """
   Lists root spans (one per trace), newest first (`started_at` then `id`, descending).
@@ -133,7 +202,12 @@ defmodule Cupel.Store do
   At most `:max_spans` spans (default 2,000) are read, so one runaway trace never loads
   unbounded rows; `truncated` is true when the trace has more visible spans than that, and
   `spans` then holds the first `:max_spans` in start order. Options: `:config`, `:scopes`,
-  `:max_spans`, `:timeout`.
+  `:max_spans`, `:timeout`, and `:content` (default `true`): with `false` the content
+  columns (`input`, `output`, `error`, `attributes`) are not read and each span keeps the
+  schema default for them (`nil`, `attributes` `%{}`), so a tree of 2,000 spans never
+  carries their content (hardening #11 item 18); `get_span/3` reads one span whole. With
+  `:errors` the same columns are left out except `error`, which is cut to its first 1,000
+  characters, so a list can still say why each span failed.
   """
   @spec get_trace(String.t(), keyword()) :: {:ok, trace()} | {:error, :not_found} | error()
   def get_trace(trace_id, opts \\ [])
@@ -142,6 +216,8 @@ defmodule Cupel.Store do
     with :ok <- text(trace_id),
          {:ok, scopes} <- visible_scopes(opts),
          {:ok, config} <- config(opts) do
+      {content?, opts} = Keyword.pop(opts, :content, true)
+
       query =
         from(s in Span,
           as: :span,
@@ -149,6 +225,7 @@ defmodule Cupel.Store do
           order_by: [asc: s.started_at, asc: s.id]
         )
         |> visible_spans(scopes)
+        |> span_columns(content?)
         # One row past the cap tells a full trace from a truncated one.
         |> limit(^(max_spans(opts) + 1))
 
@@ -488,7 +565,10 @@ defmodule Cupel.Store do
 
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
-  # :raise), with the instance's prefix.
+  # :raise), with the instance's prefix. Cupel's queries are not logged (an insert's
+  # parameters are span content) and carry telemetry_options: [cupel: true], so a host's
+  # Ecto telemetry handler (opentelemetry_ecto among them) can tell them from its own
+  # (hardening #11 item 6).
   @store_opts [
     :config,
     :scopes,
@@ -509,6 +589,8 @@ defmodule Cupel.Store do
     |> Keyword.drop(@store_opts)
     |> Keyword.put(:prefix, config.prefix)
     |> Keyword.put_new(:timeout, default_timeout)
+    |> Keyword.put_new(:log, false)
+    |> Keyword.put_new(:telemetry_options, cupel: true)
   end
 
   defp to_rows(spans) do
@@ -563,4 +645,91 @@ defmodule Cupel.Store do
   catch
     :exit, _ -> {:error, :unavailable}
   end
+
+  ## One span (hardening #11 item 18)
+
+  @doc """
+  Returns the span `span_id` of `trace_id`, with every column, when the viewer can see it
+  (`:scopes`, as `get_trace/2`), else `{:error, :not_found}`; an id that is not valid
+  UTF-8 or holds a NUL byte is not found. Options: `:config`, `:scopes`, `:timeout`.
+  """
+  @spec get_span(String.t(), String.t(), keyword()) ::
+          {:ok, Span.t()} | {:error, :not_found} | error()
+  def get_span(trace_id, span_id, opts \\ [])
+
+  def get_span(trace_id, span_id, opts) when is_binary(trace_id) and is_binary(span_id) do
+    with :ok <- text(trace_id),
+         :ok <- text(span_id),
+         {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(s in Span, as: :span, where: s.trace_id == ^trace_id and s.span_id == ^span_id)
+        |> visible_spans(scopes)
+        |> limit(1)
+
+      wrap(fn -> query |> config.repo.one(repo_opts(opts, config, @read_timeout)) |> one() end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  def get_span(_trace_id, _span_id, _opts), do: {:error, :not_found}
+
+  defp one(nil), do: {:error, :not_found}
+  defp one(span), do: {:ok, span}
+
+  ## Capped trace count (hardening #11 item 20)
+
+  @count_cap 10_000
+
+  @doc """
+  Counts the traces `list_traces/1` matches, as `count_traces/1` does, but stops past
+  `:cap` (default 10,000): the answer is at most `cap + 1`, and `cap + 1` means "more than
+  `cap`". The count reads at most `cap + 1` roots (a `LIMIT` subquery), so a busy day never
+  makes it scan every root. Options: those of `count_traces/1`, and `:cap`.
+  """
+  @spec count_traces_capped(keyword()) :: {:ok, non_neg_integer()} | error()
+  def count_traces_capped(opts \\ []) do
+    with :ok <- text_filters(opts),
+         {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      roots =
+        opts
+        |> traces_query(scopes)
+        |> select([span: s], s.id)
+        |> limit(^(count_cap(opts) + 1))
+
+      query = from(r in subquery(roots), select: count())
+      repo_opts = repo_opts(Keyword.delete(opts, :cap), config, @read_timeout)
+      wrap(fn -> {:ok, config.repo.one(query, repo_opts)} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp count_cap(opts) do
+    case Keyword.get(opts, :cap) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @count_cap
+    end
+  end
+
+  @content_columns [:input, :output, :error, :attributes]
+
+  defp span_columns(query, false) do
+    columns = Span.__schema__(:fields) -- @content_columns
+    select(query, [span: s], struct(s, ^columns))
+  end
+
+  defp span_columns(query, :errors) do
+    columns = Span.__schema__(:fields) -- @content_columns
+
+    query
+    |> select([span: s], struct(s, ^columns))
+    |> select_merge([span: s], %{error: fragment("left(?, 1000)", s.error)})
+  end
+
+  defp span_columns(query, _content?), do: query
 end

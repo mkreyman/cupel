@@ -39,6 +39,7 @@ defmodule Cupel do
 
   alias Cupel.Config
   alias Cupel.Context
+  alias Cupel.ErrorText
   alias Cupel.InternalError
 
   @span_fields [:model, :provider, :input, :output, :input_tokens, :output_tokens, :cost]
@@ -216,6 +217,26 @@ defmodule Cupel do
 
   def record_llm_call(_fields), do: {:error, {:missing, :model}}
 
+  @doc """
+  Writes the spans the writer of `instance` (default `Cupel`) still buffers, and returns
+  `:ok` when its buffer is empty, or when an insert failed (the batch stays buffered and is
+  retried with backoff). Call it before a script, a release task or a short-lived machine
+  exits, which would otherwise lose up to one flush interval of spans.
+
+  Returns `{:error, :not_running}` when the instance's writer is not running, and
+  `{:error, :timeout}` when `timeout` (milliseconds or `:infinity`, default 5,000) passes
+  first; each insert is bounded by `writer_insert_timeout_ms` either way.
+
+      Cupel.flush()
+      Cupel.flush(MyApp.Cupel, 30_000)
+  """
+  @spec flush(atom(), timeout()) :: :ok | {:error, :not_running | :timeout}
+  def flush(instance \\ __MODULE__, timeout \\ 5_000)
+      when is_atom(instance) and
+             (timeout == :infinity or (is_integer(timeout) and timeout >= 0)) do
+    Cupel.Writer.flush(Module.concat(instance, "Writer"), timeout)
+  end
+
   defp send_llm_call(fields) do
     case Context.current() do
       # Inside a span refused for its scope: the refusal was already reported.
@@ -387,8 +408,8 @@ defmodule Cupel do
           {:ok, nil, %{}}
 
         {:error, kind, reason, stacktrace} ->
-          {:error, Exception.format_banner(kind, reason, stacktrace),
-           %{"exception.stacktrace" => format_stacktrace(stacktrace)}}
+          {:error, ErrorText.banner(kind, reason, stacktrace, host_app(ctx.instance)),
+           %{"exception.stacktrace" => ErrorText.stacktrace(stacktrace)}}
       end
 
     base = %{
@@ -494,27 +515,11 @@ defmodule Cupel do
     :ok
   end
 
-  # The writer of the span's instance, its mailbox bounded by that instance's buffer size.
-  # enqueue/2 runs the instance's redactors here, in the caller's process.
+  # The writer of the span's instance. enqueue/2 reads the instance's configuration and runs
+  # its redactors and bounds here, in the caller's process.
   defp default_sink(instance) do
     fn span ->
-      bound =
-        case Config.fetch(instance) do
-          {:ok, config} ->
-            [
-              config: config,
-              max_queue: config.writer_buffer_size,
-              max_writer_bytes: config.max_writer_bytes
-            ]
-
-          :error ->
-            []
-        end
-
-      Cupel.Writer.enqueue(
-        span,
-        [instance: instance, server: Module.concat(instance, "Writer")] ++ bound
-      )
+      Cupel.Writer.enqueue(span, instance: instance, server: Module.concat(instance, "Writer"))
     end
   end
 
@@ -527,10 +532,13 @@ defmodule Cupel do
   defp non_neg_int(n) when is_integer(n) and n >= 0, do: n
   defp non_neg_int(_), do: 0
 
-  defp format_stacktrace(stacktrace) do
-    Exception.format_stacktrace(stacktrace)
-  rescue
-    _ -> inspect(stacktrace)
+  # The application of the instance's repo, whose code may write a failure's text
+  # (Cupel.ErrorText); nil, so no text is kept, for an instance not started.
+  defp host_app(instance) do
+    case Config.fetch(instance) do
+      {:ok, config} -> ErrorText.host_app(config)
+      :error -> nil
+    end
   end
 
   # The instance's :now clock (Cupel.Config); the system clock for an instance not started.

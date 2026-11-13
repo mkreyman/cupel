@@ -67,6 +67,19 @@ defmodule Cupel.PrunerTest do
     on_exit(fn -> :telemetry.detach(id) end)
   end
 
+  defmodule RecordingRepo do
+    @moduledoc false
+    # Reports the options of each delete_all to the calling process, then runs it on the
+    # test repo.
+    alias Cupel.Test.Repo
+
+    @spec delete_all(term(), keyword()) :: {non_neg_integer(), nil | [term()]}
+    def delete_all(query, opts) do
+      send(self(), {:delete_all_opts, opts})
+      Repo.delete_all(query, opts)
+    end
+  end
+
   defp start_pruner(config, extra \\ []) do
     test = self()
 
@@ -76,11 +89,14 @@ defmodule Cupel.PrunerTest do
     end
 
     opts =
-      [
-        config: config,
-        name: :"pruner_#{System.unique_integer([:positive])}",
-        send_after: send_after
-      ] ++ extra
+      Keyword.merge(
+        [
+          config: config,
+          name: :"pruner_#{System.unique_integer([:positive])}",
+          send_after: send_after
+        ],
+        extra
+      )
 
     pid = start_supervised!({Pruner, opts})
     Sandbox.allow(Repo, self(), pid)
@@ -96,7 +112,7 @@ defmodule Cupel.PrunerTest do
         span(started_at: at(86_400_000_000))
       ])
 
-      assert Pruner.prune(Repo, cutoff: @cutoff) == {:ok, %{deleted: 1, batches: 1}}
+      assert Pruner.prune(Repo, cutoff: @cutoff) == {:ok, %{deleted: 1, batches: 1, more: false}}
       assert started_ats() == [@cutoff, at(86_400_000_000)]
     end
 
@@ -107,7 +123,7 @@ defmodule Cupel.PrunerTest do
       insert!(old ++ new)
 
       assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2) ==
-               {:ok, %{deleted: 5, batches: 3}}
+               {:ok, %{deleted: 5, batches: 3, more: false}}
 
       assert length(started_ats()) == 2
 
@@ -115,9 +131,9 @@ defmodule Cupel.PrunerTest do
       insert!(for i <- 1..4, do: span(started_at: at(-i)))
 
       assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2) ==
-               {:ok, %{deleted: 4, batches: 3}}
+               {:ok, %{deleted: 4, batches: 3, more: false}}
 
-      assert Pruner.prune(Repo, cutoff: @cutoff) == {:ok, %{deleted: 0, batches: 1}}
+      assert Pruner.prune(Repo, cutoff: @cutoff) == {:ok, %{deleted: 0, batches: 1, more: false}}
     end
 
     # TC-1.9.2 (AC-1.9.2): a statement never deletes more than its batch, whatever join the
@@ -130,7 +146,7 @@ defmodule Cupel.PrunerTest do
       insert!(for i <- 1..6, do: span(started_at: at(-i)))
 
       assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2) ==
-               {:ok, %{deleted: 6, batches: 4}}
+               {:ok, %{deleted: 6, batches: 4, more: false}}
     end
 
     # TC-1.9.3 (AC-1.9.3)
@@ -163,9 +179,10 @@ defmodule Cupel.PrunerTest do
 
       assert {:ok, %{deleted: 3, batches: 1}} = Pruner.prune(Repo, cutoff: @cutoff, name: inst)
 
-      assert_received {:pruner_run, %{deleted: 3, batches: 1, duration: duration},
-                       %{name: ^inst, cutoff: @cutoff, result: :ok}}
+      assert_received {:pruner_run, %{deleted: 3, batches: 1, duration: duration} = measured,
+                       %{name: ^inst, cutoff: @cutoff, result: :ok, more: false}}
 
+      assert Map.keys(measured) |> Enum.sort() == [:batches, :deleted, :duration]
       assert is_integer(duration) and duration >= 0
       refute_received {:pruner_run, _, _}
     end
@@ -175,17 +192,56 @@ defmodule Cupel.PrunerTest do
       inst = unique_name()
       attach_run_handler(inst)
 
-      assert {:error, %DBConnection.ConnectionError{}} =
+      assert {:error, :unavailable} =
                Pruner.prune(Cupel.Test.FailingRepo, cutoff: @cutoff, name: inst)
 
       assert_received {:pruner_run, %{deleted: 0, batches: 0},
-                       %{name: ^inst, result: {:error, %DBConnection.ConnectionError{}}}}
+                       %{name: ^inst, result: {:error, :unavailable}}}
 
-      assert {:error, %Postgrex.Error{}} =
+      assert {:error, :timeout} =
                Pruner.prune(Cupel.Test.TimeoutRepo, cutoff: @cutoff, name: inst)
 
-      assert {:error, %RuntimeError{}} =
+      assert {:error, :unavailable} =
                Pruner.prune(Cupel.Test.UnstartedRepo, cutoff: @cutoff, name: inst)
+    end
+
+    # Hardening #11 item 35: a host that starts Cupel under its Ecto sandbox in :manual
+    # mode prunes from a process that owns no connection. Store.guard/1 turns that
+    # DBConnection.OwnershipError into an error instead of a crash.
+    test "a process with no sandbox connection gets an error, not a raise" do
+      result =
+        fn ->
+          Process.delete(:"$callers")
+          Pruner.prune(Repo, cutoff: @cutoff)
+        end
+        |> Task.async()
+        |> Task.await()
+
+      assert result == {:error, :unavailable}
+    end
+
+    # Hardening #11 item 6: Cupel's deletes are not logged as host queries and carry
+    # cupel: true in their telemetry, so a host (or an OpenTelemetry Ecto handler) can
+    # tell them apart.
+    test "each delete passes log: false and telemetry_options: [cupel: true]" do
+      insert!(for i <- 1..3, do: span(started_at: at(-i)))
+
+      assert {:ok, %{deleted: 3}} = Pruner.prune(RecordingRepo, cutoff: @cutoff)
+      assert_received {:delete_all_opts, opts}
+      assert opts[:log] == false
+      assert opts[:telemetry_options] == [cupel: true]
+    end
+
+    # Hardening #11 item 34: a backlog is worked through max_batches statements per call;
+    # the result says more rows may be left.
+    test "stops after max_batches and says more may be left" do
+      insert!(for i <- 1..5, do: span(started_at: at(-i)))
+
+      assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2, max_batches: 2) ==
+               {:ok, %{deleted: 4, batches: 2, more: true}}
+
+      assert Pruner.prune(Repo, cutoff: @cutoff, batch_size: 2, max_batches: 2) ==
+               {:ok, %{deleted: 1, batches: 1, more: false}}
     end
 
     # TC-1.9.10 (AC-1.9.1)
@@ -195,7 +251,7 @@ defmodule Cupel.PrunerTest do
       insert!([span(started_at: at(-2)), span(started_at: at(-1))])
 
       assert Pruner.prune(Repo, cutoff: @cutoff, prefix: prefix) ==
-               {:ok, %{deleted: 2, batches: 1}}
+               {:ok, %{deleted: 2, batches: 1, more: false}}
 
       assert started_ats(prefix) == []
       assert length(started_ats()) == 2
@@ -363,11 +419,63 @@ defmodule Cupel.PrunerTest do
       assert Process.alive?(pid)
       assert log |> String.split("\n") |> Enum.filter(&String.contains?(&1, tags)) == []
 
-      assert_received {:pruner_run, %{deleted: 0},
-                       %{name: ^inst, result: {:error, %DBConnection.ConnectionError{}}}}
+      assert_received {:pruner_run, %{deleted: 0}, %{name: ^inst, result: {:error, :unavailable}}}
 
       assert_received {:scheduled, :prune, 3_600_000}
       assert is_reference(:sys.get_state(pid).timer)
+    end
+
+    # Hardening #11 item 34: a run that stops at max_batches with rows left continues
+    # after continue_after through the injected send_after, not after prune_interval, and
+    # the run that finishes the backlog goes back to prune_interval.
+    test "a backlog continues after continue_after, then returns to prune_interval" do
+      test = self()
+      # Reports each schedule and fires nothing, so the test sends every :prune itself.
+      send_after = fn _dest, msg, ms ->
+        send(test, {:scheduled, msg, ms})
+        make_ref()
+      end
+
+      config =
+        config(retention: {1, :day}, prune_interval: 3_600_000, prune_initial_delay: 1_800_000)
+
+      insert!(for i <- 1..3, do: span(started_at: at(-i)))
+
+      pid =
+        start_pruner(config,
+          now: fn -> DateTime.add(@cutoff, 1, :day) end,
+          send_after: send_after,
+          batch_size: 2,
+          max_batches: 1,
+          continue_after: 7
+        )
+
+      assert_received {:scheduled, :prune, 1_800_000}
+
+      send(pid, :prune)
+      :sys.get_state(pid)
+      assert_received {:scheduled, :prune, 7}
+      assert length(started_ats()) == 1
+
+      send(pid, :prune)
+      :sys.get_state(pid)
+      assert_received {:scheduled, :prune, 3_600_000}
+      assert started_ats() == []
+    end
+
+    # Hardening #11 item 36: with no :now option the pruner reads the instance's clock.
+    test "defaults to config.now" do
+      inst = unique_name()
+      attach_run_handler(inst)
+
+      pid =
+        start_pruner(config(name: inst, prune_initial_delay: 3_600_000, now: fn -> @cutoff end))
+
+      send(pid, :prune)
+      :sys.get_state(pid)
+
+      cutoff = DateTime.add(@cutoff, -30, :day)
+      assert_received {:pruner_run, _, %{cutoff: ^cutoff, result: :ok}}
     end
 
     # TC-1.9.10 (AC-1.9.6)

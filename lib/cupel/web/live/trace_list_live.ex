@@ -14,6 +14,8 @@ defmodule Cupel.Web.TraceListLive do
   alias Cupel.Web.{Format, Load}
 
   @page_size 50
+  # The count stops past this many traces (hardening #11 item 20).
+  @count_cap 10_000
   @ranges [
     {"1h", "Last hour", 3_600},
     {"24h", "Last 24 hours", 86_400},
@@ -77,12 +79,15 @@ defmodule Cupel.Web.TraceListLive do
     now = DateTime.utc_now()
     opts = base ++ store_filters(filters, now)
 
-    with {:ok, count, socket} <- Load.result(socket, store.count_traces(opts)),
-         :ok <- within_last_page(count, filters.page),
-         {:ok, roots, socket} <-
+    # The page's rows come first and the count last (hardening #11 item 20), capped at
+    # @count_cap so it reads at most that many roots; a count that fails leaves the rows on
+    # screen with the error flash and no total.
+    with {:ok, roots, socket} <-
            Load.result(socket, store.list_traces(opts ++ page_opts(filters.page))),
          {:ok, totals, socket} <-
-           Load.result(socket, store.trace_totals(Enum.map(roots, & &1.trace_id), base)) do
+           Load.result(socket, store.trace_totals(Enum.map(roots, & &1.trace_id), base)),
+         {count, socket} = count(socket, store, opts),
+         :ok <- within_last_page(roots, count, filters.page) do
       socket
       |> assign(rows: Enum.map(roots, &row(&1, totals)), count: count, page: filters.page)
       |> assign_empty(roots, store, base, now)
@@ -92,10 +97,20 @@ defmodule Cupel.Web.TraceListLive do
     end
   end
 
-  defp within_last_page(count, page) do
-    last = last_page(count)
-    if count > 0 and page > last, do: {:past_end, last}, else: :ok
+  defp count(socket, store, opts) do
+    case Load.result(socket, store.count_traces_capped(opts ++ [cap: @count_cap])) do
+      {:ok, count, socket} -> {count, socket}
+      {:error, socket} -> {nil, socket}
+    end
   end
+
+  # An empty page past the first moves to the last page the count knows of.
+  defp within_last_page([], count, page) when is_integer(count) and count > 0 do
+    last = last_page(count)
+    if page > last, do: {:past_end, last}, else: :ok
+  end
+
+  defp within_last_page(_roots, _count, _page), do: :ok
 
   # An empty page asks once, with no filter at all, whether the viewer has any trace, so
   # the message tells "nothing recorded yet" from "nothing matches" from "nothing recent".
@@ -236,7 +251,8 @@ defmodule Cupel.Web.TraceListLive do
         banner: Redactor.no_redactor_warning(),
         first: (assigns.page - 1) * @page_size + 1,
         last_row: (assigns.page - 1) * @page_size + length(assigns.rows),
-        last_page: last_page(assigns.count)
+        total: total_text(assigns.count),
+        more?: more?(assigns)
       )
 
     ~H"""
@@ -347,7 +363,7 @@ defmodule Cupel.Web.TraceListLive do
       </tbody>
     </table>
 
-    <nav :if={@empty != :no_scopes and @count > 0} class="cupel-pager" aria-label="Pages">
+    <nav :if={@empty != :no_scopes and @rows != []} class="cupel-pager" aria-label="Pages">
       <button
         id="cupel-page-prev"
         type="button"
@@ -357,13 +373,13 @@ defmodule Cupel.Web.TraceListLive do
       >
         Previous
       </button>
-      <span id="cupel-page-info">Showing {@first}-{@last_row} of {@count}</span>
+      <span id="cupel-page-info">Showing {@first}-{@last_row}{@total}</span>
       <button
         id="cupel-page-next"
         type="button"
         phx-click="page"
         phx-value-page={@page + 1}
-        disabled={@page >= @last_page}
+        disabled={not @more?}
       >
         Next
       </button>
@@ -389,6 +405,20 @@ defmodule Cupel.Web.TraceListLive do
     </div>
     """
   end
+
+  # " of <n>", " of more than 10,000" past the cap, or nothing when the count failed.
+  defp total_text(count) when is_integer(count) and count > @count_cap,
+    do: " of more than #{Format.tokens(@count_cap)}"
+
+  defp total_text(count) when is_integer(count), do: " of #{count}"
+  defp total_text(_count), do: ""
+
+  # A later page exists when the known count says so; past the cap, or with no count, when
+  # this page is full.
+  defp more?(%{count: count, page: page}) when is_integer(count) and count <= @count_cap,
+    do: page < last_page(count)
+
+  defp more?(%{rows: rows}), do: length(rows) == @page_size
 
   defp no_scopes, do: Load.no_scopes_message()
   defp no_traces, do: @no_traces

@@ -31,15 +31,25 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
    - `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry span exporter, reads spans
      that ReqLLM, LangChain, agent_obs or any OpenTelemetry instrumentation already
      produce, and maps the GenAI semantic conventions and OpenInference attributes onto
-     the span record. It compiles only when the host has `:opentelemetry`.
+     the span record. It runs as an additional span processor beside the host's own
+     exporter, stores by default only LLM spans (and the request spans above them in the
+     same batch; a stored span whose parent is not stored in its own batch becomes a
+     root, so an LLM parent that ends in a later batch gives its trace more than one
+     root), never Cupel's own queries, and compiles only when the host has
+     `:opentelemetry`.
 2. **Redaction.** A `Cupel.Redactor` behaviour runs on every span before it is
    written. Built-ins drop keys, mask by regex, and replace message content with a
    hash. A host that handles PHI configures it; with none configured Cupel stores
    what it is given and logs once at boot that no redactor is set.
 3. **Writer.** One buffered writer process per node batches spans into the database.
-   The calling process only sends a message; it never waits on the database.
+   The calling process runs the redactors and sends a message; it never waits on the
+   database. The redactors have no time limit (see Failure design).
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
-   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
+   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated; the
+   trace list reads its page first and counts at most 10,001 roots, over partial
+   indexes on root spans that version 3 builds `CONCURRENTLY`.
+   PostgreSQL 12 is the floor: the pruner's delete uses a `MATERIALIZED` CTE, which 12
+   introduced. CI runs the suite on 12 and 16.
 5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
    ships no prices, because a bundled list goes stale.
 6. **Retention.** A pruner process deletes spans older than the configured age in
@@ -89,6 +99,15 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 | `opentelemetry_api` | optional | 1.5.0 | 2025-10-17 | 3.0M | the exporter only |
 | `opentelemetry` | optional | 1.7.0 | 2025-10-17 | 2.8M | the exporter's behaviour; the repo released `opentelemetry_exporter` 1.11.0 on 2026-09-16, so the project is active and the API is stable by design |
 
+The requirements in `mix.exs` state the lowest version each runtime dependency is tested
+at, not the latest: `ecto_sql ~> 3.12` (the first whose Ecto leaves the query prefix off a
+CTE name, which the pruner needs), `postgrex ~> 0.19`, `phoenix_live_view ~> 1.2.0`,
+`plug ~> 1.15`, `jason ~> 1.4`, `decimal ~> 2.0 or ~> 3.0` and `telemetry ~> 1.0`, and the
+optional `opentelemetry_api ~> 1.5` and `opentelemetry ~> 1.7`, on Elixir 1.17 and OTP 26
+or later. CI's lowest-deps job resolves each at exactly its floor. Several of those floor versions
+have published advisories fixed in later releases (`mix hex.audit` names them); none is in
+code Cupel calls on untrusted input, and a host's own lock decides what it runs.
+
 Considered and dropped, because Cupel can do the job in a few dozen lines of its own:
 
 | package | what it would have done | what Cupel does instead |
@@ -131,7 +150,12 @@ root span is the one with no parent.
 - **Partition.** Cupel talks to one thing, the host's database. When it cannot be
   reached the writer keeps its buffer, retries with backoff, and past the buffer's
   bound drops the oldest spans and counts them (`[:cupel, :writer, :dropped]`).
-  The host's request never waits on Cupel and never fails because of it.
+  The host's request never waits on the database or the writer and never fails because
+  of Cupel. It does run the redactors: they run in the calling process, before the span
+  is sent, with no time limit, so a slow regex or a looping custom redactor delays that
+  request by as long as it takes. `Cupel.Redactor.Mask` fails the span rather than
+  backtrack without end (PCRE's match limit), but a custom redactor must bound its own
+  work.
 - **State.** Spans in flight live in the writer's memory and are lost if the node dies
   before a flush (at most one flush interval, default 1 s, or one batch). Everything
   written lives in Postgres. Configuration is the options of the host's child spec
@@ -141,8 +165,25 @@ root span is the one with no parent.
 - **Retry.** Span inserts are `ON CONFLICT DO NOTHING` on `(trace_id, span_id)`. An eval
   result is unique on `(experiment_id, example_id)`, so re-running an interrupted
   experiment fills in only the missing examples. The pruner's delete is idempotent.
+- **Memory.** The calling process redacts each span and bounds its fields
+  (`max_field_bytes`, default 64 KiB; name, model and provider 1 KiB), then drops it when
+  it is still over `max_span_bytes` (default 1 MiB). The writer's buffer holds at most
+  `writer_buffer_size` spans, and the buffer and the batch being inserted together at most
+  `max_writer_bytes` bytes (default 32 MiB); the spans sent to the writer but not yet taken
+  in are bounded by the same byte count, all measured with
+  `:erlang.external_size/1` so large prompts held off-heap count. An instance therefore
+  holds about twice `max_writer_bytes` at worst during an outage: size it to a few percent
+  of the node's memory (64 MiB on a 512 MB machine at the default).
+- **Poison rows.** A span the database refuses (an index row too large, jsonb too deep, a
+  value out of range) is refused by `Cupel.Span.to_row/1` before the insert; one that
+  still reaches Postgres and fails with a data error has its chunk split in halves until
+  the refused rows stand alone (about 2 log2(n) round trips for one bad row among n), and
+  the refused rows are counted `invalid` in `[:cupel, :writer, :flush]`. No row is retried
+  forever.
 - **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
-  buffer, which is bounded. Dashboard queries are paginated and indexed on
+  buffer, which is bounded. A batch that times out is retried with half as many spans,
+  and the size doubles back after each success, so a batch one insert cannot finish in
+  time never repeats unchanged. Dashboard queries are paginated and indexed on
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
   lookups by trace, and `(kind, started_at)` the usage screen's LLM spans. The eval tables
   index every foreign key's lookup: `(dataset_id, id)` on examples, the unique
@@ -150,7 +191,11 @@ root span is the one with no parent.
   `(example_id)` on results (the cascade when an example is deleted). An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
 - **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
-  node. The dashboard reads the database, so any node serves any trace. An experiment
+  node. The dashboard reads the database, so any node serves any trace. It reads once per
+  page view, in the connected mount (the HTTP render reads nothing), through the mount's
+  `dashboard_repo` when the host gives one (a read replica), so the dashboard can be kept
+  off the primary pool; its two writes (delete an example, add a span to a dataset) go to
+  the instance's repo. An experiment
   runs in the process that started it (a mix task or an IEx call); its results are in
   the database, so the screen shows progress from any node.
 
@@ -160,8 +205,12 @@ root span is the one with no parent.
   authentication pipeline, and only when a resolver is configured. Without one, or when the resolver refuses
   the viewer, a request is redirected to `<mount>/forbidden`, which answers 403 (a LiveView
   cannot answer 403 on its first render). The one exception is a dev host that sets
-  `allow_dev: true`.
-- The resolver decides who may view, and which scopes a viewer sees.
+  `allow_dev: true`, and only for a request whose Host header and peer address are both
+  loopback, so a dev server bound to `0.0.0.0` or a staging box built in `:dev` stays closed
+  to other machines and to DNS rebinding; a dev setup behind a proxy needs a resolver.
+- The resolver decides who may view, and which scopes a viewer sees. Its optional
+  `can_edit?/1` decides who may change datasets (delete an example, add a span, on the
+  dashboard and over MCP); without it every viewer may.
 - Redaction runs before storage, so redacted content never reaches the database.
 
 ## Releases
@@ -177,7 +226,8 @@ epic, written after release 2, not part of this repository.
 
 - Name: Cupel (free on Hex on 2026-11-12). License: Apache-2.0.
 - Repository private until the owner chooses to publish it and the Hex package.
-- Writer: batch 100 spans or 1 s; buffer bound 10,000 spans; insert timeout 15 s.
+- Writer: batch 100 spans or 1 s; buffer bound 10,000 spans and 32 MiB; one span at most
+  1 MiB; insert timeout 15 s.
 - Retention: 30 days; pruner every hour, 5,000 rows per delete.
 - Dashboard page size 50.
 - Eval concurrency 4; per-example timeout 60 s.

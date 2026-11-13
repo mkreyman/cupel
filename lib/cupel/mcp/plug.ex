@@ -73,7 +73,8 @@ defmodule Cupel.MCP.Plug do
         case Cupel.Router.origin(value) do
           {:ok, {_scheme, host, port} = origin} ->
             origin in allowed or
-              (loopback?(host) and host == Cupel.Router.host(conn.host) and port == conn.port)
+              (Cupel.Router.loopback?(host) and host == Cupel.Router.host(conn.host) and
+                 port == conn.port)
 
           :error ->
             false
@@ -81,17 +82,6 @@ defmodule Cupel.MCP.Plug do
 
       _many ->
         false
-    end
-  end
-
-  # A host already in Cupel.Router.host/1's canonical form.
-  defp loopback?("localhost"), do: true
-
-  defp loopback?(host) do
-    case :inet.parse_strict_address(String.to_charlist(host)) do
-      {:ok, {127, _, _, _}} -> true
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
-      _ -> false
     end
   end
 
@@ -191,7 +181,7 @@ defmodule Cupel.MCP.Plug do
       InternalError.safely(context.config.name, :tools_call, internal, fn ->
         case Tools.call(access, name, args, context) do
           {:ok, payload, list_key} -> {Result.encode(payload, list_key, max), false, :ok}
-          {:tool_error, message} -> {message, true, :tool_error}
+          {:tool_error, message} -> {cap(message, max), true, :tool_error}
           :unknown -> {"Unknown tool #{name}.", true, :tool_error}
         end
       end)
@@ -206,14 +196,39 @@ defmodule Cupel.MCP.Plug do
   defp answer(conn, id, method, _params, _access, _context, _started),
     do: reply(conn, 200, error(id, -32_601, "Method not found: #{method}"))
 
+  # Hardening #11 item 29: a tool error can carry a Postgres message that quotes a value
+  # whole, so it is cut to the same cap as a result, on a UTF-8 boundary, ending in "…".
+  @ellipsis "…"
+
+  defp cap(text, max) when byte_size(text) <= max, do: text
+
+  defp cap(text, max) do
+    keep = max(max - byte_size(@ellipsis), 0)
+    <<head::binary-size(^keep), _rest::binary>> = text
+
+    case :unicode.characters_to_binary(head) do
+      valid when is_binary(valid) -> valid <> @ellipsis
+      {_incomplete_or_error, valid, _rest} -> valid <> @ellipsis
+    end
+  end
+
   ## Access
 
   defp authorize(conn, access) do
     case Auth.check(conn, access) do
-      %{"allowed" => true, "scopes" => scopes} ->
+      %{"allowed" => true, "scopes" => scopes} = decision ->
         case Auth.build_config(access.config, session(conn)) do
-          {:ok, config} -> {:ok, %{config: config, scopes: scopes, now: config.now.()}}
-          {:error, :not_started} -> refused(conn, access, :not_started)
+          {:ok, config} ->
+            {:ok,
+             %{
+               config: config,
+               scopes: scopes,
+               now: config.now.(),
+               can_edit: Map.get(decision, "can_edit") == true
+             }}
+
+          {:error, :not_started} ->
+            refused(conn, access, :not_started)
         end
 
       %{"reason" => reason} ->

@@ -202,6 +202,12 @@ defmodule Cupel.Web.SessionAgeTest do
     # A node whose clock is behind the one that issued the session does not reload it.
     assert Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) + 30})
 
+    # Hardening #11 item 24: up to 300 s of skew is tolerated; a session minted by a clock
+    # hours ahead would otherwise stay fresh for those hours plus the max age.
+    assert Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) + 300})
+    refute Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) + 301})
+    refute Auth.fresh?(%{session | "cupel_issued_at" => DateTime.to_unix(@t0) + 7_200})
+
     # A session signed before the issue time existed is expired, not trusted forever.
     refute session |> Map.delete("cupel_issued_at") |> Auth.fresh?()
     refute session |> Map.delete("cupel_session_max_age") |> Auth.fresh?()

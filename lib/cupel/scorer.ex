@@ -30,9 +30,10 @@ defmodule Cupel.Scorer do
           )
 
       `judge_fn` gets the prompt (the rubric with `{{input}}`, `{{expected}}` and
-      `{{output}}` replaced by their JSON, then a line asking for
-      `{"score": 0..1, "reason": "..."}`) and returns `{:ok, answer_text}` or
-      `{:error, reason}`. It is killed after `:timeout` (default 30,000 ms). `new/1` raises
+      `{{output}}` replaced by their JSON, then a line asking the judge to end its answer
+      with `{"score": 0..1, "reason": "..."}`) and returns `{:ok, answer_text}` or
+      `{:error, reason}`. The verdict is the JSON object that ends the answer; an answer
+      with other text after it is the scorer error `:unparseable_judgement`. It is killed after `:timeout` (default 30,000 ms). `new/1` raises
       `ArgumentError` naming a missing or invalid option. Two judges in one eval need
       distinct `:name`s (default `"judge"`).
   """

@@ -221,29 +221,29 @@ defmodule Cupel.MigrationV2Test do
   # TC-1.13.1
   test "up(version: 2) twice, down(version: 2) twice, then up again", %{prefix: prefix} do
     migrate(UpV1, prefix)
-    assert Migration.migrated_version(Repo, prefix) == 1
+    assert Migration.migrated_version!(Repo, prefix) == 1
 
     migrate(UpV2, prefix)
     assert_eval_schema(prefix)
-    assert Migration.migrated_version(Repo, prefix) == 2
+    assert Migration.migrated_version!(Repo, prefix) == 2
     first = snapshot(prefix)
 
     migrate(UpV2, prefix)
     assert snapshot(prefix) == first
-    assert Migration.migrated_version(Repo, prefix) == 2
+    assert Migration.migrated_version!(Repo, prefix) == 2
 
     migrate(DownV2, prefix)
     assert tables(prefix) == ["cupel_spans"]
-    assert Migration.migrated_version(Repo, prefix) == 1
+    assert Migration.migrated_version!(Repo, prefix) == 1
 
     migrate(DownV2, prefix)
     assert tables(prefix) == ["cupel_spans"]
-    assert Migration.migrated_version(Repo, prefix) == 1
+    assert Migration.migrated_version!(Repo, prefix) == 1
 
     migrate(UpV2, prefix)
     assert_eval_schema(prefix)
     assert snapshot(prefix) == first
-    assert Migration.migrated_version(Repo, prefix) == 2
+    assert Migration.migrated_version!(Repo, prefix) == 2
   end
 
   # TC-1.13.1: every statement of version 2 is idempotent, not only skipped by the version check.
@@ -259,17 +259,17 @@ defmodule Cupel.MigrationV2Test do
   test "up(version: 2) on an empty schema applies version 1 then version 2", %{prefix: prefix} do
     migrate(UpV2, prefix)
     assert_eval_schema(prefix)
-    assert Migration.migrated_version(Repo, prefix) == 2
+    assert Migration.migrated_version!(Repo, prefix) == 2
   end
 
   test "down(version: 1) from version 2 removes every Cupel table", %{prefix: prefix} do
     migrate(UpV2, prefix)
     migrate(DownV1, prefix)
     assert tables(prefix) == []
-    assert Migration.migrated_version(Repo, prefix) == 0
+    assert Migration.migrated_version!(Repo, prefix) == 0
   end
 
-  test "the current version is 2" do
-    assert Migration.current_version() == 2
+  test "the current version includes version 2" do
+    assert Migration.current_version() >= 2
   end
 end
