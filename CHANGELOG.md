@@ -345,3 +345,7 @@ All notable changes to this project are documented in this file. The format foll
   render no longer runs the same queries first. `cupel_dashboard` takes `dashboard_repo:`,
   an Ecto repo (a read replica) for every dashboard read; deleting an example and adding a
   span to a dataset still write through the instance's repo (hardening, #11 item 21)
+- MCP `get_trace` lists spans without their input, output or attributes (each error cut to
+  1,000 characters) and reads one span's content on its own, so a span past the
+  2,000-span list cap is found; `search_traces` counts at most 10,000 traces and adds
+  `total_capped` (hardening, #11 items 18, 20)

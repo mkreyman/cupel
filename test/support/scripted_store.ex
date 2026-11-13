@@ -54,7 +54,7 @@ defmodule Cupel.Test.ScriptedStore do
 
   # Reports the options to the test process (the LiveView's $callers) and finds nothing.
   def get_trace("__record__", opts) do
-    for pid <- Process.get(:"$callers", []), do: send(pid, {:get_trace_opts, opts})
+    for pid <- test_pids(), do: send(pid, {:get_trace_opts, opts})
     {:error, :not_found}
   end
 
@@ -82,7 +82,7 @@ defmodule Cupel.Test.ScriptedStore do
   def get_span("__span_down__", _span_id, _opts), do: {:error, :unavailable}
 
   def get_span("__span_record__", _span_id, opts) do
-    for pid <- Process.get(:"$callers", []), do: send(pid, {:get_span_opts, opts})
+    for pid <- test_pids(), do: send(pid, {:get_span_opts, opts})
     {:error, :not_found}
   end
 
@@ -106,10 +106,19 @@ defmodule Cupel.Test.ScriptedStore do
   @spec record(atom(), keyword()) :: keyword()
   def record(name, opts) do
     if opts[:model] in ["__order__", "__many__", "__count_down__"] do
-      for pid <- Process.get(:"$callers", []), do: send(pid, {:store_call, name})
+      for pid <- test_pids(), do: send(pid, {:store_call, name})
       Keyword.delete(opts, :model)
     else
       opts
+    end
+  end
+
+  # The test process: a LiveView's $callers, or the caller itself when the store runs in the
+  # test process (the MCP plug in a ConnCase test).
+  defp test_pids do
+    case Process.get(:"$callers") do
+      [_ | _] = callers -> callers
+      _ -> [self()]
     end
   end
 end

@@ -57,6 +57,24 @@ defmodule Cupel.StoreSpanReadTest do
     end
   end
 
+  describe "get_trace/2 with content: :errors" do
+    test "keeps only the error, cut to 1,000 characters", %{cfg: cfg, root: root, child: child} do
+      assert {:ok, %{spans: [_, summary, _]}} =
+               Store.get_trace(root.trace_id, config: cfg, content: :errors)
+
+      assert {summary.span_id, summary.error} == {child.span_id, "boom"}
+      assert {summary.input, summary.output, summary.attributes} == {nil, nil, %{}}
+
+      long = span(%{status: :error, error: String.duplicate("é", 3_000)})
+      assert {:ok, %{invalid: 0}} = Store.insert_all([long], config: cfg)
+
+      assert {:ok, %{spans: [cut]}} =
+               Store.get_trace(long.trace_id, config: cfg, content: :errors)
+
+      assert cut.error == String.duplicate("é", 1_000)
+    end
+  end
+
   describe "get_span/3" do
     test "reads one span with its content", %{cfg: cfg, root: root, child: child} do
       assert {:ok, span} = Store.get_span(root.trace_id, child.span_id, config: cfg)

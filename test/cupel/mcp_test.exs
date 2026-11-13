@@ -40,6 +40,10 @@ defmodule Cupel.MCPTest do
         }
       ]
     end
+
+    # get_trace with span_id reads that one span (hardening #11 item 18).
+    @spec one(term(), keyword()) :: Cupel.Span.t()
+    def one(query, opts \\ []), do: query |> all(opts) |> hd()
   end
 
   defmodule DownUsageStore do

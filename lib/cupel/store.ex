@@ -136,7 +136,9 @@ defmodule Cupel.Store do
   `:max_spans`, `:timeout`, and `:content` (default `true`): with `false` the content
   columns (`input`, `output`, `error`, `attributes`) are not read and each span keeps the
   schema default for them (`nil`, `attributes` `%{}`), so a tree of 2,000 spans never
-  carries their content (hardening #11 item 18); `get_span/3` reads one span whole.
+  carries their content (hardening #11 item 18); `get_span/3` reads one span whole. With
+  `:errors` the same columns are left out except `error`, which is cut to its first 1,000
+  characters, so a list can still say why each span failed.
   """
   @spec get_trace(String.t(), keyword()) :: {:ok, trace()} | {:error, :not_found} | error()
   def get_trace(trace_id, opts \\ [])
@@ -645,6 +647,14 @@ defmodule Cupel.Store do
   defp span_columns(query, false) do
     columns = Span.__schema__(:fields) -- @content_columns
     select(query, [span: s], struct(s, ^columns))
+  end
+
+  defp span_columns(query, :errors) do
+    columns = Span.__schema__(:fields) -- @content_columns
+
+    query
+    |> select([span: s], struct(s, ^columns))
+    |> select_merge([span: s], %{error: fragment("left(?, 1000)", s.error)})
   end
 
   defp span_columns(query, _content?), do: query
