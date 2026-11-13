@@ -9,7 +9,13 @@ defmodule Cupel.Config do
     name: [type: :atom, default: Cupel],
     repo: [type: :module, required: true],
     prefix: [type: :string, default: "public"],
+    # US-1.10: the dashboard's query timeout (ms) and the store it reads through.
+    dashboard_query_timeout: [type: :pos_integer, default: 5_000],
+    dashboard_store: [type: :module, default: Cupel.Store],
     redactors: [type: :redactors, default: []],
+    retention: [type: :retention, default: {30, :day}],
+    prune_interval: [type: :pos_integer, default: 3_600_000],
+    prune_initial_delay: [type: :pos_integer, default: 60_000],
     writer_batch_size: [type: :pos_integer, default: 100],
     writer_flush_interval_ms: [type: :pos_integer, default: 1_000],
     writer_buffer_size: [type: :pos_integer, default: 10_000],
@@ -26,7 +32,12 @@ defmodule Cupel.Config do
           name: atom(),
           repo: module(),
           prefix: String.t(),
+          dashboard_query_timeout: pos_integer(),
+          dashboard_store: module(),
           redactors: [{module(), keyword()}],
+          retention: {pos_integer(), :day | :hour | :minute},
+          prune_interval: pos_integer(),
+          prune_initial_delay: pos_integer(),
           writer_batch_size: pos_integer(),
           writer_flush_interval_ms: pos_integer(),
           writer_buffer_size: pos_integer(),
@@ -46,6 +57,7 @@ defmodule Cupel.Config do
           | {:in, [term()]}
           | {:fun, non_neg_integer()}
           | :redactors
+          | :retention
 
   @doc "The keys every configuration accepts."
   @spec keys() :: [atom()]
@@ -159,6 +171,11 @@ defmodule Cupel.Config do
       end)
   end
 
+  defp valid?({n, unit}, :retention),
+    do: valid?(n, :pos_integer) and unit in [:day, :hour, :minute]
+
+  defp valid?(_value, :retention), do: false
+
   # Turns each validated value into the shape the struct holds. A redactor entry becomes
   # {module, opts} (a bare module gets []), and its module must be loaded and export redact/2,
   # so a typo fails the boot instead of every span at write time.
@@ -190,6 +207,9 @@ defmodule Cupel.Config do
   defp describe({:in, values}), do: "one of #{inspect(values)}"
   defp describe({:fun, arity}), do: "a function of arity #{arity}"
   defp describe(:redactors), do: "a list of modules or {module, keyword} tuples"
+
+  defp describe(:retention),
+    do: "{n, unit} with n a positive integer and unit :day, :hour or :minute"
 
   defp plural(:module), do: "modules"
   defp plural(:atom), do: "atoms"

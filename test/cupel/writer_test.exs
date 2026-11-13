@@ -470,11 +470,10 @@ defmodule Cupel.WriterTest do
     assert is_pid(Process.whereis(Module.concat(name, "TaskSupervisor")))
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
 
-    # which_children lists the last started first: the task supervisor starts before the writer.
+    # which_children lists the last started first; the task supervisor starts before the writer.
     task_sup = Module.concat(name, "TaskSupervisor")
-
-    assert [{^writer, _, :worker, _}, {^task_sup, _, :supervisor, _}] =
-             Supervisor.which_children(name)
+    ids = name |> Supervisor.which_children() |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+    assert [^task_sup, ^writer | _] = ids
   end
 
   test "the writer's child spec waits for the drain" do

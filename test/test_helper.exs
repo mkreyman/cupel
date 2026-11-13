@@ -20,4 +20,7 @@ Ecto.Migrator.run(Cupel.Test.Repo, Path.join(["test", "support", "migrations"]),
 
 Sandbox.mode(Cupel.Test.Repo, :manual)
 
+# The dashboard tests' port-less endpoint (US-1.10).
+{:ok, _} = Cupel.Test.Endpoint.start_link()
+
 ExUnit.start()

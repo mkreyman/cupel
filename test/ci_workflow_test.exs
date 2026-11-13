@@ -20,4 +20,13 @@ defmodule Cupel.CIWorkflowTest do
     assert ci =~ "pull_request:"
     assert ci =~ ~S{git grep -nE 'Application\.(get|fetch|compile)_env' -- lib/}
   end
+
+  # US-1.10: built assets must be fresh, and the browser specs run against `mix dev`.
+  test "the CI workflow rebuilds the assets and runs the e2e specs" do
+    ci = File.read!(".github/workflows/ci.yml")
+
+    assert ci =~ "mix assets.build"
+    assert ci =~ "git diff --exit-code priv/static"
+    assert ci =~ "npx playwright test"
+  end
 end

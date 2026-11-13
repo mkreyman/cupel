@@ -9,6 +9,11 @@ All notable changes to this project are documented in this file. The format foll
 
 - `{Cupel, repo: MyApp.Repo}` child spec and `Cupel.Config`, which validates every option at
   start and names the bad one (US-1.1).
+- `cupel_dashboard "/cupel", resolver: MyApp.CupelResolver` mounts the dashboard in the
+  host router; the `Cupel.Resolver` behaviour decides who may view and which scopes they
+  see, failing closed (`[:cupel, :resolver, :error]`) when it raises or answers outside its
+  contract. Refused viewers get a 403 page. The dashboard ships its own prebuilt CSS and JS,
+  and `mix dev` runs a demo host on port 4040 (US-1.10).
 - `Cupel.Migration.up/1` and `down/1`: a versioned, idempotent migration the host calls from
   its own migration, creating `cupel_spans` and its indexes; the installed version is the
   table comment (`Cupel.Migration.migrated_version/2`). `Cupel.Span` and `Span.to_row/1`,
@@ -27,3 +32,7 @@ All notable changes to this project are documented in this file. The format foll
   waits and never raises. Options `writer_batch_size`, `writer_flush_interval_ms`,
   `writer_buffer_size`, `writer_insert_timeout_ms`, `writer_backoff_min_ms` and
   `writer_backoff_max_ms` (US-1.5).
+- Retention: each instance runs a pruner that deletes spans older than `:retention`
+  (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
+  `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
+  `[:cupel, :pruner, :run]` (US-1.9).

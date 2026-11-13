@@ -74,7 +74,8 @@ defmodule Cupel do
 
     children = [
       {Task.Supervisor, name: Module.concat(config.name, TaskSupervisor)},
-      {Cupel.Writer, config: config, name: Module.concat(config.name, Writer)}
+      {Cupel.Writer, config: config, name: Module.concat(config.name, Writer)},
+      {Cupel.Pruner, config: config}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)
