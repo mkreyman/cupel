@@ -10,3 +10,4 @@ cupel-*.tar
 /priv/static/assets/*.map
 .elixir_ls/
 /priv/plts/
+/.claude/worktrees/
