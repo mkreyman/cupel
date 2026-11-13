@@ -351,6 +351,57 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select 'pg_read_file(''/etc/passwd'')' -- lo_import(1)")
     end
 
+    # PostgreSQL allows bytes 0x80-0xFF in a dollar-quote tag. A lexer that did not saw
+    # $é$ as code, took the ' inside it for a string, and so hid the query_to_xml call
+    # from the name checks; the plan showed no relation, so all three checks passed and
+    # the statement returned pg_catalog's rows (security review of PR #8).
+    test "a non-ASCII dollar-quote tag does not hide a denied call", %{conn: conn} do
+      leak =
+        "SELECT $é$ ' $é$ AS a, query_to_xml('select usename from pg_catalog.pg_user', " <>
+          "true, false, '') AS leak -- '"
+
+      assert {true, "query_sql does not allow the function query_to_xml."} = sql(conn, leak)
+
+      assert {false, %{"rows" => [["hello"]]}} = sql(conn, "select $é$hello$é$")
+    end
+
+    # The text checks are the gate: the planner runs immutable and stable calls before any
+    # plan exists, so the lexer must end every quote and comment where PostgreSQL does.
+    test "the lexer ends dollar quotes and -- comments where PostgreSQL does" do
+      # $é$ is a tag (bytes 0x80-0xFF allowed), so the ' inside it is quoted text.
+      assert Dev.mask("select $é$ ' $é$ , pg_read_file('x')") =~ "pg_read_file("
+      # A -- comment ends at \r as well as \n.
+      assert Dev.mask("select 1 -- c\r, pg_read_file('x')") =~ "pg_read_file("
+    end
+
+    test "a -- comment ended by \\r does not hide a denied call", %{conn: conn} do
+      leak =
+        "select 1 as x -- \r, query_to_xml('select usename from pg_catalog.pg_user', " <>
+          "true, false, '') as leak \n"
+
+      assert {true, "query_sql does not allow the function query_to_xml."} = sql(conn, leak)
+    end
+
+    test "strings are parsed with standard_conforming_strings on", %{conn: conn} do
+      assert {false, %{"rows" => [["on"]]}} =
+               sql(conn, "select current_setting('standard_conforming_strings')")
+    end
+
+    # A call the statement's text does not show (here inside a cupel_* view's definition)
+    # is still checked: the plan's Output holds it as the server parsed it.
+    test "a denied call found only in the plan is refused", %{conn: conn} do
+      prefix = "cupel_v_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE VIEW "#{prefix}".cupel_leak AS ] <>
+          ~s[SELECT query_to_xml('select usename from pg_catalog.pg_user', true, false, '') AS x]
+      )
+
+      assert {true, "query_sql does not allow the function query_to_xml."} =
+               sql(conn, "select x::text from cupel_leak", %{}, %{prefix: prefix})
+    end
+
     test "a function outside the built-in pg_catalog ones is refused", %{conn: conn} do
       schema = "host_fn_#{System.unique_integer([:positive])}"
       Repo.query!(~s(CREATE SCHEMA "#{schema}"))

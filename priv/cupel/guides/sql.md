@@ -28,7 +28,9 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
   `dblink`, `query_to_xml`, `cursor_to_xml`, `table_to_xml`, `schema_to_xml` or
   `database_to_xml` (they read the server's files, large objects, other sessions or other
   databases, run SQL from a string, or act on the server). A `U&"..."` identifier is refused too.
-- Text inside quotes and comments is never read as a name.
+- Text inside quotes and comments is never read as a name. The same name checks run again
+  over the calls in the statement's plan, as PostgreSQL parsed it (a view's definition
+  included).
 - `limit` (default 100, at most 500) caps the rows; `"truncated": true` means there were
   more. Aggregate in SQL instead of reading many rows.
 - The app's dashboard query timeout applies: a slow query is cancelled.
