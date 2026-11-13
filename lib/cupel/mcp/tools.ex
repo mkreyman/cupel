@@ -5,10 +5,12 @@ defmodule Cupel.MCP.Tools do
   # additionalProperties false), the {module, function} handler and the list a too-large
   # result is cut by. `tools/1` builds the list from the mount's options, so a later story
   # adds its tools by mount type. The trace tools read through Cupel.Store with the viewer's
-  # scopes and the instance's dashboard_query_timeout; no tool writes.
+  # scopes and the instance's dashboard_query_timeout; the only tool that writes is
+  # add_span_to_dataset (Cupel.MCP.Tools.Evals).
 
   alias Cupel.InternalError
   alias Cupel.MCP.Tools.Dev
+  alias Cupel.MCP.Tools.Evals
   alias Cupel.MCP.Tools.Guide
   alias Cupel.Store
   alias Cupel.Web.Load
@@ -40,13 +42,14 @@ defmodule Cupel.MCP.Tools do
   @internal "Cupel hit an internal error running this tool. Try again in a moment."
 
   @doc """
-  The tools of a mount with access options `mount`: the trace tools and load_guide on
-  every mount, and the SQL tools (Cupel.MCP.Tools.Dev) only on a dev mount.
+  The tools of a mount with access options `mount`: the trace tools, the eval tools
+  (Cupel.MCP.Tools.Evals) and load_guide on every mount, and the SQL tools
+  (Cupel.MCP.Tools.Dev) only on a dev mount.
   """
   @spec tools(map()) :: [tool()]
   def tools(mount) do
     dev = if dev_mount?(mount), do: Dev.tools(), else: []
-    trace_tools() ++ Guide.tools(mount) ++ dev
+    trace_tools() ++ Evals.tools() ++ Guide.tools(mount) ++ dev
   end
 
   @doc """
@@ -340,6 +343,9 @@ defmodule Cupel.MCP.Tools do
   defp check(value, %{type: "string", enum: values}) do
     if value in values, do: :ok, else: {:error, "must be one of #{Enum.join(values, ", ")}"}
   end
+
+  defp check(value, %{type: "boolean"}) when is_boolean(value), do: :ok
+  defp check(_value, %{type: "boolean"}), do: {:error, "must be a boolean"}
 
   defp check(value, %{type: "string"}) when is_binary(value), do: :ok
   defp check(_value, %{type: "string"}), do: {:error, "must be a string"}

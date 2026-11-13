@@ -86,6 +86,32 @@ defmodule Cupel.Dev.DemoEval do
   end
 end
 
+# The same dataset with a second task version (US-1.20): it escalates the angry customer
+# and routes the invoice question to sales, so comparing a DemoEval run with a DemoEvalV2
+# run shows one gain and one loss, as the seeded "baseline" and "escalation-fix" do.
+defmodule Cupel.Dev.DemoEvalV2 do
+  use Cupel.Eval,
+    dataset: {"acme", "support-tickets"},
+    scorers: [Cupel.Scorers.ExactMatch, Cupel.Scorers.Contains],
+    task_version: "rules-v2"
+
+  @answers %{
+    "printer offline" => "Ticket created: printer",
+    "password reset" => "Ticket created: password",
+    "vpn drops" => "Ticket created: vpn",
+    "invoice question" => "Routed to sales",
+    "angry customer" => "Escalated to a human"
+  }
+
+  @impl Cupel.Eval
+  def task(%{"q" => q}) do
+    case Map.fetch(@answers, q) do
+      {:ok, answer} -> {:ok, answer}
+      :error -> {:error, :model_refused}
+    end
+  end
+end
+
 defmodule Demo.EvalSeed do
   @examples [
     {"printer offline", "Ticket created: printer"},

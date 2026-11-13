@@ -381,6 +381,26 @@ defmodule Cupel.Datasets do
     end
   end
 
+  # The MCP tool add_span_to_dataset (US-1.20) creates a dataset by name in the span's
+  # effective scope; this reads that scope with the same query and the same visibility
+  # copy_span_to_dataset/4 uses, so the two cannot disagree.
+  @doc false
+  @spec span_scope(term(), term(), keyword()) ::
+          {:ok, String.t() | nil} | {:error, :span_not_found} | error()
+  def span_scope(trace_id, span_id, opts \\ []) do
+    with :ok <- span_ids(trace_id, span_id),
+         {:ok, config} <- config(opts) do
+      guard(fn -> read_span_scope(trace_id, span_id, opts, config) end)
+    else
+      :no_span -> {:error, :span_not_found}
+      {:error, :not_started} = error -> error
+    end
+  end
+
+  defp read_span_scope(trace_id, span_id, opts, config) do
+    with {:ok, _span, scope} <- read_span(trace_id, span_id, opts, config), do: {:ok, scope}
+  end
+
   defp span_ids(trace_id, span_id) do
     if Span.text?(trace_id) and Span.text?(span_id), do: :ok, else: :no_span
   end

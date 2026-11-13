@@ -135,7 +135,9 @@ defmodule Cupel.MCPTest do
       assert %{"result" => %{"tools" => tools}} = conn |> rpc("tools/list") |> json_response(200)
 
       assert Enum.map(tools, & &1["name"]) ==
-               ["search_traces", "get_trace", "usage_summary", "load_guide"]
+               ["search_traces", "get_trace", "usage_summary"] ++
+                 ~w(list_datasets add_span_to_dataset list_experiments experiment_summary) ++
+                 ["compare_experiments", "load_guide"]
 
       for tool <- tools do
         assert is_binary(tool["description"])

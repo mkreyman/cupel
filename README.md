@@ -93,11 +93,14 @@ scope "/" do
 end
 ```
 
-The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`, which
-returns a markdown guide (`traces` or `evals`) on which tool answers which question. Span
-input and output stay out of tool results unless you start Cupel with
-`mcp_include_content: true`, and each result is capped at `mcp_max_result_bytes`
-(default 32,768).
+The trace tools are `search_traces`, `get_trace` and `usage_summary`. The eval tools are
+`list_datasets`, `add_span_to_dataset` (the only tool that writes: it copies a span into a
+dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, which by
+default returns only the examples whose scores changed between two experiments.
+`load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
+question. Span input and output, and example inputs, expected values and outputs, stay out
+of tool results unless you start Cupel with `mcp_include_content: true`, and each result
+is capped at `mcp_max_result_bytes` (default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with:
 

@@ -135,6 +135,13 @@ All notable changes to this project are documented in this file. The format foll
   `count_experiments/1`, `get_experiment/2`, `list_results/2`, `count_results/2` and
   `compare/3`; `summary/2` also returns `finished_at` and `stalled` (option
   `:stopped_after`), measured with the database's clock (US-1.17).
+- MCP eval tools on every mount: `list_datasets`, `add_span_to_dataset` (copies a stored
+  span into a dataset by id, or by name in the span's own scope, creating it when absent;
+  a repeat returns the existing example), `list_experiments`, `experiment_summary` and
+  `compare_experiments`, which by default returns only the examples where some scorer's
+  score differs (at most `limit`, 20 by default, 50 at most; `more: true` when further
+  ones exist). Example content follows `mcp_include_content`. Tool arguments may now be
+  booleans. The `evals` guide describes the loop, and `initialize` points to it (US-1.20).
 
 ### Fixed
 

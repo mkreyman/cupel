@@ -94,7 +94,8 @@ defmodule Cupel.Router do
 
   @doc """
   Mounts Cupel's MCP endpoint at `path`, so a coding agent (Claude Code, Codex) can search
-  traces, read one trace and total token use and cost:
+  traces, read one trace, total token use and cost, add spans to datasets and compare
+  experiments:
 
       scope "/" do
         pipe_through [:api, :require_api_token]
@@ -107,7 +108,9 @@ defmodule Cupel.Router do
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
 
-  The tools are `search_traces`, `get_trace`, `usage_summary` and `load_guide`. A mount
+  The tools are `search_traces`, `get_trace`, `usage_summary`, the eval tools
+  `list_datasets`, `add_span_to_dataset` (the only one that writes), `list_experiments`,
+  `experiment_summary` and `compare_experiments`, and `load_guide`. A mount
   with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
   `describe_tables` and `query_sql` (read-only SQL over Cupel's tables): every viewer
   there already sees every scope. No other mount lists them.
