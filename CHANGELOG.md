@@ -333,3 +333,7 @@ All notable changes to this project are documented in this file. The format foll
   or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
   below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
   them the task still exits 0 when examples fail (hardening, #11 item 32).
+- Two runs of one experiment at once split the pending examples instead of both running
+  each one: a run claims an example with a Postgres advisory lock (on one extra connection
+  it opens with the repo's settings) before running it, and the claims end with the run
+  (hardening, #11 item 33).

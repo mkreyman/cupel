@@ -298,7 +298,45 @@ defmodule Cupel.EvalsTest do
     assert a.id == b.id
     assert [_] = experiments(ds.id, "v3")
     assert length(results(a.id)) == 4
-    assert :counters.get(v3, 1) in 4..8
+    # Hardening #11 item 33: each example is claimed before it runs, so none runs twice.
+    assert :counters.get(v3, 1) == 4
+  end
+
+  # Hardening #11 item 33: two runs of one experiment at once ran every pending example
+  # each, so each task and judge call was paid twice.
+  test "two runs at once split the examples and run each one once", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    for q <- ~w(a b c d), do: add!(ds, cfg, %{"q" => q})
+    test = self()
+
+    task = fn input ->
+      send(test, {:started, self(), input["q"]})
+      receive(do: (:go -> {:ok, input["q"]}))
+    end
+
+    runs =
+      for _ <- 1..2 do
+        Task.async(fn ->
+          Evals.run(ds.id, task, [], name: "split", concurrency: 2, config: cfg)
+        end)
+      end
+
+    # Both runs hold two examples each before any finishes.
+    held =
+      for _ <- 1..4 do
+        assert_receive {:started, pid, q}
+        {pid, q}
+      end
+
+    assert held |> Enum.map(&elem(&1, 1)) |> Enum.sort() == ~w(a b c d)
+    for {pid, _} <- held, do: send(pid, :go)
+
+    assert [{:ok, a}, {:ok, b}] = Task.await_many(runs)
+    refute_received {:started, _, _}
+    assert a.stats.run + b.stats.run == 4
+    assert a.stats.run == 2
+    assert length(results(a.id)) == 4
+    assert [%{finished_at: %DateTime{}}] = experiments(ds.id, "split")
   end
 
   # G19: resuming a finished experiment that has missing examples clears finished_at while
@@ -396,15 +434,15 @@ defmodule Cupel.EvalsTest do
         Evals.run(ds.id, blocking.(:long), [], name: "o", config: cfg, now: fn -> t3 end)
       end)
 
-    assert_receive {:long, "y", long_y}
+    # y is claimed by the short run (hardening #11 item 33), so the long run runs only z.
     assert_receive {:long, "z", long_z}
+    refute_received {:long, "y", _}
 
     send(short_y, :go)
     assert {:ok, ended_first} = Task.await(short)
     assert ended_first.finished_at == nil
     assert [%{finished_at: nil}] = experiments(ds.id, "o")
 
-    send(long_y, :go)
     send(long_z, :go)
     assert {:ok, ended_last} = Task.await(long)
     assert ended_last.finished_at == t3
@@ -530,10 +568,61 @@ defmodule Cupel.EvalsTest do
       add!(ds, cfg, %{"q" => "a"})
       broken = config(repo: Cupel.EvalsTest.InsertFailsRepo)
 
-      assert {:error, :unavailable} = Evals.run(ds.id, &{:ok, &1}, [], name: "f", config: broken)
+      test = self()
+
+      task = fn input ->
+        send(test, {:ran, input["q"]})
+        {:ok, input}
+      end
+
+      assert {:error, :unavailable} = Evals.run(ds.id, task, [], name: "f", config: broken)
+      assert_received {:ran, "a"}
       assert [%Experiment{finished_at: nil}] = experiments(ds.id, "f")
       assert Repo.aggregate(Result, :count) == 0
+
+      # The failed run's claim ended with it (hardening #11 item 33), so the next run
+      # resumes the example.
+      assert {:ok, %{finished_at: %DateTime{}}} =
+               Evals.run(ds.id, task, [], name: "f", config: cfg)
+
+      assert_received {:ran, "a"}
     end
+
+    # Hardening #11 item 33: a run that cannot open its claims connection runs nothing.
+    test "a run whose claims cannot be taken is :unavailable and runs no example",
+         %{cfg: cfg} do
+      ds = dataset!(cfg)
+      add!(ds, cfg, %{"q" => "a"})
+      test = self()
+
+      task = fn input ->
+        send(test, {:ran, input["q"]})
+        {:ok, input}
+      end
+
+      no_claims = config(repo: Cupel.EvalsTest.NoConfigRepo)
+
+      assert {:error, :unavailable} = Evals.run(ds.id, task, [], name: "n", config: no_claims)
+      refute_received {:ran, _}
+      assert Repo.aggregate(Result, :count) == 0
+    end
+  end
+
+  # Delegates everything to Cupel.Test.Repo but has no config/0, so the run cannot open
+  # its claims connection.
+  defmodule NoConfigRepo do
+    @moduledoc false
+    alias Cupel.Test.Repo
+    @spec one(term(), keyword()) :: term()
+    def one(q, o), do: Repo.one(q, o)
+    @spec all(term(), keyword()) :: term()
+    def all(q, o), do: Repo.all(q, o)
+    @spec exists?(term(), keyword()) :: boolean()
+    def exists?(q, o), do: Repo.exists?(q, o)
+    @spec update_all(term(), keyword(), keyword()) :: term()
+    def update_all(q, u, o), do: Repo.update_all(q, u, o)
+    @spec insert_all(term(), list(), keyword()) :: term()
+    def insert_all(s, rows, o), do: Repo.insert_all(s, rows, o)
   end
 
   # Delegates everything to Cupel.Test.Repo but refuses to store a result.
@@ -545,8 +634,12 @@ defmodule Cupel.EvalsTest do
     def one(q, o), do: Repo.one(q, o)
     @spec all(term(), keyword()) :: term()
     def all(q, o), do: Repo.all(q, o)
+    @spec exists?(term(), keyword()) :: boolean()
+    def exists?(q, o), do: Repo.exists?(q, o)
     @spec update_all(term(), keyword(), keyword()) :: term()
     def update_all(q, u, o), do: Repo.update_all(q, u, o)
+    @spec config() :: keyword()
+    def config, do: Repo.config()
 
     @spec insert_all(term(), list(), keyword()) :: term()
     def insert_all(Result, _rows, _o), do: raise(RepoErrors.unavailable())
