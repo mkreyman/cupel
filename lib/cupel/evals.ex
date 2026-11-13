@@ -28,6 +28,8 @@ defmodule Cupel.Evals do
   alias Cupel.Example
   alias Cupel.Experiment
   alias Cupel.Migration
+  alias Cupel.Redactor
+  alias Cupel.Redactor.Pipeline
   alias Cupel.Result
   alias Cupel.Scorer
   alias Cupel.Span
@@ -61,8 +63,11 @@ defmodule Cupel.Evals do
   @doc """
   Runs `task_fun` over every example of dataset `dataset_id` that has no result yet in the
   experiment `opts[:name]`, scores each output with `scorers`, and returns
-  `{:ok, %Cupel.Experiment{}}` with `finished_at` set and `stats` (`run`, `skipped`,
-  `errors`, `timeouts`) describing this run.
+  `{:ok, %Cupel.Experiment{}}` with `stats` (`run`, `skipped`, `errors`, `timeouts`)
+  describing this run and `finished_at` set when every example of the dataset has a
+  result. A run that ends while an example still has none (an overlapping run is still
+  filling it, or it was added after this run read its pages) leaves `finished_at` nil,
+  and the run that stores the last missing result sets it.
 
   `task_fun` gets the example's input (a map; a copied span's non-map input arrives as
   `%{"value" => v}`, see `Cupel.Example.unwrap/1`) and returns `{:ok, output}` or
@@ -81,7 +86,11 @@ defmodule Cupel.Evals do
     * `:config`, `:scopes` - as `Cupel.Datasets`; a dataset outside `:scopes` is
       `{:error, :not_found}`
     * `:page_size` - examples read per query (default 500)
-    * `:now` - a 0-arity clock (default `DateTime.utc_now/0`)
+    * `:now` - a 0-arity clock for the experiment's `started_at` and `finished_at` and
+      its results' `inserted_at` (default the instance's `:now`)
+
+  Resuming a finished experiment that still has examples without a result clears its
+  `finished_at` when the run starts, so it reads as running, and sets it again at the end.
 
   Returns `{:error, {:invalid_option, key}}` for a bad option, `{:error, :not_found}` for
   a missing dataset (nothing is written in either case), and `{:error, :timeout}` or
@@ -170,13 +179,17 @@ defmodule Cupel.Evals do
   ## The run
 
   defp start(dataset, task_fun, run_opts, opts, config) do
+    # One clock for the whole run: the run's :now when given, else the instance's, so the
+    # experiment's times and its results' inserted_at (read by the stalled check) agree.
+    config = run_clock(config, opts)
     experiment = experiment!(dataset, run_opts, opts, config)
     skipped = stored_count(experiment.id, config)
+    experiment = reopen!(experiment, dataset, opts, config)
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
       stats = stream(experiment, dataset, task_fun, run_opts, sup, config)
-      finished = finish!(experiment, opts, config)
+      finished = finish!(experiment, dataset, opts, config)
       {:ok, %{finished | stats: Map.put(stats, :skipped, skipped)}}
     after
       Supervisor.stop(sup)
@@ -185,8 +198,8 @@ defmodule Cupel.Evals do
 
   # INSERT ... ON CONFLICT (dataset_id, name) DO NOTHING, then a read, so two starting runs
   # share one row and the first run's started_at, task_version and metadata are kept.
-  defp experiment!(dataset, run_opts, opts, config) do
-    now = now(opts)
+  defp experiment!(dataset, run_opts, _opts, config) do
+    now = config.now.()
 
     row = %{
       dataset_id: dataset.id,
@@ -214,11 +227,44 @@ defmodule Cupel.Evals do
     config.repo.one(query, repo_opts(config))
   end
 
-  defp finish!(experiment, opts, config) do
-    now = now(opts)
-    query = from(x in Experiment, where: x.id == ^experiment.id)
-    config.repo.update_all(query, [set: [finished_at: now, updated_at: now]], repo_opts(config))
-    %{experiment | finished_at: now, updated_at: now}
+  # A finished experiment resumed with examples still missing is running again: clear
+  # finished_at so a screen reads Running (not Finished) until finish!/4 sets it at the
+  # end. With nothing missing it stays finished, so a rerun that stores nothing never
+  # flips it.
+  defp reopen!(%Experiment{finished_at: nil} = experiment, _dataset, _opts, _config),
+    do: experiment
+
+  defp reopen!(experiment, dataset, _opts, config) do
+    pending = pending_page(experiment.id, dataset.id, 0, 1)
+
+    if config.repo.exists?(pending, repo_opts(config)) do
+      now = config.now.()
+      query = from(x in Experiment, where: x.id == ^experiment.id)
+      config.repo.update_all(query, [set: [finished_at: nil, updated_at: now]], repo_opts(config))
+      %{experiment | finished_at: nil, updated_at: now}
+    else
+      experiment
+    end
+  end
+
+  # Sets finished_at only when no example of the dataset is still missing a result, in one
+  # UPDATE ... WHERE NOT EXISTS, so a run that ends while an overlapping run is still
+  # filling results leaves the experiment unfinished and the last run to end sets it.
+  defp finish!(experiment, dataset, _opts, config) do
+    now = config.now.()
+    pending = pending_page(experiment.id, dataset.id, 0, 1)
+
+    query =
+      from(x in Experiment, where: x.id == ^experiment.id and not exists(subquery(pending)))
+
+    case config.repo.update_all(
+           query,
+           [set: [finished_at: now, updated_at: now]],
+           repo_opts(config)
+         ) do
+      {1, _} -> %{experiment | finished_at: now, updated_at: now}
+      {0, _} -> %{experiment | finished_at: nil}
+    end
   end
 
   defp stream(experiment, dataset, task_fun, run_opts, sup, config) do
@@ -238,8 +284,8 @@ defmodule Cupel.Evals do
     )
     |> Enum.reduce(zero, fn element, stats ->
       outcome = outcome(element, run_opts.timeout)
-      store!(experiment, outcome, config)
-      count(stats, outcome.status)
+      # The status stored, which a failed redaction turns into :error.
+      count(stats, store!(experiment, outcome, config))
     end)
   end
 
@@ -376,7 +422,10 @@ defmodule Cupel.Evals do
 
   # ON CONFLICT (experiment_id, example_id) DO NOTHING: an overlapping run that stored the
   # example first keeps its row. The event is emitted only for a row this run wrote.
+  # Returns the status stored.
   defp store!(experiment, outcome, config) do
+    outcome = redact_outcome(outcome, config)
+
     row = %{
       experiment_id: experiment.id,
       example_id: outcome.example_id,
@@ -385,7 +434,7 @@ defmodule Cupel.Evals do
       status: outcome.status,
       error: outcome.error,
       duration_us: outcome.duration_us,
-      inserted_at: DateTime.utc_now()
+      inserted_at: config.now.()
     }
 
     opts =
@@ -407,7 +456,62 @@ defmodule Cupel.Evals do
       {0, _} ->
         :ok
     end
+
+    outcome.status
   end
+
+  # Gap analysis G3: a result's output, error and every scorer's details and error are host
+  # content, so the instance's redactors run over them (as a span's :output, :error and
+  # :attributes %{"scores" => scores}), then each is bounded by max_field_bytes, as a span's
+  # fields are. A failed redaction stores the result as an error that names the redactor
+  # (code, not content) and holds no output or scores.
+  defp redact_outcome(outcome, config) do
+    span =
+      Pipeline.content_span(%{
+        name: "cupel.result",
+        output: outcome.output,
+        error: outcome.error,
+        attributes: %{"scores" => outcome.scores}
+      })
+
+    with {:ok, redacted} <- Redactor.run(span, config.redactors),
+         %{attributes: %{"scores" => scores}} when is_map(scores) <- redacted do
+      max = config.max_field_bytes
+
+      %{
+        outcome
+        | output: bound_value(redacted.output, max),
+          error: bound_text(redacted.error, max),
+          scores: Map.new(scores, fn {name, score} -> {name, bound_score(score, max)} end)
+      }
+    else
+      failure ->
+        %{
+          outcome
+          | status: :error,
+            output: nil,
+            scores: %{},
+            error: "Cupel could not redact this result (#{redactor_name(failure)})."
+        }
+    end
+  end
+
+  defp redactor_name({:error, {module, _reason}}), do: inspect(module)
+  defp redactor_name(_redacted), do: "a redactor removed its scores"
+
+  defp bound_value(nil, _max), do: nil
+  defp bound_value(value, max), do: Pipeline.value(value, max)
+
+  defp bound_text(text, max) when is_binary(text), do: Pipeline.text(text, max)
+  defp bound_text(other, _max), do: other
+
+  defp bound_score(%{"details" => details} = score, max),
+    do: %{score | "details" => Pipeline.value(details, max)}
+
+  defp bound_score(%{"error" => error} = score, max) when is_binary(error),
+    do: %{score | "error" => Pipeline.text(error, max)}
+
+  defp bound_score(score, _max), do: score
 
   ## Scoring
 
@@ -492,8 +596,9 @@ defmodule Cupel.Evals do
   defp summary_query(experiment_id, scopes, opts, config) do
     p = Migration.quote_ident(config.prefix)
 
-    # The timestamps are UTC without a time zone, so "now" is the database's clock read in
-    # UTC: no application clock is read, and a session time zone cannot shift it.
+    # The timestamps are timestamptz, so they compare with now() directly: no application
+    # clock is read, and the session's TimeZone cannot shift the comparison (a naive
+    # `now() AT TIME ZONE 'UTC'` would be read back in the session's zone).
     sql = """
     WITH x AS (
       SELECT id, dataset_id, started_at, finished_at FROM #{p}.cupel_experiments
@@ -517,7 +622,7 @@ defmodule Cupel.Evals do
        ) m),
       (SELECT finished_at FROM x),
       coalesce((SELECT max(inserted_at) FROM r), (SELECT started_at FROM x))
-        < (now() AT TIME ZONE 'UTC') - make_interval(secs => $3::float8)
+        < now() - make_interval(secs => $3::float8)
     """
 
     timeout = Keyword.get(opts, :timeout, @read_timeout)
@@ -545,8 +650,8 @@ defmodule Cupel.Evals do
     end
   end
 
+  # Postgrex decodes a timestamptz as a DateTime in UTC.
   defp utc(nil), do: nil
-  defp utc(%NaiveDateTime{} = at), do: DateTime.from_naive!(at, "Etc/UTC")
   defp utc(%DateTime{} = at), do: at
 
   # The stopped threshold in seconds, from :stopped_after in ms.
@@ -790,7 +895,8 @@ defmodule Cupel.Evals do
   end
 
   # The dataset name, the result count and the stalled flag, from one lateral aggregate
-  # over the experiment's results (the unique (experiment_id, example_id) index).
+  # over the experiment's results (the unique (experiment_id, example_id) index). The
+  # columns are timestamptz, compared with now() as summary/2 does.
   defp with_activity(query, opts) do
     activity =
       from(r in Result,
@@ -809,7 +915,7 @@ defmodule Cupel.Evals do
           result_count: a.n,
           stalled:
             fragment(
-              "coalesce(?, ?) < (now() AT TIME ZONE 'UTC') - make_interval(secs => ?::float8)",
+              "coalesce(?, ?) < now() - make_interval(secs => ?::float8)",
               a.last,
               x.started_at,
               ^stopped_after(opts)
@@ -895,10 +1001,10 @@ defmodule Cupel.Evals do
   defp valid_id(id) when is_integer(id) and id > 0 and id <= @int8_max, do: :ok
   defp valid_id(_), do: :none
 
-  defp now(opts) do
+  defp run_clock(config, opts) do
     case Keyword.get(opts, :now) do
-      fun when is_function(fun, 0) -> fun.()
-      _ -> DateTime.utc_now()
+      fun when is_function(fun, 0) -> %{config | now: fun}
+      _ -> config
     end
   end
 

@@ -205,12 +205,14 @@ defmodule Cupel.Web.DashboardMountTest do
       assert line =~ "resolver said something"
     end
 
-    test "the reason is the inspected exception", %{conn: conn, inst: inst} do
+    # Gap analysis G2: the exception's module, never its message, which can quote host data.
+    test "the reason is the exception's module", %{conn: conn, inst: inst} do
       conn = viewer_conn(conn, %{"raise" => true}, %{name: inst})
       live(conn, "/cupel")
 
       assert_received {:resolver_error, _, %{reason: reason}}
-      assert reason =~ "resolver data source unreachable"
+      assert reason =~ ~r/^[A-Z][A-Za-z0-9_.]*$/
+      refute reason =~ "resolver data source unreachable"
     end
   end
 

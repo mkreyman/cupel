@@ -301,6 +301,117 @@ defmodule Cupel.EvalsTest do
     assert :counters.get(v3, 1) in 4..8
   end
 
+  # G19: resuming a finished experiment that has missing examples clears finished_at while
+  # it runs, so the screen reads Running, and sets it again at the end.
+  test "a resumed run clears finished_at while it runs and sets it at the end", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    t2 = ~U[2026-01-02 10:00:00.000000Z]
+    task = fn input -> {:ok, input["q"]} end
+
+    assert {:ok, first} = Evals.run(ds.id, task, [], name: "r", config: cfg, now: fn -> t1 end)
+    assert first.finished_at == t1
+    assert [%{finished_at: ^t1}] = experiments(ds.id, "r")
+
+    add!(ds, cfg, %{"q" => "b"})
+    test = self()
+
+    during = fn input ->
+      [x] = experiments(ds.id, "r")
+      send(test, {:during, x.finished_at})
+      {:ok, input["q"]}
+    end
+
+    assert {:ok, resumed} =
+             Evals.run(ds.id, during, [], name: "r", config: cfg, now: fn -> t2 end)
+
+    assert_received {:during, nil}
+    assert resumed.finished_at == t2
+    assert resumed.stats == %{run: 1, skipped: 1, errors: 0, timeouts: 0}
+    assert [%{finished_at: ^t2, started_at: ^t1}] = experiments(ds.id, "r")
+  end
+
+  # G19: a run with nothing missing never clears finished_at, so a finished experiment
+  # never reads Running for a rerun that stores nothing.
+  test "a rerun with nothing to do keeps the experiment finished throughout", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    task = fn input -> {:ok, input["q"]} end
+    assert {:ok, _} = Evals.run(ds.id, task, [], name: "n", config: cfg, now: fn -> t1 end)
+
+    test = self()
+
+    clock = fn ->
+      [x] = experiments(ds.id, "n")
+      send(test, {:finished_at, x.finished_at})
+      t1
+    end
+
+    assert {:ok, again} = Evals.run(ds.id, task, [], name: "n", config: cfg, now: clock)
+    assert again.stats.run == 0
+    refute_received {:finished_at, nil}
+  end
+
+  # G19 (overlap): a run that ends while an overlapping run is still filling a result
+  # leaves finished_at nil; the run that stores the last missing result sets it.
+  test "finished_at waits for every example across overlapping runs", %{cfg: cfg} do
+    ds = dataset!(cfg)
+    add!(ds, cfg, %{"q" => "a"})
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    t2 = ~U[2026-01-02 10:00:00.000000Z]
+    t3 = ~U[2026-01-03 10:00:00.000000Z]
+    plain = fn input -> {:ok, input["q"]} end
+    assert {:ok, _} = Evals.run(ds.id, plain, [], name: "o", config: cfg, now: fn -> t1 end)
+
+    test = self()
+
+    # Each task reports itself and waits for :go, so the test decides the order of ends.
+    blocking = fn tag ->
+      fn input ->
+        send(test, {tag, input["q"], self()})
+
+        receive do
+          :go -> {:ok, input["q"]}
+        after
+          5_000 -> {:error, :no_go}
+        end
+      end
+    end
+
+    add!(ds, cfg, %{"q" => "y"})
+
+    short =
+      Task.async(fn ->
+        Evals.run(ds.id, blocking.(:short), [], name: "o", config: cfg, now: fn -> t2 end)
+      end)
+
+    # The short run has read its page ([y]); z arrives after it, so only the long run has it.
+    assert_receive {:short, "y", short_y}
+    add!(ds, cfg, %{"q" => "z"})
+
+    long =
+      Task.async(fn ->
+        Evals.run(ds.id, blocking.(:long), [], name: "o", config: cfg, now: fn -> t3 end)
+      end)
+
+    assert_receive {:long, "y", long_y}
+    assert_receive {:long, "z", long_z}
+
+    send(short_y, :go)
+    assert {:ok, ended_first} = Task.await(short)
+    assert ended_first.finished_at == nil
+    assert [%{finished_at: nil}] = experiments(ds.id, "o")
+
+    send(long_y, :go)
+    send(long_z, :go)
+    assert {:ok, ended_last} = Task.await(long)
+    assert ended_last.finished_at == t3
+    assert [%{finished_at: ^t3}] = experiments(ds.id, "o")
+    assert length(results(ended_last.id)) == 3
+  end
+
   test "examples are read in keyset pages", %{cfg: cfg} do
     ds = dataset!(cfg)
     for q <- ~w(a b c d e), do: add!(ds, cfg, %{"q" => q})

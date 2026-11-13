@@ -7,12 +7,16 @@ defmodule Mix.Tasks.Cupel.Eval do
 
       mix cupel.eval MyApp.TicketEval
       mix cupel.eval MyApp.TicketEval --name try-3 --concurrency 2 --timeout 30000
+      mix cupel.eval MyApp.TicketEval --instance MyApp.Cupel
 
   The experiment is named `--name`, else `"<Module>@<task_version>"` (or `"<Module>"`), so
   running the same command again resumes it and runs only the examples without a result.
   The task exits 0 even when examples failed, and 1 when the module does not use
-  `Cupel.Eval`, its dataset does not exist, or the database fails. It starts the host
-  application, so the `Cupel` instance in its supervision tree provides the repo.
+  `Cupel.Eval`, its scorers cannot be built, its dataset does not exist, the instance is
+  not started, or the database fails. It starts the host application, so the Cupel
+  instance in its supervision tree provides the repo and prefix: the one started with
+  `name: <NAME>` when `--instance <NAME>` is given (an alias such as `MyApp.Cupel` or a
+  plain atom such as `my_cupel`), else the one named `Cupel` (the default name).
   """
 
   use Mix.Task
@@ -24,18 +28,7 @@ defmodule Mix.Tasks.Cupel.Eval do
   def run(argv) do
     Mix.Task.run("app.start")
 
-    code =
-      case Cupel.Config.fetch(Cupel) do
-        {:ok, config} ->
-          CLI.run(argv, config: config, shell: Mix.shell())
-
-        :error ->
-          Mix.shell().error(
-            "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
-          )
-
-          1
-      end
+    code = CLI.run(argv, shell: Mix.shell())
 
     if code == 1, do: exit({:shutdown, 1})
     :ok

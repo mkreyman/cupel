@@ -9,7 +9,26 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 - The statement runs as a subquery (`SELECT * FROM (<your sql>) AS cupel_q LIMIT n`) in a
   read-only transaction that is rolled back, so `INSERT`, `UPDATE`, `DELETE` and DDL are
   refused by Postgres and change nothing.
-- `search_path` is Cupel's schema, so `cupel_spans` needs no prefix.
+- `search_path` is Cupel's schema alone, so `cupel_spans` needs no prefix.
+- Because it is a subquery, only a `SELECT` (or `WITH ... SELECT`, `VALUES`) fits:
+  `EXPLAIN`, `SHOW` and `SET` are syntax errors.
+
+## What query_sql may read
+
+- Relations: only Cupel's tables (`cupel_*`) in Cupel's schema. Cupel reads the statement's
+  plan (views expanded) and refuses any other relation by name: the app's own tables,
+  even in the same schema, `pg_catalog` and `information_schema`.
+- Functions: only PostgreSQL's built-ins (schema `pg_catalog`): `count`, `sum`,
+  `date_trunc`, `now`, `generate_series`, `jsonb_*` and the like. A function in any other
+  schema is refused, as are these built-ins, by name, quoted or not: `copy`, `loread`,
+  `lowrite`, `pg_stat_file`, `pg_stat_get_activity`, `ts_stat`, `ts_rewrite`,
+  `pg_cancel_backend`, `pg_terminate_backend`, `pg_reload_conf`, `pg_rotate_logfile`,
+  `pg_promote`, `set_config`, and every function whose name starts with `pg_read_`,
+  `pg_ls_`, `pg_file_`, `pg_logdir_`, `pg_logical_`, `pg_stat_get_backend_`, `lo_`,
+  `dblink`, `query_to_xml`, `cursor_to_xml`, `table_to_xml`, `schema_to_xml` or
+  `database_to_xml` (they read the server's files, large objects, other sessions or other
+  databases, run SQL from a string, or act on the server). A `U&"..."` identifier is refused too.
+- Text inside quotes and comments is never read as a name.
 - `limit` (default 100, at most 500) caps the rows; `"truncated": true` means there were
   more. Aggregate in SQL instead of reading many rows.
 - The app's dashboard query timeout applies: a slow query is cancelled.

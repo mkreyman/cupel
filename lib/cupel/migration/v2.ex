@@ -120,6 +120,10 @@ defmodule Cupel.Migration.V2 do
                            prefix: prefix
                          )
 
+    # Deleting an example (or its dataset) cascades to its results by example_id, which
+    # the unique index above cannot serve (it leads with experiment_id).
+    create_if_not_exists index(:cupel_results, [:example_id], prefix: prefix)
+
     # Postgres has no ADD CONSTRAINT IF NOT EXISTS, so the check is added only when the
     # table does not carry it yet.
     execute("""

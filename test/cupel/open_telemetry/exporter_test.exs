@@ -35,14 +35,52 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert s2.sink == sink
     end
 
-    test "the default sink casts to the instance's writer" do
+    # Gap analysis G2: the default sink redacts in the exporting process, with the started
+    # instance's redactors, before the span reaches the writer's mailbox.
+    test "the default sink casts the redacted span to the instance's writer" do
+      inst = Cupel.DataCase.unique_name()
+      ssn = ~r/\d{3}-\d{2}-\d{4}/
+
+      start_supervised!(
+        {Cupel,
+         repo: Cupel.Test.Repo, name: inst, redactors: [{Cupel.Redactor.Mask, patterns: [ssn]}]}
+      )
+
+      writer = Cupel.Fixtures.await_work_tree(inst)
+      :ok = :sys.suspend(writer)
+      on_exit(fn -> if Process.alive?(writer), do: :sys.resume(writer) end)
+
+      {:ok, s3} = Exporter.init(%{instance: inst})
+      s3.sink.(Cupel.Fixtures.span(%{input: "SSN 123-45-6789"}))
+
+      assert {:messages, [{:"$gen_cast", {:span, %{trace_id: _, input: input}}}]} =
+               Process.info(writer, :messages)
+
+      assert input == "SSN [REDACTED]"
+    end
+
+    test "the default sink of an instance never started sends nothing" do
       inst = Cupel.DataCase.unique_name()
       Process.register(self(), Module.concat(inst, Writer))
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach(
+        {__MODULE__, ref},
+        [:cupel, :writer, :dropped],
+        fn _, _, %{name: name, reason: reason}, _ ->
+          if name == inst, do: send(test_pid, {:dropped, reason})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
 
       {:ok, s3} = Exporter.init(%{instance: inst})
       s3.sink.(Cupel.Fixtures.span(%{}))
 
-      assert_receive {:"$gen_cast", {:span, %{trace_id: _}}}
+      assert_receive {:dropped, :not_running}
+      refute_received {:"$gen_cast", _}
     end
 
     test "the default sink bounds the mailbox by the started instance's writer_buffer_size" do
@@ -79,6 +117,37 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       state.sink.(Cupel.Fixtures.span(%{}))
       state.sink.(Cupel.Fixtures.span(%{}))
       refute_received {:dropped, _}
+      state.sink.(Cupel.Fixtures.span(%{}))
+
+      assert_received {:dropped, :overloaded}
+    end
+
+    # G12: the default sink passes the instance's max_writer_bytes as well, as Cupel's own
+    # enqueue path does, so the writer's memory bound is the instance's, not 256 MiB.
+    test "the default sink bounds the writer's memory by the instance's max_writer_bytes" do
+      inst = Cupel.DataCase.unique_name()
+
+      # One byte: any running writer is over it, so the first span drops.
+      capture_log(fn ->
+        start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, max_writer_bytes: 1})
+      end)
+
+      Cupel.Fixtures.await_work_tree(inst)
+      ref = make_ref()
+      test_pid = self()
+
+      :telemetry.attach(
+        {__MODULE__, ref},
+        [:cupel, :writer, :dropped],
+        fn _, _, %{name: name, reason: reason}, _ ->
+          if name == inst, do: send(test_pid, {:dropped, reason})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, ref}) end)
+
+      {:ok, state} = Exporter.init(%{instance: inst})
       state.sink.(Cupel.Fixtures.span(%{}))
 
       assert_received {:dropped, :overloaded}
@@ -634,7 +703,9 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert_received {:internal_error, %{count: 1},
                        %{function: :export, kind: :error, span_name: "bad", reason: reason}}
 
-      assert reason =~ "many"
+      # The exception's module, never the record's value (gap analysis G2).
+      assert reason =~ ~r/^[A-Z][A-Za-z0-9_.]*$/
+      refute reason =~ "many"
       refute_received {:internal_error, _, _}
       assert log == []
     end

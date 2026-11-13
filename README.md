@@ -55,6 +55,39 @@ children = [
 ]
 ```
 
+## Redaction
+
+Configure redactors on the child spec; they run on every span in the process that
+records it, before the span reaches Cupel's writer, so unredacted content never sits in a
+Cupel process or reaches the database:
+
+```elixir
+{Cupel,
+ repo: MyApp.Repo,
+ redactors: [
+   {Cupel.Redactor.DropKeys, keys: ["api_key", "authorization"]},
+   {Cupel.Redactor.Mask, patterns: [~r/[0-9]{3}-[0-9]{2}-[0-9]{4}/]},
+   {Cupel.Redactor.HashContent, salt: "a secret of your own"}
+ ]}
+```
+
+`Mask` and `HashContent` cover a span's input, output, attributes and error text;
+`DropKeys` removes map entries from input, output and attributes. `HashContent` keeps a
+short allowlist of attributes that name the call (model, provider, token counts, cost,
+finish reason, request ids) readable. The same redactors run over the examples you add
+with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and
+scorer details), and each stored field is bounded by `max_field_bytes` (default 65,536).
+A span, example or result whose redactor fails is never stored unredacted. With
+`HashContent`, an added example's text is stored hashed, so an eval task cannot read it:
+for evals over sensitive data, prefer `Mask` or `DropKeys`. See `Cupel.Redactor`.
+
+## Retention
+
+The pruner deletes spans older than `retention` (default `{30, :day}`). Datasets are
+deliberate, curated copies, so the pruner never touches them: datasets, their examples
+(also those copied from spans that have since been pruned) and experiment results are kept
+until you delete them. Their content was redacted when it was stored.
+
 ## Evals
 
 Keep examples in a dataset (`Cupel.Datasets`, often copied from real spans), then declare
@@ -73,12 +106,14 @@ end
 ```
 
 ```sh
-mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000]
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME]
 ```
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass
-`--name`) to start a new experiment.
+`--name`) to start a new experiment. `--instance` names the Cupel instance to run against
+(the `name:` it was started with, e.g. `MyApp.Cupel`); without it the instance named
+`Cupel` runs the eval.
 
 ## Connecting a coding agent (MCP)
 
@@ -92,6 +127,13 @@ scope "/" do
   cupel_mcp "/cupel/mcp", resolver: MyAppWeb.CupelResolver
 end
 ```
+
+A request that carries an `Origin` header (a browser sends one) is answered only when that
+origin is listed in `allowed_origins:`, or the request's host is loopback (`localhost`,
+`127.0.0.0/8`, `::1`) and the origin is that same host and port; any other gets HTTP 403,
+so a web page cannot reach a local endpoint by DNS rebinding (a non-loopback `Host` names
+whatever the attacker's DNS points at, so it proves nothing). Agents and `curl` send no `Origin` and pass. List
+the browser origins you trust with `allowed_origins: ["https://app.example.com"]`.
 
 The trace tools are `search_traces`, `get_trace` and `usage_summary`. The eval tools are
 `list_datasets`, `add_span_to_dataset` (the only tool that writes: it copies a span into a
@@ -110,8 +152,9 @@ claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp
 
 A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
 `describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
-(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout), and the
-`sql` guide. Every viewer of such a mount already sees every scope; a router compiled
+(in a rolled-back `READ ONLY` transaction, with the dashboard query timeout; it refuses your
+own tables, the system catalogs, non-built-in functions and functions that read files or
+other databases), and the `sql` guide. Every viewer of such a mount already sees every scope; a router compiled
 in any other environment never lists these tools.
 
 To teach Claude Code about Cupel without an MCP round trip, write a skill holding the

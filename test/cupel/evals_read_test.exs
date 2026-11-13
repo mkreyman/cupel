@@ -41,6 +41,14 @@ defmodule Cupel.EvalsReadTest do
 
   defp score(s), do: %{"exact_match" => %{"score" => s, "details" => %{}}}
 
+  defp collect_sql do
+    receive do
+      {:sql, sql} -> [sql | collect_sql()]
+    after
+      0 -> []
+    end
+  end
+
   describe "list_experiments/1 and count_experiments/1" do
     test "newest first, paged, with dataset name, result count and scope", %{cfg: cfg} do
       d1 = dataset!(cfg, scope: "t1", name: "d1")
@@ -193,6 +201,66 @@ defmodule Cupel.EvalsReadTest do
       assert id == e3.id
     end
 
+    # G25, AC-1.20.7: content: false loads no input, expected or output, and the SQL never
+    # selects those columns.
+    test "content: false reads no content columns", ctx do
+      %{cfg: cfg, exs: [e1 | _], a: a, b: b} = ctx
+      result!(a, e1, output: %{"value" => "secret answer"}, scores: score(1.0))
+      result!(b, e1, status: :error, output: nil, error: "boom")
+
+      test_pid = self()
+      handler = "g25-#{System.unique_integer([:positive])}"
+
+      :telemetry.attach(
+        handler,
+        [:cupel, :test, :repo, :query],
+        fn _event, _measurements, meta, _ ->
+          # The handler runs in the querying process: keep only this test's queries.
+          if self() == test_pid, do: send(test_pid, {:sql, meta.query})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert {:ok, [row | _]} = Evals.compare(a, b, config: cfg, content: false)
+      :telemetry.detach(handler)
+
+      # Unselected fields keep the schema's defaults, never the stored values.
+      assert row.example.id == e1.id
+      assert e1.input == %{"q" => "q1"}
+      assert row.example.input == %Cupel.Example{}.input
+      assert row.example.expected == %Cupel.Example{}.expected
+      assert row.a.output == nil
+      assert row.a.scores == score(1.0)
+      assert row.b.error == "boom"
+
+      sqls = collect_sql()
+      compare_sql = Enum.find(sqls, &(&1 =~ "LEFT OUTER JOIN"))
+      assert compare_sql, "no compare query seen in #{inspect(sqls)}"
+      refute compare_sql =~ ~r/\.\"?input\"?/
+      refute compare_sql =~ ~r/\.\"?expected\"?/
+      refute compare_sql =~ ~r/\.\"?output\"?/
+      refute compare_sql =~ ~r/\.\"?metadata\"?/
+
+      # The same page with content selects them, so the refutations above can fail.
+      :telemetry.attach(
+        handler,
+        [:cupel, :test, :repo, :query],
+        fn _event, _measurements, meta, _ ->
+          if self() == test_pid, do: send(test_pid, {:sql, meta.query})
+        end,
+        nil
+      )
+
+      assert {:ok, [full | _]} = Evals.compare(a, b, config: cfg)
+      :telemetry.detach(handler)
+      assert full.a.output == %{"value" => "secret answer"}
+      full_sql = Enum.find(collect_sql(), &(&1 =~ "LEFT OUTER JOIN"))
+      assert full_sql =~ ~r/\.\"?output\"?/
+      assert full_sql =~ ~r/\.\"?input\"?/
+    end
+
     test "different datasets, unknown or hidden ids, and failures", ctx do
       %{cfg: cfg, a: a} = ctx
       other = experiment!(dataset!(cfg, scope: "t1"))
@@ -236,6 +304,44 @@ defmodule Cupel.EvalsReadTest do
                DateTime.truncate(at, :second),
                DateTime.truncate(finished_at, :second)
              ) == :eq
+    end
+
+    # G18: the stalled flag compares timestamptz columns with now(), so the session's
+    # TimeZone cannot move it. Under America/Los_Angeles a naive UTC "now" read as local
+    # time is 8 hours ahead (a fresh result read stalled); under Asia/Tokyo it is 9 hours
+    # behind (a 10-minute-old result read running).
+    for zone <- ["America/Los_Angeles", "Asia/Tokyo"] do
+      test "stalled does not depend on the session time zone (#{zone})", %{cfg: cfg} do
+        ds = dataset!(cfg)
+        [e1, e2] = examples!(ds, cfg, 2)
+        running = experiment!(ds, started_at: ago(900))
+        result!(running, e1, inserted_at: ago(1))
+        stopped = experiment!(ds, started_at: ago(900))
+        result!(stopped, e2, inserted_at: ago(600))
+        empty_new = experiment!(ds, started_at: ago(1))
+        empty_old = experiment!(ds, started_at: ago(600))
+
+        # The sandbox's transaction ends with the test, and SET LOCAL with it.
+        Repo.query!("SET LOCAL TimeZone = '#{unquote(zone)}'")
+        assert %{rows: [[unquote(zone)]]} = Repo.query!("SHOW TimeZone")
+
+        assert {:ok, %{stalled: false}} = Evals.summary(running, config: cfg)
+        assert {:ok, %{stalled: true}} = Evals.summary(stopped, config: cfg)
+        assert {:ok, %{stalled: false}} = Evals.summary(empty_new, config: cfg)
+        assert {:ok, %{stalled: true}} = Evals.summary(empty_old, config: cfg)
+
+        {:ok, rows} = Evals.list_experiments(config: cfg)
+
+        assert Map.new(rows, &{&1.id, &1.stalled}) == %{
+                 running => false,
+                 stopped => true,
+                 empty_new => false,
+                 empty_old => true
+               }
+
+        assert {:ok, %{stalled: false}} = Evals.get_experiment(running, config: cfg)
+        assert {:ok, %{stalled: true}} = Evals.get_experiment(stopped, config: cfg)
+      end
     end
   end
 end

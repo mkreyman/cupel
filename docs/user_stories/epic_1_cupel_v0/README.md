@@ -111,7 +111,7 @@ How the lanes share one branch:
 | cost | `Cupel.Cost` (`lib/cupel/cost.ex`): `compute(span_map, prices) :: Decimal.t() \| nil`, `apply/3` (the writer step); config key `:prices` |
 | pruner | `Cupel.Pruner` (`lib/cupel/pruner.ex`), `prune/2`; deletes by `started_at` only |
 | datasets | `Cupel.Datasets` (`lib/cupel/datasets.ex`), `get_dataset_by_name/3`; schemas `Cupel.Dataset` (`cupel_datasets`), `Cupel.Example` (`cupel_examples`, `unwrap/1`); migration version 2 creates all four eval tables |
-| evals | `Cupel.Evals` (`lib/cupel/evals.ex`), `summary/2`, `compare/3`, `Cupel.Evals.CLI` (the mix task's body); schemas `Cupel.Experiment` (`cupel_experiments`), `Cupel.Result` (`cupel_results`); `Cupel.Scorer` behaviour with `name/1`; `Cupel.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`; host eval modules declare `use Cupel.Eval, dataset: ..., scorers: [...], task_version: ...` and define only `task/1` (the macro generates `dataset/0`, `scorers/0`, `task_version/0`); config keys `eval_concurrency` (4), `eval_timeout_ms` (60000) |
+| evals | `Cupel.Evals` (`lib/cupel/evals.ex`), `summary/2`, `compare/3`, `Cupel.Evals.CLI` (the mix task's body); schemas `Cupel.Experiment` (`cupel_experiments`), `Cupel.Result` (`cupel_results`); `Cupel.Scorer` behaviour with `name/1`; `Cupel.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`; host eval modules declare `use Cupel.Eval, dataset: ..., scorers: [...], task_version: ...` and define only `task/1` (the macro generates `dataset/0`, `scorers/0`, `task_version/0`); config keys `eval_concurrency` (4), `eval_timeout_ms` (60000), `now` (0-arity clock, default `&DateTime.utc_now/0`, read by spans, results, the eval run and the MCP endpoint; gap analysis G5, G11) |
 | dashboard config | `:dashboard_query_timeout` (5000 ms), `:dashboard_store` (default `Cupel.Store`; tests use `Cupel.Test.ScriptedStore`) |
 | dashboard helpers (1.11, used by 1.12 and 1.16) | `Cupel.Web.Load` (`lib/cupel/web/load.ex`): `result(socket, store_result, opts \\ [])`, `opts[:timeout_message]` replacing the timeout flash; `Cupel.Web.Format` (`lib/cupel/web/format.ex`) |
 | element ids (shared) | `cupel-nav-traces`, `cupel-nav-datasets` (1.16), `cupel-nav-experiments` (1.17), `flash-error`, `cupel-span-panel` (1.12) |
@@ -120,14 +120,14 @@ How the lanes share one branch:
 | resolver | `Cupel.Resolver` behaviour: `user(conn) :: term` (who is asking, from the host's own session), `can_view?(user) :: boolean`, `scopes(user) :: :all \| [String.t()]` |
 | LiveViews | `Cupel.Web.TraceListLive`, `TraceDetailLive`, `DatasetListLive`, `DatasetLive`, `ExperimentListLive`, `ExperimentLive`, `ExperimentCompareLive` (`lib/cupel/web/live/`) |
 | routes (under the mount path) | `/` trace list, `/traces/:trace_id`, `/datasets`, `/datasets/:id`, `/experiments`, `/experiments/:id`, `/experiments/compare?a=:id&b=:id` |
-| telemetry events | `[:cupel, :writer, :flush]`, `[:cupel, :writer, :dropped]`, `[:cupel, :pruner, :run]`, `[:cupel, :eval, :example]`, `[:cupel, :internal_error]`, `[:cupel, :tree, :down]`, `[:cupel, :tree, :up]` (1.18), `[:cupel, :resolver, :error]` (1.10), `[:cupel, :mcp, :call]` (1.19); every event's metadata carries `name:`, the instance name, so a handler (and an async test) filters on it |
+| telemetry events | `[:cupel, :writer, :flush]`, `[:cupel, :writer, :dropped]`, `[:cupel, :writer, :insert_error]` (gap analysis G6: one per failed insert attempt, metadata `reason` kind, `attempt`, `backoff_ms`), `[:cupel, :pruner, :run]`, `[:cupel, :eval, :example]`, `[:cupel, :internal_error]`, `[:cupel, :tree, :down]`, `[:cupel, :tree, :up]` (1.18), `[:cupel, :resolver, :error]` (1.10), `[:cupel, :mcp, :call]` (1.19); every event's metadata carries `name:`, the instance name, so a handler (and an async test) filters on it |
 | test helpers | `Cupel.Test.Repo`, `Cupel.Test.FailingRepo`, `TimeoutRepo`, `PagedFailingRepo` (1.3), `Cupel.DataCase`, `Cupel.ConnCase` (1.10), `Cupel.Fixtures.config/1`, `span/1`, `trace/1` (spans sharing a trace id; fixtures return maps and insert nothing), `dataset/1` (1.13), `example/1`, `experiment/1`, `result/1` (1.14), `test/support/` |
 | demo host | `dev.exs`, run with `mix dev`: a Phoenix endpoint on port 4040 with the dashboard at `/cupel` and seeded traces |
 | fixed strings | "No traces yet. Cupel records a trace the first time your app calls `Cupel.trace/3` or an instrumented LLM client." (1.11); "This trace has no spans, or they were pruned." (1.12); "Cupel needs a resolver before it can show this page." (1.10); "You do not have access to Cupel. Ask whoever runs this app to grant it." (1.10); "Cupel could not reach the database. Try again in a moment." (1.11); no-scopes string "Your access to Cupel covers no scopes, so there is nothing to show here. Ask whoever runs this app to grant you a scope." (1.11, 1.16, 1.17; owner may change) |
 
 ## Shared screen rules
 
-Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while the count is positive moves to the last page with `push_patch` (a live redirect on first load), never an empty state. A viewer with `@cupel_scopes == []` gets no store call, the no-scopes string in the screen's empty element, and no filter form or pagination controls.
+Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while the count is positive moves to the last page with `push_patch` (LiveView 1.2 applies a `push_patch` made inside `mount`, so a first load lands on the last page too, with no redirect), never an empty state. A viewer with `@cupel_scopes == []` gets no store call, the no-scopes string in the screen's empty element, and no filter form or pagination controls.
 
 ## Failure design
 
@@ -216,9 +216,14 @@ and a review finding against one is fixed in the story that broke it.
    Processes exist only for runtime concerns: the writer (batching), the pruner (schedule) and an
    eval run (concurrency). No process is started for code organisation.
 5. **Public API is small and documented.** Everything outside `Cupel`, `Cupel.Context`,
-   `Cupel.Router`, `Cupel.Redactor`, `Cupel.Resolver`, `Cupel.Scorer`, `Cupel.Eval`,
-   `Cupel.Datasets`, `Cupel.Evals` and `Cupel.OpenTelemetry.Exporter` is
-   `@moduledoc false`. Public functions return `{:ok, _} | {:error, reason}` with documented
+   `Cupel.Router`, `Cupel.Migration`, `Cupel.Redactor` and its built-ins
+   (`Cupel.Redactor.DropKeys`, `.Mask`, `.HashContent`), `Cupel.Resolver`, `Cupel.Scorer` and
+   its built-ins (`Cupel.Scorers.ExactMatch`, `.Contains`, `.JsonMatch`, `.Judge`),
+   `Cupel.Eval`, `Cupel.Datasets`, `Cupel.Evals`, the structs they return and a scorer
+   receives (`Cupel.Dataset`, `Cupel.Example`, `Cupel.Experiment`, `Cupel.Result`) and
+   `Cupel.OpenTelemetry.Exporter` is `@moduledoc false`. Each module on this list has a
+   `@moduledoc`, and each of its public functions a `@spec` and a `@doc` (or `@doc false`
+   for a helper only Cupel calls). Public functions return `{:ok, _} | {:error, reason}` with documented
    reasons; only functions ending in `!` raise.
 6. **Let it crash inside, never into the host.** Cupel's work tree (writer, pruner)
    restarts at most 3 times in 5 s; past that it exits, and `Cupel.Guardian` restarts it

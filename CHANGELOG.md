@@ -199,3 +199,103 @@ All notable changes to this project are documented in this file. The format foll
 - A truncated struct, tuple or other value that is not plain JSON is stored as a marker
   without a `"head"`, so content a redactor left unchanged never reaches storage; a plain
   JSON value's head is the start of its JSON (review #6, finding 7).
+- An experiment's Running and Stopped status no longer depends on the database session's
+  `TimeZone`: `Cupel.Evals.summary/2`, `list_experiments/1` and `get_experiment/2` compare
+  the timestamptz columns with `now()` directly (gap analysis, G18).
+- Resuming a finished experiment that still has examples without a result clears its
+  `finished_at` when the run starts, so the screen reads Running until the run sets it
+  again at the end (gap analysis, G19).
+- `mix cupel.eval` exits 1 with the message when the eval's `scorers/0` raises (a bad
+  `Cupel.Scorers.Judge` option) instead of crashing with a stacktrace (gap analysis, G20).
+- Migration version 1 adds the index `(kind, started_at)` on `cupel_spans` for the usage
+  read, and version 2 adds `(example_id)` on `cupel_results` for the cascade from a deleted
+  example (gap analysis, G21).
+- `mix cupel.eval --instance NAME` runs the eval against the Cupel instance started with
+  that `name:`; without it the instance named `Cupel` runs it (gap analysis, G22).
+- An eval run sets the experiment's `finished_at` only when every example of the dataset
+  has a result, so a run that ends while an overlapping run is still filling results
+  leaves the experiment unfinished, and the last run to end sets it (gap analysis, G19).
+- The dashboard's access decision expires: the session records when the resolver decided,
+  and a reconnect, live navigation or patch with a session older than the new
+  `cupel_dashboard` option `:session_max_age` (seconds, default 3600) reloads the same page
+  in full, so the resolver runs again and a revoked viewer loses access within that time.
+  The new `:now` option (`{module, function, args}`) is the clock it is measured with
+  (gap analysis, G27).
+- The trace page shows the writer's headless truncation marker (a struct or tuple) as
+  "Cupel stored only the size of this value: <n> KB." instead of the marker's raw JSON
+  (gap analysis, G28).
+- A cost that rounds up to a dollar reads "$1.00", not "$1.0000": the decimal places are
+  chosen by the rounded value (gap analysis, G29).
+- `Cupel.Migration`, the built-in scorers (`Cupel.Scorers.ExactMatch`, `.Contains`,
+  `.JsonMatch`, `.Judge`) and the structs hosts receive (`Cupel.Dataset`, `Cupel.Example`,
+  `Cupel.Experiment`, `Cupel.Result`) are documented public modules (gap analysis, G31).
+- The stories now say what the code does for a page past the end: LiveView 1.2 applies a
+  `push_patch` made inside `mount`, so a first load lands on the last page with no redirect
+  (gap analysis, G32).
+- An expired dashboard session refuses events: Add to dataset, delete example and every
+  other event from a page left open past `:session_max_age` is halted before its handler
+  runs, so nothing is written, and the page reloads in full (gap analysis, G27).
+- An expired dashboard session stops live refresh: a message to the view, such as the
+  experiment page's 2 s `:refresh` tick, reloads the page in full instead of reading new
+  results (gap analysis, G27).
+- `Cupel.Redactor.HashContent` also hashes a span's `error` and every string in its
+  `attributes` (the `"exception.stacktrace"` Cupel records, `annotate/1` and
+  `record_llm_call/1` extra keys), except a documented allowlist of call-identifying keys
+  (model, provider, token counts, cost, finish reason, request and response ids, HTTP
+  status, error type). `DropKeys` documents that it never touches `error` (gap analysis G1).
+- Redaction runs in the process that records a span, before it is sent to the writer, so
+  the writer never holds unredacted content; a span whose redactor fails is dropped there
+  (`:redactor_error`), and a span for an instance with no configuration is not sent
+  (`:not_running`). The writer's status and crash reports show counts, never spans.
+  `[:cupel, :internal_error]` and `[:cupel, :resolver, :error]` carry the reason's shape
+  (`Cupel.InternalError.describe/1`, such as `"RuntimeError"` or `"{:badarg, string}"`),
+  never an inspected host value, and so does the OpenTelemetry exporter's report
+  (gap analysis G2).
+- `Cupel.Datasets.add_example/3` runs the instance's redactors and the `max_field_bytes`
+  bound over `input`, `expected` and `metadata` before the insert (`{:error,
+  :redactor_error}` when a redactor fails), and every eval result does the same for its
+  output, error and each scorer's details and error (a result whose redactor fails is
+  stored as an error with no content). A span's `error` text is now bounded by
+  `max_field_bytes` too (gap analysis G3).
+- `Cupel.Datasets` and the README document that datasets, examples and experiment results
+  are kept until the host deletes them; the pruner deletes only spans (gap analysis G4).
+- New option `:now` (a 0-arity clock, default `&DateTime.utc_now/0`): `trace/3`, `span/3`,
+  `record_llm_call/1` and stored eval results stamp their times with it (gap analysis G5).
+- Each failed writer insert attempt emits `[:cupel, :writer, :insert_error]` with the
+  batch `count`, `duration`, and metadata `name`, `writer`, `reason` (a kind, never the
+  error text), `attempt` and `backoff_ms` (gap analysis G6).
+- The MCP endpoint validates `Origin`, as MCP 2025-06-18 requires: a request whose `Origin`
+  is not listed in `allowed_origins:` and is not the request's own loopback host and port
+  (`localhost`, `127.0.0.0/8`, `::1`), or is `null` or malformed, gets HTTP 403 with
+  JSON-RPC error -32001 before the resolver is asked; a request without `Origin` passes.
+  A non-loopback `Host` is never trusted on its own, because under DNS rebinding it names
+  the attacker's site. An IP host is compared in its canonical form, so `http://[::1]:4000`
+  matches a request to `::1` or `[::1]` on port 4000.
+  `cupel_mcp` takes `allowed_origins:` to trust more browser origins (gap analysis, G7).
+- `query_sql` reads only Cupel's `cupel_*` tables in the instance's prefix: a statement
+  whose plan scans the host's own tables, `pg_catalog` or `information_schema` is refused,
+  as are functions outside `pg_catalog` and, before any query, built-ins that read files,
+  large objects, other sessions or other databases, run SQL from a string or act on the
+  server (`pg_read_file`, `pg_ls_dir`, `lo_*`, `dblink*`, `query_to_xml`, `ts_stat`,
+  `pg_stat_get_backend_*`, `pg_terminate_backend` and the rest listed in the `sql` guide); `search_path` is the
+  prefix alone, without `public` (gap analysis, G8).
+- `Cupel.Store.usage/1` joins each LLM span to its trace root only when grouping by scope
+  or filtering by a scopes list (gap analysis, G9).
+- `DBConnection.EncodeError`, `Ecto.Query.CastError` and `DBConnection.OwnershipError` from
+  a `Cupel.Store`, `Cupel.Datasets` or `Cupel.Evals` call are `{:error, :unavailable}`, never
+  raised (gap analysis, G10).
+- The MCP trace tools read through the instance's `:dashboard_store`, as the dashboard does,
+  and an MCP request's clock is the instance's new `:now` option (default
+  `&DateTime.utc_now/0`) (gap analysis, G11).
+- The OpenTelemetry exporter's default sink bounds the writer by the instance's
+  `max_writer_bytes` as well as its `writer_buffer_size` (gap analysis, G12).
+- An MCP notification asks the resolver first: a refused viewer gets the refusal, not 202
+  (gap analysis, G13).
+- `add_span_to_dataset` with a dataset of another scope than the span answers "That dataset
+  is in another scope than this span, so the span cannot be added to it." instead of the
+  dashboard's "reload the trace" text (gap analysis, G14).
+- Adding a span to a new dataset by name, on the dashboard or over MCP, creates the dataset
+  and copies the span in one transaction, so a span or root pruned meanwhile leaves no
+  empty dataset (gap analysis, G16).
+- `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
+  new is fetched (gap analysis, G17).

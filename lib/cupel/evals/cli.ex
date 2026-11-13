@@ -1,35 +1,95 @@
 defmodule Cupel.Evals.CLI do
   @moduledoc false
 
-  # The body of `mix cupel.eval`: parses argv, checks the eval module and its dataset before
-  # any experiment is created, runs it and prints the summary. Returns the exit code
-  # (0 even when examples failed; 1 for a refusal or a database failure). The shell is
-  # injected (Mix.shell() from the task, a test module in tests).
+  # The body of `mix cupel.eval`: parses argv, resolves the Cupel instance, checks the eval
+  # module, its scorers and its dataset before any experiment is created, runs it and
+  # prints the summary. Returns the exit code (0 even when examples failed; 1 for a refusal
+  # or a database failure). The shell is injected (Mix.shell() from the task, a test module
+  # in tests).
 
+  alias Cupel.Config
   alias Cupel.Datasets
   alias Cupel.Eval
   alias Cupel.Evals
   alias Cupel.Scorer
 
-  @usage "Usage: mix cupel.eval MyApp.SomeEval [--name NAME] [--concurrency N] [--timeout MS]"
-  @switches [name: :string, concurrency: :integer, timeout: :integer]
+  @usage "Usage: mix cupel.eval MyApp.SomeEval [--name NAME] [--concurrency N] [--timeout MS] " <>
+           "[--instance NAME]"
+  @switches [name: :string, concurrency: :integer, timeout: :integer, instance: :string]
 
-  @doc "Runs the eval named in `argv`. Options: `:config`, `:shell`. Returns 0 or 1."
+  @doc """
+  Runs the eval named in `argv`. Options: `:shell` (required) and `:config`, used when
+  argv has no `--instance`; without either the instance named `Cupel` runs it.
+  Returns 0 or 1.
+  """
   @spec run([String.t()], keyword()) :: 0 | 1
   def run(argv, opts) do
     shell = Keyword.fetch!(opts, :shell)
-    config = Keyword.fetch!(opts, :config)
 
     with {:ok, module_arg, switches} <- parse(argv),
+         {:ok, config} <- instance(switches, opts),
          {:ok, module} <- eval_module(module_arg),
+         {:ok, scorers} <- eval_scorers(module),
          {:ok, dataset} <- dataset(module, config) do
-      run_eval(module, dataset, switches, config, shell)
+      run_eval(module, dataset, scorers, switches, config, shell)
     else
       {:refuse, message} ->
         shell.error(message)
         1
     end
   end
+
+  # --instance names the instance; else the caller's :config; else the one named Cupel.
+  defp instance(switches, opts) do
+    case {Keyword.fetch(switches, :instance), Keyword.fetch(opts, :config)} do
+      {{:ok, arg}, _} -> named_instance(arg)
+      {:error, {:ok, %Config{} = config}} -> {:ok, config}
+      {:error, _} -> fetch(Cupel, {:refuse, not_started(nil)})
+    end
+  end
+
+  # An instance name is an atom that already exists: an alias (MyApp.Cupel) or a plain
+  # atom (my_cupel). An argument naming no existing atom never creates one.
+  defp named_instance(arg) do
+    candidates =
+      if arg =~ ~r/^[A-Z]/,
+        do: ["Elixir." <> String.trim_leading(arg, "Elixir."), arg],
+        else: [arg]
+
+    refusal = {:refuse, not_started(arg)}
+
+    Enum.reduce_while(candidates, refusal, fn candidate, acc ->
+      case existing_atom(candidate) do
+        nil -> {:cont, acc}
+        name -> name |> fetch(acc) |> halt_on_ok()
+      end
+    end)
+  end
+
+  defp fetch(name, refusal) do
+    case Config.fetch(name) do
+      {:ok, config} -> {:ok, config}
+      :error -> refusal
+    end
+  end
+
+  defp halt_on_ok({:ok, _} = ok), do: {:halt, ok}
+  defp halt_on_ok(refusal), do: {:cont, refusal}
+
+  defp existing_atom(string) do
+    String.to_existing_atom(string)
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp not_started(nil),
+    do:
+      "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
+
+  defp not_started(name),
+    do:
+      "Cupel is not started under the name #{name}. Add {Cupel, name: #{name}, " <>
+        "repo: MyApp.Repo} to your application's supervision tree."
 
   defp parse(argv) do
     case OptionParser.parse(argv, strict: @switches) do
@@ -43,7 +103,7 @@ defmodule Cupel.Evals.CLI do
 
   defp valid_switches?(switches) do
     Enum.all?(switches, fn
-      {:name, name} -> name != ""
+      {key, text} when key in [:name, :instance] -> text != ""
       {_key, n} -> is_integer(n) and n > 0
     end)
   end
@@ -91,9 +151,19 @@ defmodule Cupel.Evals.CLI do
     end
   end
 
-  defp run_eval(module, dataset, switches, config, shell) do
+  # scorers/0 evaluates the declared entries each time it runs, so a constructor with a bad
+  # option (Cupel.Scorers.Judge.new/1) raises here: a refusal, not a crash.
+  defp eval_scorers(module) do
+    {:ok, module.scorers()}
+  rescue
+    e -> {:refuse, "#{inspect(module)}.scorers/0 raised: " <> Exception.message(e)}
+  catch
+    kind, reason ->
+      {:refuse, "#{inspect(module)}.scorers/0 failed: " <> Exception.format_banner(kind, reason)}
+  end
+
+  defp run_eval(module, dataset, scorers, switches, config, shell) do
     task_version = task_version(module)
-    scorers = module.scorers()
 
     run_opts =
       [

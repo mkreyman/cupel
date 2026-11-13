@@ -263,6 +263,18 @@ defmodule Cupel.Web.TraceDetailLiveTest do
       assert byte_size(text(view, "pre#span-output-value")) == 102_400
     end
 
+    # G28 (AC-1.12.9, AC-1.18.6): the headless marker the writer stores for a struct or a
+    # tuple reads as a size, not as raw marker JSON.
+    test "a headless writer marker shows only its stored size", %{conn: conn} do
+      view = one_span(conn, %{"cupel.truncated" => true, "bytes" => 512_000})
+
+      assert text(view, "#span-truncated-output") ==
+               "Cupel stored only the size of this value: 500 KB."
+
+      refute has_element?(view, "pre#span-output-value")
+      refute render(view) =~ "cupel.truncated"
+    end
+
     test "a value under 100 KB has no note", %{conn: conn} do
       view = one_span(conn, %{"answer" => "short"})
 

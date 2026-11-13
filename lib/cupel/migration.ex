@@ -1,5 +1,20 @@
 defmodule Cupel.Migration do
-  @moduledoc false
+  @moduledoc """
+  Creates and removes Cupel's tables in the host's database, from the host's own Ecto
+  migrations. Generate one migration per Cupel version and call `up/1` and `down/1` from
+  its `up/0` and `down/0` (not from `change/0`, which cannot reverse them):
+
+      defmodule MyApp.Repo.Migrations.AddCupel do
+        use Ecto.Migration
+        def up, do: Cupel.Migration.up(version: 2)
+        def down, do: Cupel.Migration.down(version: 1)
+      end
+
+  Version 1 creates `cupel_spans`; version 2 adds the eval tables (`cupel_datasets`,
+  `cupel_examples`, `cupel_experiments`, `cupel_results`). Every version is idempotent, so
+  applying an applied version is harmless. `:prefix` (default `"public"`) puts the tables
+  in another schema.
+  """
 
   # The host generates one migration per Cupel version and calls these functions from its
   # own `def up` and `def down` (never from `change`, which cannot reverse these forms):
@@ -90,7 +105,8 @@ defmodule Cupel.Migration do
     end
   end
 
-  @doc "Quotes `name` as a Postgres identifier."
+  @doc false
+  # Quotes `name` as a Postgres identifier; the version modules use it for the prefix.
   @spec quote_ident(String.t()) :: String.t()
   def quote_ident(name), do: ~s(") <> String.replace(name, ~s("), ~s("")) <> ~s(")
 

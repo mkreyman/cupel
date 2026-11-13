@@ -140,6 +140,78 @@ defmodule Cupel.EvalsCLITest do
     assert experiment_count() == 0
   end
 
+  # G20: a scorer entry whose constructor raises (a bad Judge option) when scorers/0 runs
+  # is a refusal with exit 1, not a crash, and no experiment is created.
+  test "scorers/0 raising exits 1 with the message and no experiment", %{cfg: cfg} do
+    assert CLI.run(["Cupel.Test.RaisingScorersEval"], config: cfg, shell: Shell) == 1
+
+    assert lines() == [
+             {:error,
+              "Cupel.Test.RaisingScorersEval.scorers/0 raised: Cupel.Scorers.Judge needs " <>
+                ":rubric, a string"}
+           ]
+
+    assert experiment_count() == 0
+  end
+
+  describe "--instance" do
+    # G22: --instance names the Cupel instance whose repo and prefix the run uses.
+    test "runs against the named instance" do
+      name = unique_name()
+      # A redactor keeps the instance from logging its no-redactor warning.
+      start_supervised!({Cupel, name: name, repo: Repo, redactors: [Cupel.Redactor.DropKeys]})
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", Atom.to_string(name), "--name", "i"],
+               shell: Shell
+             ) == 0
+
+      assert [{:info, "Experiment " <> header} | _] = lines()
+      assert header =~ ~s("i" on dataset "sample-eval": 4 examples run)
+
+      # An alias-shaped name, given without its Elixir. prefix.
+      aliased = Module.concat(Cupel.Test.G22, "I#{System.unique_integer([:positive])}")
+
+      start_supervised!(
+        {Cupel, name: aliased, repo: Repo, redactors: [Cupel.Redactor.DropKeys]},
+        id: aliased
+      )
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", inspect(aliased), "--name", "j"],
+               shell: Shell
+             ) == 0
+
+      assert [{:info, "Experiment " <> header} | _] = lines()
+      assert header =~ ~s("j" on dataset "sample-eval": 4 examples run)
+    end
+
+    test "an instance that is not started exits 1 naming it" do
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", "Nobody.Started.This"],
+               shell: Shell
+             ) == 1
+
+      assert lines() == [
+               {:error,
+                "Cupel is not started under the name Nobody.Started.This. Add {Cupel, name: " <>
+                  "Nobody.Started.This, repo: MyApp.Repo} to your application's supervision tree."}
+             ]
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", "no_such_atom_for_g22_xyz"],
+               shell: Shell
+             ) == 1
+
+      assert [{:error, "Cupel is not started under the name no_such_atom_for_g22_xyz." <> _}] =
+               lines()
+
+      # An alias whose atom exists but names no instance.
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", "String"], shell: Shell) == 1
+      assert [{:error, "Cupel is not started under the name String." <> _}] = lines()
+
+      assert CLI.run(["Cupel.Test.SampleEval", "--instance", ""], shell: Shell) == 1
+      assert [{:error, "Usage: mix cupel.eval" <> _}] = lines()
+      assert experiment_count() == 0
+    end
+  end
+
   describe "mix cupel.eval" do
     test "exits 1 with a message when no Cupel instance is started" do
       output =
@@ -148,6 +220,18 @@ defmodule Cupel.EvalsCLITest do
         end)
 
       assert output =~ "Cupel is not started"
+    end
+
+    # G22
+    test "--instance reaches the task" do
+      output =
+        capture_io(:stderr, fn ->
+          assert catch_exit(
+                   EvalTask.run(["Cupel.Test.SampleEval", "--instance", "Nobody.Started.This"])
+                 ) == {:shutdown, 1}
+        end)
+
+      assert output =~ "Cupel is not started under the name Nobody.Started.This."
     end
   end
 end

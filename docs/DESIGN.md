@@ -82,6 +82,7 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 | `ecto_sql` | required | 3.14.0 | 2026-05-19 | 5.8M | the store |
 | `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
 | `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
+| `plug` | required | 1.20.3 | 2026-07-09 | 0.75M in 7 days | the MCP endpoint (`Cupel.MCP.Plug`) calls Plug directly; `phoenix` already depends on it, so declaring it fetches no new code |
 | `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
 | `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Cupel calls it directly |
 | `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Cupel's own events |
@@ -133,14 +134,20 @@ root span is the one with no parent.
   The host's request never waits on Cupel and never fails because of it.
 - **State.** Spans in flight live in the writer's memory and are lost if the node dies
   before a flush (at most one flush interval, default 1 s, or one batch). Everything
-  written lives in Postgres. Configuration lives in the host's config.
+  written lives in Postgres. Configuration is the options of the host's child spec
+  (`{Cupel, repo: ..., ...}`), validated by `Cupel.Config` when the instance starts and
+  kept in `:persistent_term` under the instance's name; Cupel reads no application
+  environment.
 - **Retry.** Span inserts are `ON CONFLICT DO NOTHING` on `(trace_id, span_id)`. An eval
   result is unique on `(experiment_id, example_id)`, so re-running an interrupted
   experiment fills in only the missing examples. The pruner's delete is idempotent.
 - **Slow.** The writer's insert has a timeout (default 15 s); a slow database fills the
   buffer, which is bounded. Dashboard queries are paginated and indexed on
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
-  lookups by trace. An eval task gets a per-example timeout
+  lookups by trace, and `(kind, started_at)` the usage screen's LLM spans. The eval tables
+  index every foreign key's lookup: `(dataset_id, id)` on examples, the unique
+  `(dataset_id, name)` on experiments, the unique `(experiment_id, example_id)` and
+  `(example_id)` on results (the cascade when an example is deleted). An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
 - **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
   node. The dashboard reads the database, so any node serves any trace. An experiment

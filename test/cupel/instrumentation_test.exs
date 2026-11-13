@@ -402,28 +402,41 @@ defmodule Cupel.InstrumentationTest do
     end
   end
 
-  test "an :instance of true or false is ignored like nil" do
+  # A started instance whose writer is suspended, so the spans the default sink casts stay
+  # in its mailbox. The instance must be started: the default sink redacts with the
+  # instance's configuration and sends nothing without one (gap analysis G2).
+  defp suspended_instance do
     inst = :"cupel_#{System.unique_integer([:positive])}"
-    Process.register(self(), Module.concat(inst, Writer))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst})
+    end)
+
+    writer = Cupel.Fixtures.await_work_tree(inst)
+    :ok = :sys.suspend(writer)
+    on_exit(fn -> if Process.alive?(writer), do: :sys.resume(writer) end)
+    {inst, writer}
+  end
+
+  defp cast_names(writer) do
+    {:messages, messages} = Process.info(writer, :messages)
+    for {:"$gen_cast", {:span, span}} <- messages, do: span.name
+  end
+
+  test "an :instance of true or false is ignored like nil" do
+    {inst, writer} = suspended_instance()
 
     Cupel.trace("r", [instance: inst], fn ->
       Cupel.span("t", [instance: true], fn -> :ok end)
       Cupel.record_llm_call(%{model: "m1", instance: false})
     end)
 
-    names =
-      for _ <- 1..3 do
-        assert_receive {:"$gen_cast", {:span, span}}
-        span.name
-      end
-
-    assert Enum.sort(names) == ["llm", "r", "t"]
+    assert Enum.sort(cast_names(writer)) == ["llm", "r", "t"]
   end
 
   # TC-1.6.9
   test "the default sink reaches the named instance's writer, from nested calls too" do
-    inst = :"cupel_#{System.unique_integer([:positive])}"
-    Process.register(self(), Module.concat(inst, Writer))
+    {inst, writer} = suspended_instance()
 
     Cupel.trace("t", [instance: inst], fn -> :ok end)
     Cupel.record_llm_call(%{model: "m1", instance: inst})
@@ -433,13 +446,6 @@ defmodule Cupel.InstrumentationTest do
       Cupel.record_llm_call(%{model: "m1"})
     end)
 
-    names =
-      for _ <- 1..5 do
-        assert_receive {:"$gen_cast", {:span, span}}
-        span.name
-      end
-
-    assert Enum.sort(names) == Enum.sort(["t", "llm", "c", "llm", "r"])
-    refute_received {:"$gen_cast", _}
+    assert Enum.sort(cast_names(writer)) == Enum.sort(["t", "llm", "c", "llm", "r"])
   end
 end

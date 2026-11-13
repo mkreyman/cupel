@@ -1,5 +1,20 @@
 defmodule Cupel.Scorers.Judge do
-  @moduledoc false
+  @moduledoc """
+  A built-in `Cupel.Scorer` where a model judges the output against a rubric, through a
+  function the host supplies, so Cupel ships no HTTP client and holds no API key. Build
+  the scorer entry with `new/1`:
+
+      Cupel.Scorers.Judge.new(
+        judge_fn: &MyApp.LLM.complete/1,
+        rubric: "Does {{output}} answer {{input}} as {{expected}} does?",
+        name: "helpful"
+      )
+
+  `judge_fn` gets the prompt (the rubric with `{{input}}`, `{{expected}}` and `{{output}}`
+  replaced by their JSON, then a line asking for `{"score": 0..1, "reason": "..."}`) and
+  returns `{:ok, answer_text}` or `{:error, reason}`. It is killed after `:timeout`. The
+  score and reason are stored; the raw answer is not.
+  """
 
   # An LLM-judge scorer over a function the host supplies, so Cupel ships no HTTP client
   # and holds no API key. The rubric's {{input}}, {{expected}} and {{output}} are replaced,
@@ -63,9 +78,11 @@ defmodule Cupel.Scorers.Judge do
     do: raise(ArgumentError, "Cupel.Scorers.Judge option :name must be a non-empty string")
 
   @impl Cupel.Scorer
+  @spec name(keyword()) :: String.t()
   def name(opts), do: Keyword.get(opts, :name) || "judge"
 
   @impl Cupel.Scorer
+  @spec score(Example.t(), term(), keyword()) :: {:ok, number(), map()} | {:error, term()}
   def score(%Example{} = example, output, opts) do
     prompt = render(opts[:rubric], example, output)
 

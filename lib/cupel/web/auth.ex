@@ -5,19 +5,36 @@ defmodule Cupel.Web.Auth do
   # load (from Cupel.Router.__session__/2 and Cupel.Web.Forbidden) and asks the resolver;
   # `on_mount/4` reads the decision from the signed LiveView session and either assigns
   # the viewer's scopes and the instance's config or redirects to `<path>/forbidden`.
+  #
+  # The decision carries the time it was made ("cupel_issued_at", from the mount's `:now`
+  # clock). LiveView accepts a signed session for 14 days, so without this a viewer the
+  # resolver no longer allows would keep access through reconnects and live navigation
+  # until a full reload (G27). A session older than "cupel_session_max_age" seconds mounts
+  # with no scopes, so the view loads nothing, and a handle_params hook redirects it to
+  # the URL it asked for with a full page load, where the resolver decides again. The same
+  # hook checks the age on every later patch, and a handle_event hook halts every event of
+  # an expired session before the view's handler runs, so a page left open writes nothing;
+  # a handle_info hook does the same for messages, so a live refresh stops reading too.
 
   import Phoenix.Component, only: [assign: 2]
 
   alias Cupel.Config
 
+  # :allowed_origins is cupel_mcp's only (G7): the origins a browser may call it from.
   @type access_opts :: %{
-          resolver: module() | nil,
-          allow_dev: boolean(),
-          env: atom(),
-          path: String.t(),
-          config: {module(), atom(), list()},
-          live_socket_path: String.t()
+          optional(:allowed_origins) => [origin()],
+          required(:resolver) => module() | nil,
+          required(:allow_dev) => boolean(),
+          required(:env) => atom(),
+          required(:path) => String.t(),
+          required(:config) => {module(), atom(), list()},
+          required(:live_socket_path) => String.t(),
+          required(:session_max_age) => pos_integer(),
+          required(:now) => {module(), atom(), list()}
         }
+
+  @typedoc "An origin as `{scheme, host, port}`, lower-cased (`Cupel.Router.origin/1`)."
+  @type origin :: {String.t(), String.t(), :inet.port_number()}
 
   @type reason :: nil | :no_resolver | :refused | :not_started
   @type access :: %{required(String.t()) => boolean() | reason() | :all | [String.t()]}
@@ -137,7 +154,7 @@ defmodule Cupel.Web.Auth do
       name: instance_name(conn, access),
       resolver: access.resolver,
       callback: callback,
-      reason: inspect(reason)
+      reason: Cupel.InternalError.describe(reason)
     })
   end
 
@@ -155,10 +172,41 @@ defmodule Cupel.Web.Auth do
   # The Plug session, or an empty map when the host's pipeline never fetched it.
   defp session(conn), do: Map.get(conn.private, :plug_session, %{})
 
+  @doc "The default `:now` clock of a dashboard mount: `DateTime.utc_now/0`."
+  @spec now(map()) :: DateTime.t()
+  def now(_session), do: DateTime.utc_now()
+
+  @doc "When the page load of `conn` decided access, in Unix seconds of the mount's clock."
+  @spec issued_at(Plug.Conn.t(), access_opts()) :: integer()
+  def issued_at(conn, %{now: mfa}), do: unix_now(mfa, session(conn))
+
+  @doc """
+  Whether the access decision in a LiveView `session` is younger than its max age. A
+  session without an issue time, a max age or a clock (signed before they existed) is not.
+  A decision from a clock ahead of this node's counts as fresh, so nodes whose clocks
+  differ by a little never reload each other's sessions in a loop.
+  """
+  @spec fresh?(map()) :: boolean()
+  def fresh?(
+        %{
+          "cupel_issued_at" => issued_at,
+          "cupel_session_max_age" => max_age,
+          "cupel_now" => {_, _, _} = mfa
+        } = session
+      )
+      when is_integer(issued_at) and is_integer(max_age) do
+    unix_now(mfa, session) - issued_at <= max_age
+  end
+
+  def fresh?(_session), do: false
+
+  defp unix_now({m, f, a}, session), do: m |> apply(f, [session | a]) |> DateTime.to_unix()
+
   @doc """
   The `on_mount` hook every dashboard LiveView runs last. Assigns `@cupel_scopes`,
   `@cupel_config`, `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
-  redirects anyone else to `<path>/forbidden`.
+  redirects anyone else to `<path>/forbidden`. A session older than its max age mounts
+  with no scopes and is redirected to its own URL with a full page load (see above).
   """
   @spec on_mount(:default, map() | :not_mounted_at_router, map(), Phoenix.LiveView.Socket.t()) ::
           {:cont | :halt, Phoenix.LiveView.Socket.t()}
@@ -174,13 +222,32 @@ defmodule Cupel.Web.Auth do
         # mount, a live navigation), so the builder's answer is checked again here.
         case build_config(mfa, session) do
           {:ok, config} ->
+            expired? = not fresh?(session)
+
             {:cont,
-             assign(socket,
-               cupel_scopes: scopes,
+             socket
+             |> assign(
+               cupel_scopes: if(expired?, do: [], else: scopes),
+               cupel_session_expired: expired?,
                cupel_config: config,
                cupel_path: path,
                cupel_live_socket_path: socket_path,
                cupel_nav: nil
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_session_age,
+               :handle_params,
+               &reload_expired(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_session_age_events,
+               :handle_event,
+               &refuse_expired_event(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_session_age_info,
+               :handle_info,
+               &refuse_expired_info(&1, &2, session)
              )}
 
           {:error, :not_started} ->
@@ -192,6 +259,47 @@ defmodule Cupel.Web.Auth do
 
       _ ->
         {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
+    end
+  end
+
+  # The handle_params hook: a session that was expired at mount, or has expired since,
+  # reloads the URL it is on with a full page load (redirect/2, not navigate), which runs
+  # the host's pipeline and the resolver again.
+  # It also keeps the URL the view is on, which the handle_event hook reloads.
+  defp reload_expired(_params, uri, socket, session) do
+    path = local_path(uri)
+
+    if socket.assigns.cupel_session_expired or not fresh?(session) do
+      {:halt, Phoenix.LiveView.redirect(socket, to: path)}
+    else
+      {:cont, assign(socket, cupel_url: path)}
+    end
+  end
+
+  # The handle_event hook: an event from a page left open past the max age (Add to
+  # dataset, delete example, or any other) is halted before the view's handler runs, so
+  # nothing is written, and the page reloads in full as above. handle_params always runs
+  # before the first event, so @cupel_url is set; the mount path is the fallback.
+  defp refuse_expired_event(_event, _params, socket, session), do: refuse_expired(socket, session)
+
+  # The handle_info hook: a message to the view (the experiment page's :refresh tick, which
+  # re-reads results with no event) is a read path too, so an expired session reloads
+  # instead of loading new rows.
+  defp refuse_expired_info(_message, socket, session), do: refuse_expired(socket, session)
+
+  defp refuse_expired(socket, session) do
+    if socket.assigns.cupel_session_expired or not fresh?(session) do
+      to = Map.get(socket.assigns, :cupel_url) || socket.assigns.cupel_path
+      {:halt, Phoenix.LiveView.redirect(socket, to: to)}
+    else
+      {:cont, socket}
+    end
+  end
+
+  defp local_path(uri) do
+    case URI.parse(uri) do
+      %URI{path: path, query: nil} -> path || "/"
+      %URI{path: path, query: query} -> (path || "/") <> "?" <> query
     end
   end
 

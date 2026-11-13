@@ -4,7 +4,11 @@ defmodule Cupel.WriterTest do
   alias Cupel.Writer
   alias Ecto.Adapters.SQL.Sandbox
 
-  @events [[:cupel, :writer, :flush], [:cupel, :writer, :dropped]]
+  @events [
+    [:cupel, :writer, :flush],
+    [:cupel, :writer, :dropped],
+    [:cupel, :writer, :insert_error]
+  ]
 
   # Starts a task supervisor and a writer under unique names. Timers are injected
   # (send_after records instead of scheduling), so no test waits on the clock.
@@ -14,6 +18,7 @@ defmodule Cupel.WriterTest do
     writer = Module.concat(name, "Writer")
     task_sup = Module.concat(name, "TaskSupervisor")
     config = config([name: name, writer_flush_interval_ms: 60_000] ++ config_opts)
+    Process.put({:writer_config, writer}, config)
     test = self()
 
     start_supervised!(Supervisor.child_spec({Task.Supervisor, name: task_sup}, id: task_sup))
@@ -33,6 +38,16 @@ defmodule Cupel.WriterTest do
 
     attach(writer)
     writer
+  end
+
+  # Writer.enqueue/2 with the started writer's config, so its redactors run in this process
+  # as they do under an instance's default sink (gap analysis G2). A server no test started
+  # gets no config, as an instance never started has none.
+  defp enqueue(span, opts) do
+    case Process.get({:writer_config, opts[:server]}) do
+      nil -> Writer.enqueue(span, opts)
+      config -> Writer.enqueue(span, Keyword.put_new(opts, :config, config))
+    end
   end
 
   defp attach(writer) do
@@ -95,9 +110,9 @@ defmodule Cupel.WriterTest do
       writer =
         start_writer(insert_fun: blocking, writer_batch_size: 1, writer_insert_timeout_ms: 100)
 
-      assert Writer.enqueue(span(%{}), server: writer) == :ok
-      assert_receive {:blocked, task}
-      assert Writer.enqueue(span(%{}), server: writer) == :ok
+      assert enqueue(span(%{}), server: writer) == :ok
+      assert_receive {:blocked, task}, 1_000
+      assert enqueue(span(%{}), server: writer) == :ok
       assert %{buffered: 1, in_flight: 1} = Writer.stats(writer)
       send(task, :go)
     end
@@ -105,32 +120,34 @@ defmodule Cupel.WriterTest do
     test "drops a span when the writer is not running" do
       attach(:no_such_writer)
 
-      assert Writer.enqueue(span(%{}), server: :no_such_writer) == :ok
+      assert enqueue(span(%{}), server: :no_such_writer) == :ok
 
       assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
-                      %{reason: :not_running, writer: :no_such_writer, name: Cupel}}
+                      %{reason: :not_running, writer: :no_such_writer, name: Cupel}},
+                     1_000
     end
 
     test "drops a span when the writer's mailbox is past max_queue" do
       writer = start_writer(insert_fun: reporting_insert())
       :sys.suspend(writer)
 
-      for _ <- 1..6, do: assert(Writer.enqueue(span(%{}), server: writer, max_queue: 5) == :ok)
+      for _ <- 1..6, do: assert(enqueue(span(%{}), server: writer, max_queue: 5) == :ok)
       refute_received {:event, _, _, %{reason: :overloaded}}
 
-      assert Writer.enqueue(span(%{}), server: writer, max_queue: 5, instance: :mine) == :ok
+      assert enqueue(span(%{}), server: writer, max_queue: 5, instance: :mine) == :ok
 
       assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
-                      %{reason: :overloaded, name: :mine}}
+                      %{reason: :overloaded, name: :mine}},
+                     1_000
 
       :sys.resume(writer)
       assert %{buffered: 6} = Writer.stats(writer)
     end
 
     test "never raises, whatever it is given" do
-      assert Writer.enqueue(span(%{}), server: self()) == :ok
-      assert Writer.enqueue(:not_a_span, server: :nobody) == :ok
-      assert Writer.enqueue(span(%{}), server: {:global, :nobody}) == :ok
+      assert enqueue(span(%{}), server: self()) == :ok
+      assert enqueue(:not_a_span, server: :nobody) == :ok
+      assert enqueue(span(%{}), server: {:global, :nobody}) == :ok
     end
   end
 
@@ -140,18 +157,20 @@ defmodule Cupel.WriterTest do
       writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 3)
 
       spans = for i <- 1..3, do: span(%{name: "s#{i}"})
-      Enum.each(spans, &Writer.enqueue(&1, server: writer))
-      assert_receive {:inserted, three}
+      Enum.each(spans, &enqueue(&1, server: writer))
+      assert_receive {:inserted, three}, 1_000
       assert Enum.map(three, & &1.name) == ["s1", "s2", "s3"]
 
-      assert_receive {:event, [:cupel, :writer, :flush], %{count: 3, invalid: 0, duration: d}, _}
+      assert_receive {:event, [:cupel, :writer, :flush], %{count: 3, invalid: 0, duration: d}, _},
+                     1_000
+
       assert is_integer(d)
 
-      Writer.enqueue(span(%{name: "s4"}), server: writer)
+      enqueue(span(%{name: "s4"}), server: writer)
       _ = Writer.stats(writer)
       refute_received {:inserted, _}
       send(writer, :flush)
-      assert_receive {:inserted, [%{name: "s4"}]}
+      assert_receive {:inserted, [%{name: "s4"}]}, 1_000
     end
 
     test "the first span into an empty buffer schedules the flush tick" do
@@ -162,27 +181,27 @@ defmodule Cupel.WriterTest do
           writer_flush_interval_ms: 250
         )
 
-      Writer.enqueue(span(%{}), server: writer)
-      assert_receive {:scheduled, {:flush, ref}, 250}
-      Writer.enqueue(span(%{}), server: writer)
+      enqueue(span(%{}), server: writer)
+      assert_receive {:scheduled, {:flush, ref}, 250}, 1_000
+      enqueue(span(%{}), server: writer)
       _ = Writer.stats(writer)
       refute_received {:scheduled, {:flush, _}, _}
 
       send(writer, {:flush, ref})
-      assert_receive {:inserted, [_, _]}
+      assert_receive {:inserted, [_, _]}, 1_000
     end
 
     test "a tick sends at most one batch" do
       writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
       :sys.suspend(writer)
-      for _ <- 1..5, do: Writer.enqueue(span(%{}), server: writer)
+      for _ <- 1..5, do: enqueue(span(%{}), server: writer)
       :sys.resume(writer)
 
-      assert_receive {:inserted, [_, _]}
-      assert_receive {:inserted, [_, _]}
+      assert_receive {:inserted, [_, _]}, 1_000
+      assert_receive {:inserted, [_, _]}, 1_000
       assert %{buffered: 1} = Writer.stats(writer)
       send(writer, :flush)
-      assert_receive {:inserted, [_]}
+      assert_receive {:inserted, [_]}, 1_000
     end
   end
 
@@ -198,32 +217,33 @@ defmodule Cupel.WriterTest do
       Sandbox.allow(Repo, self(), Process.whereis(writer))
 
       %{span_id: id} = span = span(%{output: "a secret"})
-      Writer.enqueue(span, server: writer)
+      enqueue(span, server: writer)
       assert Writer.flush(writer) == :ok
 
       stored = Repo.get_by!(Cupel.Span, span_id: id)
       refute stored.output =~ "secret"
 
       failing = start_writer(redactors: [{Cupel.Test.RaisingRedactor, []}])
-      Writer.enqueue(span(%{}), server: failing)
+      enqueue(span(%{}), server: failing)
       assert %{buffered: 0} = Writer.stats(failing)
 
       assert_receive {:event, [:cupel, :writer, :dropped], %{count: 1},
-                      %{reason: :redactor_error, writer: ^failing}}
+                      %{reason: :redactor_error, writer: ^failing}},
+                     1_000
     end
 
     test "250 spans reach the database in three batches through the real store" do
       writer = start_writer(insert_fun: &Cupel.Store.insert_all/2)
       Sandbox.allow(Repo, self(), Process.whereis(writer))
 
-      for _ <- 1..250, do: Writer.enqueue(span(%{}), server: writer)
+      for _ <- 1..250, do: enqueue(span(%{}), server: writer)
       assert Writer.flush(writer) == :ok
 
       assert Repo.aggregate(Cupel.Span, :count) == 250
 
       counts =
         for _ <- 1..3 do
-          assert_receive {:event, [:cupel, :writer, :flush], %{count: n}, _}
+          assert_receive {:event, [:cupel, :writer, :flush], %{count: n}, _}, 1_000
           n
         end
 
@@ -241,12 +261,12 @@ defmodule Cupel.WriterTest do
           writer_batch_size: 1
         )
 
-      Writer.enqueue(span(%{output: "hello"}), server: writer)
-      assert_receive {:attempt, [first]}
+      enqueue(span(%{output: "hello"}), server: writer)
+      assert_receive {:attempt, [first]}, 1_000
       # A :retry that arrives while the insert still runs is ignored.
       wait_settled(writer)
       send(writer, :retry)
-      assert_receive {:attempt, [second]}
+      assert_receive {:attempt, [second]}, 1_000
       assert first.output == second.output
     end
   end
@@ -257,38 +277,72 @@ defmodule Cupel.WriterTest do
       {insert, _agent} = scripted_insert(List.duplicate({:error, :unavailable}, 7) ++ [:ok])
       writer = start_writer(insert_fun: insert, writer_batch_size: 1, rand: & &1)
 
-      Writer.enqueue(span(%{}), server: writer)
+      enqueue(span(%{}), server: writer)
 
       backoffs =
         for _ <- 1..7 do
-          assert_receive {:attempt, [_]}
+          assert_receive {:attempt, [_]}, 1_000
           %{backoff_ms: ms, buffered: 1, in_flight: 0} = wait_settled(writer)
           send(writer, :retry)
           ms
         end
 
       assert backoffs == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
-      assert_receive {:attempt, [_]}
-      assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}
+      assert_receive {:attempt, [_]}, 1_000
+      assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}, 1_000
       assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+    end
+
+    # G6: every failed attempt is visible while it is being retried.
+    test "each failed insert attempt emits insert_error with its attempt and backoff" do
+      {insert, _agent} =
+        scripted_insert([
+          {:error, :unavailable},
+          {:error, %Postgrex.Error{message: "row 123-45-6789"}},
+          :ok
+        ])
+
+      writer = start_writer(insert_fun: insert, writer_batch_size: 1, rand: & &1)
+      enqueue(span(%{}), server: writer)
+
+      assert_receive {:attempt, [_]}, 1_000
+      wait_settled(writer)
+
+      assert_receive {:event, [:cupel, :writer, :insert_error], %{count: 1, duration: d},
+                      %{writer: ^writer, reason: :unavailable, attempt: 1, backoff_ms: 1_000}},
+                     1_000
+
+      assert is_integer(d)
+      send(writer, :retry)
+      assert_receive {:attempt, [_]}, 1_000
+      wait_settled(writer)
+
+      assert_receive {:event, [:cupel, :writer, :insert_error], %{count: 1},
+                      %{reason: Postgrex.Error, attempt: 2, backoff_ms: 2_000} = metadata},
+                     1_000
+
+      refute inspect(metadata) =~ "123-45-6789"
+      send(writer, :retry)
+      assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}, 1_000
+      refute_received {:event, [:cupel, :writer, :insert_error], _, _}
     end
 
     test "a failure schedules the retry after the backoff delay" do
       {insert, _agent} = scripted_insert([{:error, :unavailable}, :ok])
       writer = start_writer(insert_fun: insert, writer_batch_size: 1, rand: & &1)
 
-      Writer.enqueue(span(%{}), server: writer)
-      assert_receive {:attempt, [_]}
-      assert_receive {:scheduled, {:retry, ref}, 1_000}
+      enqueue(span(%{}), server: writer)
+      assert_receive {:attempt, [_]}, 1_000
+      assert_receive {:scheduled, {:retry, ref}, 1_000}, 1_000
 
       # A tick or a full batch while backing off does not jump the delay.
       send(writer, :flush)
-      Writer.enqueue(span(%{}), server: writer)
+      enqueue(span(%{}), server: writer)
       assert %{buffered: 2, in_flight: 0} = Writer.stats(writer)
       refute_received {:attempt, _}
 
       send(writer, {:retry, ref})
-      assert_receive {:attempt, [_]}
+      assert_receive {:attempt, [_]}, 1_000
     end
 
     @tag :capture_log
@@ -305,21 +359,21 @@ defmodule Cupel.WriterTest do
 
       writer = start_writer(insert_fun: insert, writer_batch_size: 2)
       :sys.suspend(writer)
-      for i <- 1..3, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+      for i <- 1..3, do: enqueue(span(%{name: "s#{i}"}), server: writer)
       :sys.resume(writer)
 
-      assert_receive {:attempt, ["s1", "s2"]}
+      assert_receive {:attempt, ["s1", "s2"]}, 1_000
       assert %{buffered: 3, in_flight: 0, backoff_ms: ms} = wait_settled(writer)
       assert is_integer(ms)
       send(writer, :retry)
-      assert_receive {:attempt, ["s1", "s2"]}
+      assert_receive {:attempt, ["s1", "s2"]}, 1_000
     end
 
     test "an unexpected insert answer is a failure" do
       {insert, _agent} = scripted_insert([:weird, :ok])
       writer = start_writer(insert_fun: insert, writer_batch_size: 1)
-      Writer.enqueue(span(%{}), server: writer)
-      assert_receive {:attempt, _}
+      enqueue(span(%{}), server: writer)
+      assert_receive {:attempt, _}, 1_000
       assert %{buffered: 1, backoff_ms: ms} = wait_settled(writer)
       assert is_integer(ms)
     end
@@ -342,13 +396,13 @@ defmodule Cupel.WriterTest do
         writer_batch_size: 5
       )
 
-    Writer.enqueue(span(%{}), server: writer)
+    enqueue(span(%{}), server: writer)
     send(writer, :flush)
-    assert_receive {:started, task}
-    assert_receive {:scheduled, {:insert_deadline, ref}, 1}
+    assert_receive {:started, task}, 1_000
+    assert_receive {:scheduled, {:insert_deadline, ref}, 1}, 1_000
     Process.monitor(task)
     send(writer, {:insert_deadline, ref})
-    assert_receive {:DOWN, _, :process, ^task, _}
+    assert_receive {:DOWN, _, :process, ^task, _}, 1_000
 
     assert Writer.stats(writer) == %{buffered: 1, in_flight: 0, backoff_ms: 1_000}
   end
@@ -367,12 +421,15 @@ defmodule Cupel.WriterTest do
     {insert, agent} = scripted_insert([{:error, :unavailable}])
     writer = start_writer(insert_fun: insert, writer_buffer_size: 5, writer_batch_size: 100)
 
-    for i <- 1..8, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    for i <- 1..8, do: enqueue(span(%{name: "s#{i}"}), server: writer)
     assert %{buffered: 5} = Writer.stats(writer)
 
     dropped =
       for _ <- 1..3 do
-        assert_receive {:event, [:cupel, :writer, :dropped], %{count: n}, %{reason: :buffer_full}}
+        assert_receive {:event, [:cupel, :writer, :dropped], %{count: n},
+                        %{reason: :buffer_full}},
+                       1_000
+
         n
       end
 
@@ -380,7 +437,7 @@ defmodule Cupel.WriterTest do
 
     Agent.update(agent, fn _ -> [:ok] end)
     send(writer, :retry)
-    assert_receive {:attempt, spans}
+    assert_receive {:attempt, spans}, 1_000
     assert Enum.map(spans, & &1.name) == ~w(s4 s5 s6 s7 s8)
   end
 
@@ -389,11 +446,11 @@ defmodule Cupel.WriterTest do
     writer = start_writer(insert_fun: insert, writer_buffer_size: 3, writer_batch_size: 2)
 
     :sys.suspend(writer)
-    for i <- 1..2, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    for i <- 1..2, do: enqueue(span(%{name: "s#{i}"}), server: writer)
     :sys.resume(writer)
-    assert_receive {:attempt, _}
+    assert_receive {:attempt, _}, 1_000
     # While s1, s2 are in flight the buffer takes three more.
-    for i <- 3..5, do: Writer.enqueue(span(%{name: "s#{i}"}), server: writer)
+    for i <- 3..5, do: enqueue(span(%{name: "s#{i}"}), server: writer)
     assert %{buffered: 3, in_flight: 0} = wait_settled(writer)
 
     # The failure may settle before or after s3..s5 arrive; either way two spans go.
@@ -412,23 +469,23 @@ defmodule Cupel.WriterTest do
   # TC-1.5.7
   test "stopping the writer flushes its buffer" do
     writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 100)
-    Writer.enqueue(span(%{}), server: writer)
-    Writer.enqueue(span(%{}), server: writer)
+    enqueue(span(%{}), server: writer)
+    enqueue(span(%{}), server: writer)
     _ = Writer.stats(writer)
 
     stop_supervised!(writer)
-    assert_receive {:inserted, [_, _]}
+    assert_receive {:inserted, [_, _]}, 1_000
   end
 
   test "stopping drains in batches and gives up at the insert timeout" do
     writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
     :sys.suspend(writer)
-    for _ <- 1..3, do: Writer.enqueue(span(%{}), server: writer)
+    for _ <- 1..3, do: enqueue(span(%{}), server: writer)
     # Resuming and stopping at once: the batch of 2 may already be in flight.
     :sys.resume(writer)
     stop_supervised!(writer)
-    assert_receive {:inserted, first}
-    assert_receive {:inserted, second}
+    assert_receive {:inserted, first}, 1_000
+    assert_receive {:inserted, second}, 1_000
     assert length(first) + length(second) == 3
 
     test = self()
@@ -439,7 +496,7 @@ defmodule Cupel.WriterTest do
     end
 
     slow = start_writer(insert_fun: hanging, writer_insert_timeout_ms: 50)
-    Writer.enqueue(span(%{}), server: slow)
+    enqueue(span(%{}), server: slow)
     _ = Writer.stats(slow)
     stop_supervised!(slow)
     assert_received :hanging
@@ -450,24 +507,24 @@ defmodule Cupel.WriterTest do
     setup do
       {insert, _agent} = scripted_insert([{:error, :unavailable}, :ok])
       writer = start_writer(insert_fun: insert, writer_batch_size: 100)
-      Writer.enqueue(span(%{}), server: writer)
-      Writer.enqueue(span(%{}), server: writer)
+      enqueue(span(%{}), server: writer)
+      enqueue(span(%{}), server: writer)
       send(writer, :flush)
-      assert_receive {:attempt, [_, _]}
+      assert_receive {:attempt, [_, _]}, 1_000
       assert %{buffered: 2, backoff_ms: ms} = wait_settled(writer)
       assert is_integer(ms)
-      assert_receive {:scheduled, {:retry, ref}, ^ms}
+      assert_receive {:scheduled, {:retry, ref}, ^ms}, 1_000
       %{writer: writer, retry: ref}
     end
 
     test "a shutdown sends every buffered span", %{writer: writer} do
       stop_supervised!(writer)
-      assert_receive {:attempt, [_, _]}
+      assert_receive {:attempt, [_, _]}, 1_000
     end
 
     test "flush/2 sends the buffer now and the old retry is stale", %{writer: w, retry: ref} do
       assert Writer.flush(w) == :ok
-      assert_receive {:attempt, [_, _]}
+      assert_receive {:attempt, [_, _]}, 1_000
       assert Writer.stats(w) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
 
       send(w, {:retry, ref})
@@ -503,13 +560,13 @@ defmodule Cupel.WriterTest do
     end
 
     writer = start_writer(insert_fun: insert, writer_batch_size: 100)
-    Writer.enqueue(span(%{}), server: writer)
+    enqueue(span(%{}), server: writer)
     send(writer, :flush)
     assert %{backoff_ms: ms} = wait_settled(writer)
     assert is_integer(ms)
 
     assert Writer.flush(writer, 50) == {:error, :timeout}
-    assert_receive {:blocked, task}
+    assert_receive {:blocked, task}, 1_000
     assert %{in_flight: 1, backoff_ms: nil} = Writer.stats(writer)
 
     send(task, :go)
@@ -529,21 +586,21 @@ defmodule Cupel.WriterTest do
     end
 
     writer = start_writer(insert_fun: blocking, writer_batch_size: 1)
-    Writer.enqueue(span(%{}), server: writer)
-    assert_receive {:blocked, task}
+    enqueue(span(%{}), server: writer)
+    assert_receive {:blocked, task}, 1_000
 
     assert Writer.flush(writer, 0) == {:error, :timeout}
     assert Process.alive?(task)
     assert %{in_flight: 1, backoff_ms: nil} = Writer.stats(writer)
 
     send(task, :go)
-    assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}
+    assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}, 1_000
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
   end
 
   test "flush/2 with :infinity drains, and the insert timeout still bounds it" do
     writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
-    for _ <- 1..3, do: Writer.enqueue(span(%{}), server: writer)
+    for _ <- 1..3, do: enqueue(span(%{}), server: writer)
     assert Writer.flush(writer, :infinity) == :ok
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
 
@@ -555,7 +612,7 @@ defmodule Cupel.WriterTest do
     end
 
     slow = start_writer(insert_fun: hanging, writer_insert_timeout_ms: 1, rand: & &1)
-    Writer.enqueue(span(%{}), server: slow)
+    enqueue(span(%{}), server: slow)
     assert Writer.flush(slow, :infinity) == :ok
     assert_received {:hanging, task}
     refute Process.alive?(task)
@@ -564,7 +621,7 @@ defmodule Cupel.WriterTest do
 
   test "flush/1 drains the buffer and waits for an insert in flight" do
     writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
-    for _ <- 1..5, do: Writer.enqueue(span(%{}), server: writer)
+    for _ <- 1..5, do: enqueue(span(%{}), server: writer)
     assert Writer.flush(writer) == :ok
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
     assert Writer.flush(:no_such_writer) == {:error, :not_running}
@@ -573,7 +630,7 @@ defmodule Cupel.WriterTest do
   test "flush/1 stops at the first failure and keeps the batch" do
     {insert, _agent} = scripted_insert([{:error, :unavailable}])
     writer = start_writer(insert_fun: insert, writer_batch_size: 10)
-    Writer.enqueue(span(%{}), server: writer)
+    enqueue(span(%{}), server: writer)
     assert Writer.flush(writer) == :ok
     assert %{buffered: 1, in_flight: 0, backoff_ms: ms} = Writer.stats(writer)
     assert is_integer(ms)

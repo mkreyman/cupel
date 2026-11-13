@@ -34,6 +34,15 @@ defmodule Cupel.Router do
       Cupel is not started, never a crash.
     * `:live_socket_path` - the path of the host endpoint's LiveView socket. Default
       `"/live"`.
+    * `:session_max_age` - seconds a resolver decision stays good. The resolver runs on each
+      full page load and its decision is kept, with the time it was made, in the signed
+      LiveView session; a reconnect, a live navigation or a patch with a session older
+      than this reloads the same page in full, so the resolver decides again and a viewer
+      whose access was revoked loses it within this time. A positive integer; default
+      `3600`.
+    * `:now` - `{module, function, args}` returning the current `DateTime`, called as
+      `apply(module, function, [session | args])`; the clock `:session_max_age` is measured
+      with. Default `{Cupel.Web.Auth, :now, []}`, which is `DateTime.utc_now/0`.
 
   Options are validated when the router compiles; a bad one fails the compile with an
   error naming it.
@@ -42,7 +51,18 @@ defmodule Cupel.Router do
   alias Cupel.Web.Auth
 
   @default_config {Auth, :default_config, []}
-  @known [:resolver, :allow_dev, :as, :on_mount, :config, :live_socket_path]
+  @default_now {Auth, :now, []}
+  @default_session_max_age 3600
+  @known [
+    :resolver,
+    :allow_dev,
+    :as,
+    :on_mount,
+    :config,
+    :live_socket_path,
+    :session_max_age,
+    :now
+  ]
 
   @doc """
   Defines the dashboard routes under `path`: the trace list at `path`, one trace at
@@ -90,7 +110,7 @@ defmodule Cupel.Router do
     end
   end
 
-  @mcp_known [:resolver, :allow_dev, :config]
+  @mcp_known [:resolver, :allow_dev, :config, :allowed_origins]
 
   @doc """
   Mounts Cupel's MCP endpoint at `path`, so a coding agent (Claude Code, Codex) can search
@@ -108,11 +128,21 @@ defmodule Cupel.Router do
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
 
+  A request with an `Origin` header is answered only when it is listed in
+  `:allowed_origins`, or the request's host is loopback (`localhost`, `127.0.0.0/8`, `::1`)
+  and the origin is that same host and port; any other gets HTTP 403 with
+  JSON-RPC error -32001 before the resolver is asked, so a web page cannot reach the
+  endpoint by DNS rebinding. A request without `Origin` (an agent, `curl`) passes.
+
+    * `:allowed_origins` - origins (`"https://app.example.com"`, scheme, host and an
+      optional port) a browser may also call the endpoint from. Default `[]`.
+
   The tools are `search_traces`, `get_trace`, `usage_summary`, the eval tools
   `list_datasets`, `add_span_to_dataset` (the only one that writes), `list_experiments`,
   `experiment_summary` and `compare_experiments`, and `load_guide`. A mount
   with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
-  `describe_tables` and `query_sql` (read-only SQL over Cupel's tables): every viewer
+  `describe_tables` and `query_sql` (read-only SQL over Cupel's `cupel_*` tables with
+  PostgreSQL's built-in functions; the `sql` guide lists what it refuses): every viewer
   there already sees every scope. No other mount lists them.
   """
   defmacro cupel_mcp(path, opts \\ []) do
@@ -149,8 +179,63 @@ defmodule Cupel.Router do
       end
     end)
 
+    {origins, opts} = Keyword.pop(opts, :allowed_origins, [])
     {_session, _session_opts, _route_opts, access} = __options__(opts, env, path)
-    access
+    Map.put(access, :allowed_origins, allowed_origins!(origins))
+  end
+
+  # Each allowed origin as {scheme, host, port}, lower-cased, the port filled from the
+  # scheme, so "https://Agent.example" and "https://agent.example:443" are one origin.
+  defp allowed_origins!(origins) when is_list(origins), do: Enum.map(origins, &origin!/1)
+
+  defp allowed_origins!(other) do
+    raise ArgumentError,
+          "cupel_mcp option :allowed_origins must be a list of origins such as " <>
+            "\"https://app.example.com\", got: #{inspect(other)}"
+  end
+
+  defp origin!(origin) do
+    case origin(origin) do
+      {:ok, parsed} ->
+        parsed
+
+      :error ->
+        raise ArgumentError,
+              "cupel_mcp option :allowed_origins: #{inspect(origin)} is not an origin; " <>
+                "write scheme://host[:port], for example \"https://app.example.com\""
+    end
+  end
+
+  @doc false
+  # An Origin header value (or an :allowed_origins entry) as {scheme, host, port}, or
+  # :error when it is not an http(s) origin with no path, query, fragment or user info.
+  @spec origin(term()) :: {:ok, Auth.origin()} | :error
+  def origin(origin) when is_binary(origin) do
+    with {:ok, %URI{scheme: scheme, host: host} = uri} when is_binary(scheme) <- URI.new(origin),
+         scheme when scheme in ["http", "https"] <- String.downcase(scheme),
+         true <- is_binary(host) and host != "",
+         true <- uri.path in [nil, ""] and is_nil(uri.query) and is_nil(uri.fragment),
+         true <- is_nil(uri.userinfo) do
+      {:ok, {scheme, host(host), uri.port || URI.default_port(scheme)}}
+    else
+      _ -> :error
+    end
+  end
+
+  def origin(_origin), do: :error
+
+  @doc false
+  # A host as the Origin check compares it: lower-cased, an IP address without IPv6
+  # brackets and in its canonical spelling ("[0:0::1]" and "::1" are one host), so the
+  # Origin's host (URI drops the brackets) and the request's (a server may keep them) match.
+  @spec host(String.t()) :: String.t()
+  def host(host) do
+    bare = host |> String.downcase() |> String.trim_leading("[") |> String.trim_trailing("]")
+
+    case :inet.parse_strict_address(String.to_charlist(bare)) do
+      {:ok, address} -> address |> :inet.ntoa() |> to_string()
+      {:error, _} -> String.downcase(host)
+    end
   end
 
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
@@ -188,6 +273,16 @@ defmodule Cupel.Router do
     allow_dev = fetch!(opts, :allow_dev, false, &is_boolean/1, "a boolean")
     config = fetch!(opts, :config, @default_config, &mfa?/1, "a {module, function, args} tuple")
     socket = fetch!(opts, :live_socket_path, "/live", &is_binary/1, "a string")
+    now = fetch!(opts, :now, @default_now, &mfa?/1, "a {module, function, args} tuple")
+
+    max_age =
+      fetch!(
+        opts,
+        :session_max_age,
+        @default_session_max_age,
+        &(is_integer(&1) and &1 > 0),
+        "a positive integer (seconds)"
+      )
 
     on_mount =
       opts
@@ -200,7 +295,9 @@ defmodule Cupel.Router do
       env: env,
       path: path,
       config: config,
-      live_socket_path: socket
+      live_socket_path: socket,
+      session_max_age: max_age,
+      now: now
     }
 
     session_opts = [
@@ -229,15 +326,20 @@ defmodule Cupel.Router do
 
   @doc false
   # The live_session session builder, called by LiveView once per HTTP page load. It asks
-  # the resolver and keeps only the decision: the LiveView session is signed, not
-  # encrypted, so the user term never goes into it.
+  # the resolver and keeps only the decision and when it was made: the LiveView session is
+  # signed, not encrypted, so the user term never goes into it. LiveView accepts a signed
+  # session for days, so Cupel.Web.Auth.on_mount/4 refuses one older than
+  # :session_max_age and the page reloads, asking the resolver again.
   @spec __session__(Plug.Conn.t(), Auth.access_opts()) :: map()
   def __session__(conn, access) do
     %{
       "cupel_access" => Auth.check(conn, access),
       "cupel_path" => access.path,
       "cupel_config" => access.config,
-      "cupel_live_socket_path" => access.live_socket_path
+      "cupel_live_socket_path" => access.live_socket_path,
+      "cupel_issued_at" => Auth.issued_at(conn, access),
+      "cupel_session_max_age" => access.session_max_age,
+      "cupel_now" => access.now
     }
   end
 end

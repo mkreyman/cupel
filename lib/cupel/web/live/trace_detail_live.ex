@@ -321,36 +321,22 @@ defmodule Cupel.Web.TraceDetailLive do
   end
 
   # A name already taken in the scope resolves to that dataset, so a double submit or a
-  # name typed for a dataset beyond the 50 listed adds to the one dataset.
+  # name typed for a dataset beyond the 50 listed adds to the one dataset. The dataset is
+  # created and the span copied in one transaction (G16): a copy that fails (the span or its
+  # root pruned since the page loaded) leaves no empty new dataset.
   defp submit_new(socket, name) do
+    %{trace_id: trace_id, selected: span_id} = socket.assigns
     scope = effective_scope(socket)
-    opts = dataset_opts(socket)
 
-    case Datasets.create_dataset(%{scope: scope, name: name}, opts) do
-      {:ok, dataset} ->
-        copy(socket, %{id: dataset.id, name: dataset.name}, true)
+    case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, dataset_opts(socket)) do
+      {:ok, dataset, _example, outcome} ->
+        added(socket, %{id: dataset.id, name: dataset.name}, outcome, true)
 
-      {:error, %Ecto.Changeset{} = changeset} ->
-        if taken?(changeset),
-          do: existing_by_name(socket, scope, name, opts),
-          else: socket |> clear_flash(:info) |> field_error(@bad_name)
+      {:error, %Ecto.Changeset{}} ->
+        socket |> clear_flash(:info) |> field_error(@bad_name)
 
       error ->
-        failed(socket, error)
-    end
-  end
-
-  defp taken?(changeset) do
-    Enum.any?(changeset.errors, fn {field, {_message, meta}} ->
-      field == :name and meta[:constraint] == :unique
-    end)
-  end
-
-  defp existing_by_name(socket, scope, name, opts) do
-    case Datasets.get_dataset_by_name(scope, name, opts) do
-      {:ok, dataset} -> copy(socket, %{id: dataset.id, name: dataset.name}, true)
-      {:error, :not_found} -> dataset_gone(socket, nil)
-      error -> failed(socket, error)
+        copy_failed(socket, error, nil)
     end
   end
 
@@ -358,28 +344,28 @@ defmodule Cupel.Web.TraceDetailLive do
     %{trace_id: trace_id, selected: span_id} = socket.assigns
 
     case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, dataset_opts(socket)) do
-      {:ok, _example, outcome} ->
-        verb = if outcome == :created, do: "Added to", else: "Already in"
-
-        socket
-        |> clear_flash(:error)
-        |> put_flash(:info, "#{verb} #{dataset.name}.")
-        |> assign(added: dataset)
-        |> offer(dataset, new?)
-
-      {:error, :span_not_found} ->
-        flash_error(socket, @span_gone)
-
-      {:error, :scope_mismatch} ->
-        flash_error(socket, @trace_changed)
-
-      {:error, :not_found} ->
-        dataset_gone(socket, to_string(dataset.id))
-
-      error ->
-        failed(socket, error)
+      {:ok, _example, outcome} -> added(socket, dataset, outcome, new?)
+      error -> copy_failed(socket, error, to_string(dataset.id))
     end
   end
+
+  defp added(socket, dataset, outcome, new?) do
+    verb = if outcome == :created, do: "Added to", else: "Already in"
+
+    socket
+    |> clear_flash(:error)
+    |> put_flash(:info, "#{verb} #{dataset.name}.")
+    |> assign(added: dataset)
+    |> offer(dataset, new?)
+  end
+
+  defp copy_failed(socket, {:error, :span_not_found}, _id), do: flash_error(socket, @span_gone)
+
+  defp copy_failed(socket, {:error, :scope_mismatch}, _id),
+    do: flash_error(socket, @trace_changed)
+
+  defp copy_failed(socket, {:error, :not_found}, id), do: dataset_gone(socket, id)
+  defp copy_failed(socket, error, _id), do: failed(socket, error)
 
   # A dataset reached by name becomes the form's choice, listed first if it was not.
   defp offer(socket, _dataset, false), do: socket
@@ -566,7 +552,12 @@ defmodule Cupel.Web.TraceDetailLive do
   defp truncated(assigns) do
     ~H"""
     <p :if={@note} id={"span-truncated-#{@field}"} class="cupel-note">
-      Showing the first {@note.shown_kb} KB of {@note.total_kb} KB.
+      <%= case @note do %>
+        <% %{size_kb: size_kb} -> %>
+          Cupel stored only the size of this value: {size_kb} KB.
+        <% %{shown_kb: shown_kb, total_kb: total_kb} -> %>
+          Showing the first {shown_kb} KB of {total_kb} KB.
+      <% end %>
     </p>
     """
   end

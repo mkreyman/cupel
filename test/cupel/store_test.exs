@@ -4,6 +4,7 @@ defmodule Cupel.StoreTest do
   alias Cupel.Span
   alias Cupel.Store
   alias Cupel.Test.RepoErrors
+  alias Ecto.Adapters.SQL
 
   setup do
     %{cfg: config([])}
@@ -486,6 +487,74 @@ defmodule Cupel.StoreTest do
         assert Map.keys(totals) == [id]
         assert Store.trace_totals([bad], config: cfg) == {:ok, %{}}
       end
+    end
+  end
+
+  # G10: design rule 4, no public function raises because of a database-layer error. These
+  # three escaped Store.guard/1 and so every Store, Datasets and Evals read.
+  describe "driver and query errors outside Postgrex.Error" do
+    test "are :unavailable from Store, Datasets and Evals" do
+      cfg = config(repo: Cupel.Test.FailingRepo)
+
+      for error <- [
+            %DBConnection.EncodeError{message: "Postgrex expected a binary, got 1"},
+            %Ecto.Query.CastError{
+              message: "value `\"x\"` cannot be dumped",
+              type: :id,
+              value: "x"
+            },
+            %DBConnection.OwnershipError{message: "cannot find ownership process"}
+          ] do
+        assert Store.list_traces(config: cfg, raise: error) == {:error, :unavailable},
+               inspect(error.__struct__)
+
+        assert Store.usage(config: cfg, raise: error) == {:error, :unavailable}
+        assert Cupel.Datasets.list_datasets(config: cfg, raise: error) == {:error, :unavailable}
+        assert Cupel.Evals.list_experiments(config: cfg, raise: error) == {:error, :unavailable}
+      end
+    end
+  end
+
+  # G9: Store.usage joins each LLM span to its trace root only when the root's scope is
+  # needed (group_by :scope, or a scopes list); grouping by model or name under :all reads
+  # the spans alone.
+  describe "usage/1's root join" do
+    defmodule RecordingRepo do
+      @moduledoc false
+      # Cupel.Test.Repo, sending each all/2 query to the calling test.
+      alias Cupel.Test.Repo
+
+      @spec all(Ecto.Queryable.t(), keyword()) :: [term()]
+      def all(query, opts \\ []) do
+        send(self(), {:query, query})
+        Repo.all(query, opts)
+      end
+    end
+
+    defp usage_sql(opts) do
+      cfg = config(repo: RecordingRepo)
+      assert {:ok, rows} = Store.usage([config: cfg] ++ opts)
+      assert_received {:query, query}
+      {sql, _params} = SQL.to_sql(:all, Repo, query)
+      {sql, rows}
+    end
+
+    test "only for group_by :scope or a scopes list", %{cfg: cfg} do
+      insert!(trace(spans: 3, kind: :llm, scope: "a", model: "m", name: "n"), cfg)
+
+      for group_by <- [:model, :name] do
+        {sql, rows} = usage_sql(group_by: group_by)
+        assert rows |> Enum.map(& &1.calls) |> Enum.sum() == 3
+        refute sql =~ "LATERAL", "group_by #{group_by} under :all joined the root: #{sql}"
+      end
+
+      {sql, [%{group: "a", calls: 3}]} = usage_sql(group_by: :scope)
+      assert sql =~ "LATERAL"
+
+      {sql, [%{group: "m", calls: 3}]} = usage_sql(group_by: :model, scopes: ["a"])
+      assert sql =~ "LATERAL"
+
+      {_sql, []} = usage_sql(group_by: :model, scopes: ["b"])
     end
   end
 end

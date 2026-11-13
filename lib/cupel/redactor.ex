@@ -16,6 +16,34 @@ defmodule Cupel.Redactor do
   A bare module is the same as `{module, []}`. Each entry's module must define `redact/2`;
   Cupel refuses to start otherwise.
 
+  Redaction runs in the process that records the span, before the span is handed to the
+  writer, so no Cupel process ever holds unredacted span content. Truncation to
+  `:max_field_bytes` runs after it.
+
+  ## What the built-ins touch
+
+  | redactor | `:input`, `:output` | `:attributes` | `:error` |
+  | --- | --- | --- | --- |
+  | `Cupel.Redactor.DropKeys` | removes entries by key, any depth | the same | untouched (a string has no keys) |
+  | `Cupel.Redactor.Mask` | replaces matches in every string, any depth | the same | the same |
+  | `Cupel.Redactor.HashContent` | hashes every string (a message's role and a part's type stay) | hashes every string except under its allowlist of call-identifying keys | hashed |
+
+  None of them touches `:name`, `:model`, `:provider`, `:scope`, the ids, kind, status,
+  times, token counts or cost.
+
+  ## Datasets and experiment results
+
+  The same redactors, then the same truncation, run over what an eval stores: an
+  example's `input`, `expected` and `metadata` added with `Cupel.Datasets.add_example/3`,
+  and a result's `output`, `error` and every scorer's details and error. Each is handed to
+  the redactors as a span map (`kind: :other`, name `"cupel.example"` or `"cupel.result"`):
+  an example's `input` as `:input`, `expected` as `:output` and `metadata` as
+  `:attributes`; a result's output as `:output`, its error as `:error` and its scores as
+  `:attributes` (`%{"scores" => scores}`). An example copied from a span is not redacted
+  again: its content was redacted when the span was stored. With `HashContent`, an added
+  example's text is stored hashed, so an eval task cannot read it; for evals over
+  sensitive data, `Mask` or `DropKeys` keep the rest readable.
+
   ## Writing a redactor
 
   A redactor is a module with `redact(span_map, opts)` that returns the span map with the
@@ -23,7 +51,8 @@ defmodule Cupel.Redactor do
   `:error`; a custom redactor may change any field, and the store rejects a span it broke.
 
   A redactor that raises, throws, exits or returns something other than a map fails the
-  span: Cupel drops it rather than store it unredacted.
+  span: Cupel drops it rather than store it unredacted. On an example it fails the
+  `add_example/3` call, and on a result it stores the result as an error with no output.
 
   With no redactor configured, Cupel logs once at start, at warning level:
   "No redactor is configured. Message content is stored as sent."

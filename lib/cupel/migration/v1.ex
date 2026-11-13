@@ -40,6 +40,12 @@ defmodule Cupel.Migration.V1 do
     create_if_not_exists index(:cupel_spans, [:scope, :started_at], prefix: prefix)
     create_if_not_exists index(:cupel_spans, [:started_at], prefix: prefix)
 
+    # Store.usage/1 reads kind = $1 AND started_at >= $2. A composite index, not a partial
+    # one on kind = 'llm': Ecto binds kind as a parameter, and once Postgres switches a
+    # prepared statement to its generic plan it can no longer prove a partial index's
+    # predicate from `kind = $1`.
+    create_if_not_exists index(:cupel_spans, [:kind, :started_at], prefix: prefix)
+
     :ok
   end
 

@@ -24,6 +24,15 @@ defmodule Cupel.Web.FormatTest do
     assert Format.cost(nil) == ""
   end
 
+  # G29 (AC-1.11.1): the places are chosen by the rounded value, so a cost that rounds up
+  # to a dollar shows as dollars and cents, never "$1.0000".
+  test "cost: a value that rounds to $1 or more gets 2 decimals" do
+    assert Format.cost(Decimal.new("0.99995")) == "$1.00"
+    assert Format.cost(Decimal.new("0.99999")) == "$1.00"
+    assert Format.cost(Decimal.new("-0.99996")) == "$-1.00"
+    assert Format.cost(Decimal.new("0.99994")) == "$0.9999"
+  end
+
   # TC-1.11.2 (AC-1.11.1)
   test "tokens with thousands separators, and the timestamp in UTC" do
     assert Format.tokens(1_234_567) == "1,234,567"
