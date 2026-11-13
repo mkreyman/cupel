@@ -28,9 +28,10 @@ defmodule Cupel.Config do
     # max_restarts times in max_seconds, then the Guardian restarts it with backoff.
     max_field_bytes: [type: :pos_integer, default: 65_536],
     # The writer's buffer, by the bytes it counts itself (:erlang.external_size/1 of each
-    # buffered span), so large off-heap binaries count too. The spans sent to the writer and
-    # not yet taken in are bounded by the same number (writer_bytes below), so one instance
-    # holds at most about twice this (hardening #11 items 9 and 12).
+    # buffered span, and of the batch in flight), so large off-heap binaries count too. The
+    # spans sent to the writer and not yet taken in are bounded by the same number
+    # (writer_bytes below), so one instance holds at most about twice this (hardening #11
+    # items 9 and 12, #12 review 13).
     max_writer_bytes: [type: :pos_integer, default: 33_554_432],
     # One span, by :erlang.external_size/1 after redaction and the max_field_bytes bound
     # (hardening #11 item 11).
@@ -144,7 +145,9 @@ defmodule Cupel.Config do
 
     opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
 
-    struct!(__MODULE__, [writer_bytes: :counters.new(1, [:write_concurrency])] ++ opts)
+    # Not :write_concurrency: Cupel.Writer's gate adds and then reads, which needs reads
+    # that see every add before them (hardening #12 review 4).
+    struct!(__MODULE__, [writer_bytes: :counters.new(1, [])] ++ opts)
   end
 
   def validate!(opts) do

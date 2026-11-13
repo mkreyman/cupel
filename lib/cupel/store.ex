@@ -46,8 +46,9 @@ defmodule Cupel.Store do
   each idempotent, so a retry after a partial success writes only what is missing. Spans
   `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. A chunk the database
   refuses with a data error (SQLSTATE class 22, 23 or 54) or that cannot be encoded is
-  written again one row at a time, and the rows refused alone are counted as `invalid` too,
-  so no row can make the writer retry a batch forever. Options: `:config` (default: the
+  split in halves and each half written again, down to single rows, and the rows refused
+  alone are counted as `invalid` too, so no row can make the writer retry a batch forever,
+  and one refused row among n costs about 2 log2(n) round trips. Options: `:config` (default: the
   instance started as `Cupel`, else `{:error, :not_started}`), `:timeout` per chunk
   (default 15,000 ms).
   """
@@ -81,30 +82,26 @@ defmodule Cupel.Store do
     end)
   end
 
-  # Any other failure propagates to wrap/1, and the writer retries the whole batch: rows a
-  # row-by-row pass already wrote are skipped then by ON CONFLICT DO NOTHING.
+  # A chunk refused with a data error is split in halves and each half written again, down
+  # to the single rows refused alone, so k bad rows among n cost O(k log n) round trips, not
+  # n, and a refused row fits the writer's insert deadline (hardening #12 review 3). Any
+  # other failure propagates to wrap/1, and the writer retries the whole batch: rows an
+  # earlier half already wrote are skipped then by ON CONFLICT DO NOTHING.
   defp insert_chunk(chunk, repo, repo_opts) do
     {count, _} = repo.insert_all(Span, chunk, repo_opts)
     {count, 0}
   rescue
     e ->
-      if data_error?(e), do: insert_rows(chunk, repo, repo_opts), else: reraise(e, __STACKTRACE__)
+      if data_error?(e), do: bisect(chunk, repo, repo_opts), else: reraise(e, __STACKTRACE__)
   end
 
-  defp insert_rows(chunk, repo, repo_opts) do
-    Enum.reduce(chunk, {0, 0}, fn row, {inserted, refused} ->
-      case insert_row(row, repo, repo_opts) do
-        {:ok, count} -> {inserted + count, refused}
-        :refused -> {inserted, refused + 1}
-      end
-    end)
-  end
+  defp bisect([_row], _repo, _repo_opts), do: {0, 1}
 
-  defp insert_row(row, repo, repo_opts) do
-    {count, _} = repo.insert_all(Span, [row], repo_opts)
-    {:ok, count}
-  rescue
-    e -> if data_error?(e), do: :refused, else: reraise(e, __STACKTRACE__)
+  defp bisect(chunk, repo, repo_opts) do
+    {left, right} = Enum.split(chunk, div(length(chunk), 2))
+    {left_inserted, left_refused} = insert_chunk(left, repo, repo_opts)
+    {right_inserted, right_refused} = insert_chunk(right, repo, repo_opts)
+    {left_inserted + right_inserted, left_refused + right_refused}
   end
 
   # A refusal that depends on the rows, not on the database's health: data exceptions

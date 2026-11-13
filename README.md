@@ -74,8 +74,9 @@ children = [
 
 Spans are written in batches, at most a second after they end. A script or release task
 that exits right after its work calls `Cupel.flush()` first. While the database is
-unreachable Cupel buffers up to `max_writer_bytes` (default 32 MiB) and drops the oldest
-spans past it; size it for the node, since an instance can hold about twice that.
+unreachable Cupel buffers up to `max_writer_bytes` (default 32 MiB, the batch being
+inserted included) and drops the oldest spans past it; size it for the node, since an
+instance can hold about twice that (the buffer, and the spans on their way to it).
 
 ## Redaction
 
