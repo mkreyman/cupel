@@ -115,3 +115,16 @@ All notable changes to this project are documented in this file. The format foll
 - `query_sql`'s statement check treats `E'...'` as an escape string only when the `E`
   stands alone, so `date'...'` and `x.e'...'` are read as plain literals (review #6,
   finding 11).
+- A normal shutdown and `Cupel.Writer.flush/2` during a retry backoff send the buffer at
+  once instead of dropping it (review #6, finding 1).
+- `Cupel.Writer.flush/2` past its deadline returns `{:error, :timeout}` and leaves a healthy
+  insert in flight to finish, and `flush(server, :infinity)` works; each insert is still
+  bounded by `writer_insert_timeout_ms` (review #6, finding 4).
+- A `:scope` given as an integer or an atom is stored as its string; any other non-string
+  value records nothing and emits `[:cupel, :internal_error]` instead of falling back to the
+  parent's scope (review #6, finding 2).
+- The `:name` option refuses `nil`, `true` and `false`, and a span's `:instance` of `true`
+  or `false` is ignored like `nil` (review #6, finding 3).
+- A truncated struct, tuple or other value that is not plain JSON is stored as a marker
+  without a `"head"`, so content a redactor left unchanged never reaches storage; a plain
+  JSON value's head is the start of its JSON (review #6, finding 7).

@@ -316,6 +316,80 @@ defmodule Cupel.InstrumentationTest do
     assert y.scope == nil
   end
 
+  describe "a given :scope that is not a string" do
+    setup do
+      inst = :"cupel_scope_#{System.unique_integer([:positive])}"
+      test = self()
+      id = {__MODULE__, inst}
+
+      :telemetry.attach(
+        id,
+        [:cupel, :internal_error],
+        fn _, _, metadata, _ ->
+          if metadata.name == inst, do: send(test, {:internal_error, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      %{inst: inst}
+    end
+
+    test "an integer or an atom is stored as its string", %{sink: sink, inst: inst} do
+      Cupel.trace("r", [sink: sink, scope: 42, instance: inst], fn ->
+        Cupel.span("c", [sink: sink, scope: :tenant_7], fn -> :ok end)
+        Cupel.record_llm_call(%{model: "m", scope: 9, sink: sink})
+      end)
+
+      [c, llm, root] = collect(3)
+      assert root.scope == "42"
+      assert c.scope == "tenant_7"
+      assert llm.scope == "9"
+      refute_received {:internal_error, _}
+    end
+
+    test "any other value drops the span with an internal error, never the parent's scope",
+         %{sink: sink, inst: inst} do
+      Cupel.trace("r", [sink: sink, scope: "3", instance: inst], fn ->
+        for bad <- [%{id: 1}, [1], 1.5, true, false, {:t, 1}] do
+          assert Cupel.span("x", [sink: sink, scope: bad], fn -> {:ran, bad} end) == {:ran, bad}
+          assert_received {:internal_error, %{function: :span, reason: reason}}
+          assert reason =~ "scope"
+
+          assert Cupel.record_llm_call(%{model: "m", scope: bad, sink: sink}) == :ok
+          assert_received {:internal_error, %{function: :record_llm_call, reason: reason}}
+          assert reason =~ "scope"
+        end
+      end)
+
+      assert [%{name: "r", scope: "3"}] = collect(1)
+      refute_received {:span, _}
+
+      assert Cupel.trace("r", [sink: sink, scope: %{}, instance: inst], fn -> :v end) == :v
+      assert_received {:internal_error, %{function: :trace, reason: reason}}
+      assert reason =~ "scope"
+      refute_received {:span, _}
+    end
+  end
+
+  test "an :instance of true or false is ignored like nil" do
+    inst = :"cupel_#{System.unique_integer([:positive])}"
+    Process.register(self(), Module.concat(inst, Writer))
+
+    Cupel.trace("r", [instance: inst], fn ->
+      Cupel.span("t", [instance: true], fn -> :ok end)
+      Cupel.record_llm_call(%{model: "m1", instance: false})
+    end)
+
+    names =
+      for _ <- 1..3 do
+        assert_receive {:"$gen_cast", {:span, span}}
+        span.name
+      end
+
+    assert Enum.sort(names) == ["llm", "r", "t"]
+  end
+
   # TC-1.6.9
   test "the default sink reaches the named instance's writer, from nested calls too" do
     inst = :"cupel_#{System.unique_integer([:positive])}"

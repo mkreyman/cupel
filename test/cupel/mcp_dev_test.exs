@@ -148,6 +148,13 @@ defmodule Cupel.MCPDevTest do
                call_tool(dev(conn), "/dev-mcp", "query_sql", %{"sql" => nil})
     end
 
+    test "a NUL byte in the SQL is a tool error naming it, not the database-down text",
+         %{conn: conn} do
+      assert {true, message} = sql(conn, "select 'a\u0000b'")
+      refute message == Load.unavailable_message()
+      assert {false, %{"rows" => [[1]]}} = sql(conn, "select 1")
+    end
+
     test "a Postgres error is a tool error with its message", %{conn: conn} do
       assert {true, message} = sql(conn, "select nope from cupel_spans")
       assert message =~ ~s(column "nope" does not exist)

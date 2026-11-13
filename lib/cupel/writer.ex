@@ -119,17 +119,26 @@ defmodule Cupel.Writer do
 
   @doc """
   Sends every buffered span now, after the insert in flight, and returns `:ok` when the
-  buffer is empty or an insert failed (the failed batch stays buffered, with its backoff).
-  Returns `{:error, :not_running}` when no writer runs under `server` and
-  `{:error, :timeout}` when the drain takes longer than `timeout`.
+  buffer is empty or an insert failed (the failed batch stays buffered, with a new
+  backoff). A backoff already running is cancelled: the buffer is sent at once. Each insert
+  is still bounded by `writer_insert_timeout_ms`, also when `timeout` is `:infinity`.
+
+  Returns `{:error, :not_running}` when no writer runs under `server`, and
+  `{:error, :timeout}` when `timeout` passes before the buffer is empty. An insert still in
+  flight at that moment is not stopped: it completes (or times out) as it would have without
+  the call, and what is still buffered is sent by the writer's own schedule.
   """
   @spec flush(GenServer.server(), timeout()) :: :ok | {:error, :not_running | :timeout}
-  def flush(server, timeout \\ 5_000) do
-    GenServer.call(server, {:flush, timeout}, timeout + 1_000)
+  def flush(server, timeout \\ 5_000)
+      when timeout == :infinity or (is_integer(timeout) and timeout >= 0) do
+    GenServer.call(server, {:flush, timeout}, call_timeout(timeout))
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _ -> {:error, :not_running}
   end
+
+  defp call_timeout(:infinity), do: :infinity
+  defp call_timeout(timeout), do: timeout + 1_000
 
   @doc "The writer's buffer, the spans in flight and the current backoff (nil when none)."
   @spec stats(GenServer.server()) :: stats()
@@ -204,7 +213,9 @@ defmodule Cupel.Writer do
   end
 
   def handle_call({:flush, timeout}, _from, state) do
-    {:reply, :ok, drain(state, deadline(timeout))}
+    {reply, state} = drain(state, deadline(timeout), :flush)
+    # A drain cut short by the deadline leaves spans buffered: the async path takes over.
+    {:reply, reply, next(state)}
   end
 
   @impl GenServer
@@ -238,7 +249,7 @@ defmodule Cupel.Writer do
 
   @impl GenServer
   def terminate(reason, state) when reason in [:normal, :shutdown] do
-    drain(state, deadline(state.config.writer_insert_timeout_ms))
+    drain(state, deadline(state.config.writer_insert_timeout_ms), :terminate)
     :ok
   end
 
@@ -325,6 +336,8 @@ defmodule Cupel.Writer do
           batch: batch,
           count: count,
           deadline: deadline,
+          # The same bound in ms, for a synchronous drain, which cannot see the timer.
+          expires: deadline(state.config.writer_insert_timeout_ms),
           started: System.monotonic_time()
         }
 
@@ -391,43 +404,60 @@ defmodule Cupel.Writer do
 
   ## Synchronous drain (flush/2 and a normal shutdown)
 
+  defp deadline(:infinity), do: :infinity
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
+  defp remaining(:infinity), do: :infinity
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   # Waits for the insert in flight, then sends batch after batch until the buffer is empty,
-  # an insert fails, or the deadline passes. Never starts the async path.
-  defp drain(%{in_flight: %{task: task}} = state, deadline) do
-    state = await(state, task, deadline)
-    if state.in_flight == nil and state.retry_ref == nil, do: drain(state, deadline), else: state
-  end
-
-  defp drain(%{len: 0} = state, _deadline), do: state
-
-  defp drain(state, deadline) do
-    if remaining(deadline) > 0 and state.retry_ref == nil do
-      state = start_insert(state)
-
-      case state.in_flight do
-        %{task: _} -> drain(state, deadline)
-        _ -> state
-      end
-    else
-      state
+  # an insert fails, or the deadline passes; returns {:ok | {:error, :timeout}, state}.
+  # A backoff running when it starts is cancelled (its {:retry, ref} becomes stale): an
+  # explicit flush and a normal shutdown send the buffer now. A failure during the drain
+  # ends it with the new backoff. At the deadline, :terminate kills the insert in flight
+  # (shutdown is bounded) and :flush leaves it running, to settle in handle_info/2.
+  defp drain(%{in_flight: %{task: task}} = state, deadline, mode) do
+    case await(state, task, deadline, mode) do
+      {:settled, %{retry_ref: nil} = state} -> drain(state, deadline, mode)
+      {:settled, state} -> {:ok, state}
+      {:running, state} -> {{:error, :timeout}, state}
     end
   end
 
-  defp await(state, task, deadline) do
-    case Task.yield(task, remaining(deadline)) do
+  defp drain(%{len: 0} = state, _deadline, _mode), do: {:ok, state}
+
+  defp drain(state, deadline, mode) do
+    if remaining(deadline) == 0 do
+      {{:error, :timeout}, state}
+    else
+      state = start_insert(%{state | retry_ref: nil})
+
+      case state.in_flight do
+        %{task: _} -> drain(state, deadline, mode)
+        _ -> {:ok, state}
+      end
+    end
+  end
+
+  # The wait is bounded by the drain's deadline and by the insert's own timeout, whichever
+  # comes first; only the insert's timeout makes it a failure outside a shutdown.
+  defp await(state, task, deadline, mode) do
+    insert_left = remaining(state.in_flight.expires)
+    wait = min(remaining(deadline), insert_left)
+
+    case Task.yield(task, wait) do
       {:ok, result} ->
-        settle(state, result)
+        {:settled, settle(state, result)}
 
       {:exit, reason} ->
-        settle(state, {:error, {:exit, reason}})
+        {:settled, settle(state, {:error, {:exit, reason}})}
+
+      nil when mode == :terminate or insert_left <= wait ->
+        kill(state, task)
+        {:settled, settle(state, {:error, :timeout})}
 
       nil ->
-        kill(state, task)
-        settle(state, {:error, :timeout})
+        {:running, state}
     end
   end
 
@@ -470,6 +500,10 @@ defmodule Cupel.Writer do
 
   # Each of input, output and attributes larger than max_field_bytes is replaced with a
   # marker holding its size and a head, so one huge prompt never fills the buffer or a row.
+  # A non-binary's size is that of its inspect/2 text. Its head is the start of its JSON
+  # only when it is plain JSON (plain_json?/1); any other value (a struct, a tuple), which a
+  # redactor may have passed through unchanged and which the store would refuse whole, gets
+  # no head, so the marker never carries its content to storage.
   defp truncate_fields(span, max) do
     Enum.reduce([:input, :output, :attributes], span, fn key, acc ->
       case acc do
@@ -484,15 +518,48 @@ defmodule Cupel.Writer do
   end
 
   defp truncate(value, max) do
-    text = inspect(value, limit: :infinity, printable_limit: :infinity)
-    if byte_size(text) > max, do: marker(text, max), else: value
+    bytes = byte_size(inspect(value, limit: :infinity, printable_limit: :infinity))
+
+    cond do
+      bytes <= max -> value
+      plain_json?(value) -> json_marker(value, bytes, max)
+      true -> %{"cupel.truncated" => true, "bytes" => bytes}
+    end
   end
 
   # The head is copied, so the marker does not keep the whole original binary alive.
   defp marker(binary, max) do
-    head = binary |> binary_part(0, max) |> utf8_prefix(3) |> :binary.copy()
-    %{"cupel.truncated" => true, "bytes" => byte_size(binary), "head" => head}
+    %{"cupel.truncated" => true, "bytes" => byte_size(binary), "head" => head(binary, max)}
   end
+
+  defp json_marker(value, bytes, max) do
+    case Jason.encode(value) do
+      {:ok, json} -> %{"cupel.truncated" => true, "bytes" => bytes, "head" => head(json, max)}
+      {:error, _} -> %{"cupel.truncated" => true, "bytes" => bytes}
+    end
+  end
+
+  defp head(binary, max) do
+    binary |> binary_part(0, min(max, byte_size(binary))) |> utf8_prefix(3) |> :binary.copy()
+  end
+
+  # Maps with string or atom keys, lists, strings, numbers, booleans and nil, at any depth:
+  # the shapes every bundled redactor walks. No struct, tuple or other atom.
+  defp plain_json?(value)
+       when is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value),
+       do: true
+
+  defp plain_json?(list) when is_list(list), do: plain_list?(list)
+
+  defp plain_json?(map) when is_map(map) and not is_struct(map),
+    do: Enum.all?(map, fn {k, v} -> (is_binary(k) or is_atom(k)) and plain_json?(v) end)
+
+  defp plain_json?(_), do: false
+
+  # By hand rather than Enum.all?/2, which raises on an improper list.
+  defp plain_list?([]), do: true
+  defp plain_list?([head | tail]), do: plain_json?(head) and plain_list?(tail)
+  defp plain_list?(_improper_tail), do: false
 
   # Drops the bytes of a character cut at the end (at most 3), so the head is valid UTF-8
   # whenever the original was.

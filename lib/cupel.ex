@@ -122,6 +122,12 @@ defmodule Cupel do
   (inherited from the parent span; default nil and `Cupel`), `:input`, `:model`,
   `:provider`, `:attributes` (a map) and `:sink` (a 1-arity function that receives the
   span map; default the writer of `:instance`).
+
+  A `:scope` is stored as a string: a string as given, an integer or an atom (other than
+  `true` and `false`) as `to_string/1` of it, and `nil` as no scope. Any other value (a map,
+  a list, a float, a boolean, a tuple) is never replaced by the parent's scope: the span is
+  not recorded, `[:cupel, :internal_error]` is emitted with a reason naming the scope, and
+  the function still runs.
   """
   @type span_opts :: keyword()
 
@@ -176,8 +182,10 @@ defmodule Cupel do
   may carry `:provider`, `:input`, `:output`, `:input_tokens`, `:output_tokens`, `:cost`,
   `:duration_us` (default 0), `:started_at` (default now minus the duration), `:error`
   (which makes the status `:error`), `:name` (default `"llm"`), `:scope`, `:instance`,
-  `:sink`; any other key goes into the attributes. Returns `:ok`, or
-  `{:error, {:missing, :model}}` without sending anything.
+  `:sink`; any other key goes into the attributes. `:scope` follows the rule of
+  `t:span_opts/0`: a value that rule refuses records nothing and emits
+  `[:cupel, :internal_error]`. Returns `:ok`, or `{:error, {:missing, :model}}` without
+  sending anything.
 
       Cupel.record_llm_call(%{model: "gpt-5", input_tokens: 120, output_tokens: 40, duration_us: 950_000})
   """
@@ -205,7 +213,14 @@ defmodule Cupel do
 
   defp send_llm_call(fields) do
     parent = Context.current()
-    {scope, instance} = inherit(fields, parent)
+
+    case inherit(fields, parent) do
+      {:ok, scope, instance} -> send_llm_call(fields, parent, scope, instance)
+      {:error, reason, instance} -> InternalError.emit(instance, :record_llm_call, :error, reason)
+    end
+  end
+
+  defp send_llm_call(fields, parent, scope, instance) do
     duration_us = non_neg_int(Map.get(fields, :duration_us))
 
     started_at =
@@ -268,31 +283,42 @@ defmodule Cupel do
   defp open_span(function, name, opts) do
     InternalError.safely(instance_hint(opts), function, :error, fn ->
       parent = if function == :span, do: Context.current()
-      {scope, instance} = inherit(Map.new(opts), parent)
-      trace_id = if parent, do: parent.trace_id, else: Context.new_id(16)
 
-      ctx = %Context{
-        trace_id: trace_id,
-        span_id: Context.new_id(8),
-        scope: scope,
-        instance: instance
-      }
+      case inherit(Map.new(opts), parent) do
+        {:ok, scope, instance} ->
+          push_span(function, name, opts, parent, scope, instance)
 
-      previous = Context.stack()
-      :ok = Context.put_stack([%{ctx: ctx, fields: %{}} | previous])
-
-      {:ok,
-       %{
-         function: function,
-         name: name,
-         opts: opts,
-         parent: parent,
-         ctx: ctx,
-         previous: previous,
-         started_at: now(),
-         started: System.monotonic_time()
-       }}
+        {:error, reason, instance} ->
+          InternalError.emit(instance, function, :error, reason)
+          :error
+      end
     end)
+  end
+
+  defp push_span(function, name, opts, parent, scope, instance) do
+    trace_id = if parent, do: parent.trace_id, else: Context.new_id(16)
+
+    ctx = %Context{
+      trace_id: trace_id,
+      span_id: Context.new_id(8),
+      scope: scope,
+      instance: instance
+    }
+
+    previous = Context.stack()
+    :ok = Context.put_stack([%{ctx: ctx, fields: %{}} | previous])
+
+    {:ok,
+     %{
+       function: function,
+       name: name,
+       opts: opts,
+       parent: parent,
+       ctx: ctx,
+       previous: previous,
+       started_at: now(),
+       started: System.monotonic_time()
+     }}
   end
 
   defp close_span(%{ctx: ctx, previous: previous} = run, outcome) do
@@ -374,18 +400,30 @@ defmodule Cupel do
   end
 
   # :scope and :instance come from the options when given, else from the parent context.
-  defp inherit(fields, parent), do: {scope(fields, parent), instance(fields, parent)}
+  # A given scope that cannot be stored is {:error, reason}: the caller drops the span and
+  # reports it, rather than recording it under the parent's scope (another tenant's).
+  defp inherit(fields, parent) do
+    instance = instance(fields, parent)
+
+    case scope(fields, parent) do
+      {:ok, scope} -> {:ok, scope, instance}
+      {:error, reason} -> {:error, reason, instance}
+    end
+  end
 
   defp scope(fields, parent) do
     case Map.fetch(fields, :scope) do
-      {:ok, scope} when is_binary(scope) or is_nil(scope) -> scope
-      _ -> parent && parent.scope
+      :error -> {:ok, parent && parent.scope}
+      {:ok, scope} when is_binary(scope) or is_nil(scope) -> {:ok, scope}
+      {:ok, scope} when is_integer(scope) -> {:ok, Integer.to_string(scope)}
+      {:ok, scope} when is_atom(scope) and not is_boolean(scope) -> {:ok, Atom.to_string(scope)}
+      {:ok, scope} -> {:error, {:invalid_scope, scope}}
     end
   end
 
   defp instance(fields, parent) do
     case Map.get(fields, :instance) do
-      instance when is_atom(instance) and not is_nil(instance) -> instance
+      instance when is_atom(instance) and instance not in [nil, true, false] -> instance
       _ when is_nil(parent) -> Cupel
       _ -> parent.instance
     end

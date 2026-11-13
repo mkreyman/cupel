@@ -38,6 +38,20 @@ defmodule Cupel.ConfigTest do
       end
     end
 
+    test "refuses nil, true or false as :name" do
+      for bad <- [nil, true, false] do
+        assert_raise ArgumentError,
+                     "Cupel option :name must be an atom other than nil, true or false, got: #{inspect(bad)}",
+                     fn -> Config.validate!(repo: Cupel.Test.Repo, name: bad) end
+      end
+
+      assert %Config{name: :mine} = Config.validate!(repo: Cupel.Test.Repo, name: :mine)
+
+      assert_raise ArgumentError, ~r/:name/, fn ->
+        Cupel.start_link(repo: Cupel.Test.Repo, name: nil)
+      end
+    end
+
     test "refuses a non-keyword list" do
       assert_raise ArgumentError, fn -> Config.validate!([:repo]) end
       assert_raise ArgumentError, fn -> Config.validate!(%{repo: Cupel.Test.Repo}) end
