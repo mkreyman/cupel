@@ -334,3 +334,6 @@ All notable changes to this project are documented in this file. The format foll
   most 1,024 bytes, refused in the changeset before any query; a name that overflowed the
   unique index used to read as "unavailable". The dashboard's name field and the MCP
   `dataset_name` argument state the limit (hardening, #11 item 23)
+- `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
+  the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
+  (hardening, #11 item 25)

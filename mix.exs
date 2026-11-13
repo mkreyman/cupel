@@ -41,7 +41,7 @@ defmodule Cupel.MixProject do
     [
       {:ecto_sql, "~> 3.14"},
       {:postgrex, "~> 0.22"},
-      {:phoenix_live_view, "~> 1.2"},
+      {:phoenix_live_view, "~> 1.2.0"},
       # Cupel.MCP.Plug is a Plug; phoenix already brings plug, so this fetches nothing new.
       {:plug, "~> 1.20"},
       {:jason, "~> 1.4"},
