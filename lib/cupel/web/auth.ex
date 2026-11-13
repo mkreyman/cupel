@@ -12,7 +12,8 @@ defmodule Cupel.Web.Auth do
   # until a full reload (G27). A session older than "cupel_session_max_age" seconds mounts
   # with no scopes, so the view loads nothing, and a handle_params hook redirects it to
   # the URL it asked for with a full page load, where the resolver decides again. The same
-  # hook checks the age on every later patch.
+  # hook checks the age on every later patch, and a handle_event hook halts every event of
+  # an expired session before the view's handler runs, so a page left open writes nothing.
 
   import Phoenix.Component, only: [assign: 2]
 
@@ -231,6 +232,11 @@ defmodule Cupel.Web.Auth do
                :cupel_session_age,
                :handle_params,
                &reload_expired(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_session_age_events,
+               :handle_event,
+               &refuse_expired_event(&1, &2, &3, session)
              )}
 
           {:error, :not_started} ->
@@ -248,9 +254,25 @@ defmodule Cupel.Web.Auth do
   # The handle_params hook: a session that was expired at mount, or has expired since,
   # reloads the URL it is on with a full page load (redirect/2, not navigate), which runs
   # the host's pipeline and the resolver again.
+  # It also keeps the URL the view is on, which the handle_event hook reloads.
   defp reload_expired(_params, uri, socket, session) do
+    path = local_path(uri)
+
     if socket.assigns.cupel_session_expired or not fresh?(session) do
-      {:halt, Phoenix.LiveView.redirect(socket, to: local_path(uri))}
+      {:halt, Phoenix.LiveView.redirect(socket, to: path)}
+    else
+      {:cont, assign(socket, cupel_url: path)}
+    end
+  end
+
+  # The handle_event hook: an event from a page left open past the max age (Add to
+  # dataset, delete example, or any other) is halted before the view's handler runs, so
+  # nothing is written, and the page reloads in full as above. handle_params always runs
+  # before the first event, so @cupel_url is set; the mount path is the fallback.
+  defp refuse_expired_event(_event, _params, socket, session) do
+    if socket.assigns.cupel_session_expired or not fresh?(session) do
+      to = Map.get(socket.assigns, :cupel_url) || socket.assigns.cupel_path
+      {:halt, Phoenix.LiveView.redirect(socket, to: to)}
     else
       {:cont, socket}
     end

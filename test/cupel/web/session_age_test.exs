@@ -5,7 +5,7 @@ defmodule Cupel.Web.SessionAgeTest do
   # the test's own Agent clock (Cupel.Test.Clock), passed through the session.
   use Cupel.ConnCase, async: true
 
-  alias Cupel.Router
+  alias Cupel.{Datasets, Router, Store}
   alias Cupel.Web.Auth
 
   @t0 ~U[2026-11-12 10:00:00Z]
@@ -69,6 +69,71 @@ defmodule Cupel.Web.SessionAgeTest do
     advance(clock, 3601)
 
     assert {:error, {:redirect, %{to: "/cupel?page=2"}}} = render_patch(view, "/cupel?page=2")
+  end
+
+  # G27: a page left open past the max age writes nothing. Every event of an expired
+  # session is halted before its handler runs, and the page reloads in full.
+  describe "events of an expired session" do
+    test "add to dataset writes nothing and reloads the trace", %{conn: conn, clock: clock} do
+      span = span(scope: "t1", name: "only", input: %{"q" => "hi"})
+      assert {:ok, %{invalid: 0}} = Store.insert_all([span], config: config())
+      {:ok, dataset} = Datasets.create_dataset(dataset(scope: "t1", name: "a"), config: config())
+      path = "/cupel/traces/#{span.trace_id}"
+
+      {:ok, view, _} = live(conn, path)
+      view |> element("#add-to-dataset") |> render_click()
+      advance(clock, 3601)
+
+      assert {:error, {:redirect, %{to: ^path}}} =
+               view
+               |> form("#add-to-dataset-form", add: %{dataset: dataset.id})
+               |> render_submit()
+
+      assert {:ok, 0} = Datasets.count_examples(dataset.id, config: config())
+    end
+
+    test "a new dataset by name is not created", %{conn: conn, clock: clock} do
+      span = span(scope: "t1", name: "only")
+      assert {:ok, %{invalid: 0}} = Store.insert_all([span], config: config())
+      path = "/cupel/traces/#{span.trace_id}"
+
+      {:ok, view, _} = live(conn, path)
+      view |> element("#add-to-dataset") |> render_click()
+      advance(clock, 3601)
+
+      assert {:error, {:redirect, %{to: ^path}}} =
+               render_submit(view, "add-to-dataset-submit", %{
+                 "add" => %{"dataset" => "new", "name" => "fresh-set"}
+               })
+
+      assert Repo.aggregate(Cupel.Dataset, :count) == 0
+    end
+
+    test "delete example deletes nothing and reloads the dataset", %{conn: conn, clock: clock} do
+      {:ok, dataset} = Datasets.create_dataset(dataset(scope: "t1", name: "a"), config: config())
+      {:ok, example} = Datasets.add_example(dataset, example([]), config: config())
+      path = "/cupel/datasets/#{dataset.id}?page=1"
+
+      {:ok, view, _} = live(conn, path)
+      assert has_element?(view, "#delete-example-#{example.id}")
+      advance(clock, 3601)
+
+      assert {:error, {:redirect, %{to: ^path}}} =
+               view |> element("#delete-example-#{example.id}") |> render_click()
+
+      assert {:ok, 1} = Datasets.count_examples(dataset.id, config: config())
+    end
+
+    test "inside the max age the same delete runs", %{conn: conn, clock: clock} do
+      {:ok, dataset} = Datasets.create_dataset(dataset(scope: "t1", name: "a"), config: config())
+      {:ok, example} = Datasets.add_example(dataset, example([]), config: config())
+
+      {:ok, view, _} = live(conn, "/cupel/datasets/#{dataset.id}")
+      advance(clock, 3600)
+
+      view |> element("#delete-example-#{example.id}") |> render_click()
+      assert {:ok, 0} = Datasets.count_examples(dataset.id, config: config())
+    end
   end
 
   # G27: fresh?/1 against a fixed clock, including sessions that lack the new keys.

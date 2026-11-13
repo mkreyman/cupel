@@ -216,3 +216,6 @@ All notable changes to this project are documented in this file. The format foll
 - The stories now say what the code does for a page past the end: LiveView 1.2 applies a
   `push_patch` made inside `mount`, so a first load lands on the last page with no redirect
   (gap analysis, G32).
+- An expired dashboard session refuses events: Add to dataset, delete example and every
+  other event from a page left open past `:session_max_age` is halted before its handler
+  runs, so nothing is written, and the page reloads in full (gap analysis, G27).
