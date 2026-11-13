@@ -66,7 +66,7 @@ defmodule Cupel.Web.DatasetLive do
     do: {:noreply, socket}
 
   def handle_event("delete-example", %{"id" => id}, socket) do
-    case Datasets.delete_example(parse_id(id), opts(socket)) do
+    case Datasets.delete_example(parse_id(id), write_opts(socket)) do
       {:error, :not_found} ->
         socket = put_flash(socket, :info, @already_deleted)
         {:noreply, load(socket, socket.assigns.page)}
@@ -144,6 +144,10 @@ defmodule Cupel.Web.DatasetLive do
     %{cupel_config: config, cupel_scopes: scopes} = socket.assigns
     [config: config, scopes: scopes, timeout: config.dashboard_query_timeout]
   end
+
+  # The delete goes to the instance's own repo, never a mount's read replica.
+  defp write_opts(socket),
+    do: Keyword.put(opts(socket), :config, socket.assigns.cupel_write_config)
 
   defp result(socket, result),
     do: Load.result(socket, result, timeout_message: Load.timeout_no_range_message())

@@ -23,6 +23,7 @@ defmodule Cupel.Web.Auth do
   # :allowed_origins is cupel_mcp's only (G7): the origins a browser may call it from.
   @type access_opts :: %{
           optional(:allowed_origins) => [origin()],
+          optional(:dashboard_repo) => module() | nil,
           required(:resolver) => module() | nil,
           required(:allow_dev) => boolean(),
           required(:env) => atom(),
@@ -250,7 +251,7 @@ defmodule Cupel.Web.Auth do
 
   @doc """
   The `on_mount` hook every dashboard LiveView runs last. Assigns `@cupel_scopes`,
-  `@cupel_can_edit`, `@cupel_config`, `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
+  `@cupel_can_edit`, `@cupel_config` (reads), `@cupel_write_config` (writes), `@cupel_path` and `@cupel_live_socket_path` for an allowed viewer;
   redirects anyone else to `<path>/forbidden`. A session older than its max age mounts
   with no scopes and is redirected to its own URL with a full page load (see above).
   """
@@ -278,7 +279,8 @@ defmodule Cupel.Web.Auth do
                # until its next page load decides again.
                cupel_can_edit: not expired? and Map.get(access, "can_edit") == true,
                cupel_session_expired: expired?,
-               cupel_config: config,
+               cupel_config: read_config(config, session),
+               cupel_write_config: config,
                cupel_path: path,
                cupel_live_socket_path: socket_path,
                cupel_nav: nil
@@ -287,6 +289,11 @@ defmodule Cupel.Web.Auth do
                :cupel_session_age,
                :handle_params,
                &reload_expired(&1, &2, &3, session)
+             )
+             |> Phoenix.LiveView.attach_hook(
+               :cupel_dead_render,
+               :handle_params,
+               &skip_dead_render/3
              )
              |> Phoenix.LiveView.attach_hook(
                :cupel_session_age_events,
@@ -309,6 +316,21 @@ defmodule Cupel.Web.Auth do
       _ ->
         {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
     end
+  end
+
+  # Reads go through the mount's dashboard_repo when it has one (hardening #11 item 21); the
+  # two dashboard writes use @cupel_write_config, the instance's own repo.
+  defp read_config(config, %{"cupel_dashboard_repo" => repo}) when is_atom(repo) and repo != nil,
+    do: %{config | repo: repo}
+
+  defp read_config(config, _session), do: config
+
+  # The second handle_params hook (hardening #11 item 21): the dead (HTTP) render of a page
+  # reads nothing; it stops before the view's own handle_params, so the page renders its
+  # mount state and the connected mount, which follows at once, does the one read. The
+  # session-age hook above it still runs first, so an expired session reloads either way.
+  defp skip_dead_render(_params, _uri, socket) do
+    if Phoenix.LiveView.connected?(socket), do: {:cont, socket}, else: {:halt, socket}
   end
 
   # The handle_params hook: a session that was expired at mount, or has expired since,

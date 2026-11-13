@@ -152,7 +152,11 @@ root span is the one with no parent.
   `(example_id)` on results (the cascade when an example is deleted). An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
 - **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
-  node. The dashboard reads the database, so any node serves any trace. An experiment
+  node. The dashboard reads the database, so any node serves any trace. It reads once per
+  page view, in the connected mount (the HTTP render reads nothing), through the mount's
+  `dashboard_repo` when the host gives one (a read replica), so the dashboard can be kept
+  off the primary pool; its two writes (delete an example, add a span to a dataset) go to
+  the instance's repo. An experiment
   runs in the process that started it (a mix task or an IEx call); its results are in
   the database, so the screen shows progress from any node.
 

@@ -301,6 +301,11 @@ defmodule Cupel.Web.TraceDetailLive do
     [config: config, scopes: scopes, timeout: config.dashboard_query_timeout]
   end
 
+  # The copy goes to the instance's own repo, never a mount's read replica (hardening #11
+  # item 21); it reads the span there too, so a replica's lag cannot lose it.
+  defp write_opts(socket),
+    do: Keyword.put(read_opts(socket), :config, socket.assigns.cupel_write_config)
+
   defp dataset_result(socket, result),
     do: Load.result(socket, result, timeout_message: Load.timeout_no_range_message())
 
@@ -363,7 +368,7 @@ defmodule Cupel.Web.TraceDetailLive do
     %{trace_id: trace_id, selected: span_id} = socket.assigns
     scope = effective_scope(socket)
 
-    case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, read_opts(socket)) do
+    case Datasets.copy_span_to_named_dataset(scope, name, trace_id, span_id, write_opts(socket)) do
       {:ok, dataset, _example, outcome} ->
         added(socket, %{id: dataset.id, name: dataset.name}, outcome, true)
 
@@ -378,7 +383,7 @@ defmodule Cupel.Web.TraceDetailLive do
   defp copy(socket, dataset, new?) do
     %{trace_id: trace_id, selected: span_id} = socket.assigns
 
-    case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, read_opts(socket)) do
+    case Datasets.copy_span_to_dataset(dataset.id, trace_id, span_id, write_opts(socket)) do
       {:ok, _example, outcome} -> added(socket, dataset, outcome, new?)
       error -> copy_failed(socket, error, to_string(dataset.id))
     end

@@ -48,6 +48,15 @@ defmodule Cupel.Router do
     * `:now` - `{module, function, args}` returning the current `DateTime`, called as
       `apply(module, function, [session | args])`; the clock `:session_max_age` is measured
       with. Default `{Cupel.Web.Auth, :now, []}`, which is `DateTime.utc_now/0`.
+    * `:dashboard_repo` - an Ecto repo the dashboard reads through, such as a read replica
+      of the database Cupel writes to, so the dashboard's queries never take connections
+      from the host's primary pool. Deleting an example and adding a span to a dataset still
+      write through the instance's own `:repo`, and the page reloaded after such a write
+      reads the replica, so it can lag by the replica's delay. The host starts the repo.
+      Default: the instance's `:repo`.
+
+  A page reads the database once per page view, in the connected mount; the first (HTTP)
+  render shows the page without data.
 
   Options are validated when the router compiles; a bad one fails the compile with an
   error naming it.
@@ -66,7 +75,8 @@ defmodule Cupel.Router do
     :config,
     :live_socket_path,
     :session_max_age,
-    :now
+    :now,
+    :dashboard_repo
   ]
 
   @doc """
@@ -301,6 +311,7 @@ defmodule Cupel.Router do
     config = fetch!(opts, :config, @default_config, &mfa?/1, "a {module, function, args} tuple")
     socket = fetch!(opts, :live_socket_path, "/live", &is_binary/1, "a string")
     now = fetch!(opts, :now, @default_now, &mfa?/1, "a {module, function, args} tuple")
+    dashboard_repo = fetch!(opts, :dashboard_repo, nil, &is_atom/1, "a module")
 
     max_age =
       fetch!(
@@ -324,7 +335,8 @@ defmodule Cupel.Router do
       config: config,
       live_socket_path: socket,
       session_max_age: max_age,
-      now: now
+      now: now,
+      dashboard_repo: dashboard_repo
     }
 
     session_opts = [
@@ -366,7 +378,8 @@ defmodule Cupel.Router do
       "cupel_live_socket_path" => access.live_socket_path,
       "cupel_issued_at" => Auth.issued_at(conn, access),
       "cupel_session_max_age" => access.session_max_age,
-      "cupel_now" => access.now
+      "cupel_now" => access.now,
+      "cupel_dashboard_repo" => Map.get(access, :dashboard_repo)
     }
   end
 end

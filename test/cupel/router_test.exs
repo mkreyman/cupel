@@ -130,7 +130,8 @@ defmodule Cupel.RouterTest do
                "cupel_config" => @builder,
                "cupel_live_socket_path" => "/socket",
                "cupel_session_max_age" => 3600,
-               "cupel_now" => {Cupel.Web.Auth, :now, []}
+               "cupel_now" => {Cupel.Web.Auth, :now, []},
+               "cupel_dashboard_repo" => nil
              }
     end
   end

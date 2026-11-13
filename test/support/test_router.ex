@@ -69,6 +69,13 @@ defmodule Cupel.Test.Router do
       now: {Cupel.Test.Clock, :now, []},
       as: :cupel_edit
 
+    # Hardening #11 item 21: dashboard reads go to a read replica.
+    cupel_dashboard "/cupel-replica",
+      resolver: Cupel.Test.Resolver,
+      config: {Cupel.Test.DashboardConfig, :build, []},
+      dashboard_repo: Cupel.Test.ReplicaRepo,
+      as: :cupel_replica
+
     # The default :config builder pointed at an instance no test starts.
     cupel_dashboard "/unstarted",
       resolver: Cupel.Test.Resolver,

@@ -341,3 +341,7 @@ All notable changes to this project are documented in this file. The format foll
   datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
   tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as
   before. A failing `can_edit?/1` keeps read access and denies edit (hardening, #11 item 22)
+- Dashboard pages read the database once per page view, in the connected mount; the HTTP
+  render no longer runs the same queries first. `cupel_dashboard` takes `dashboard_repo:`,
+  an Ecto repo (a read replica) for every dashboard read; deleting an example and adding a
+  span to a dataset still write through the instance's repo (hardening, #11 item 21)
