@@ -156,6 +156,273 @@ body.cupel {
   border-color: var(--cupel-error);
 }
 
+/* The no-redactor banner (trace list). */
+.cupel-banner {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border-radius: var(--cupel-radius);
+  border: 1px solid var(--cupel-accent);
+  background: var(--cupel-accent-soft);
+  color: var(--cupel-text);
+}
+
+/* Filters: a wrapping row of labelled fields, one column on a phone. */
+.cupel-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 12px;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+}
+
+.cupel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 140px;
+  flex: 1 1 140px;
+  font-size: 13px;
+  color: var(--cupel-muted);
+}
+
+.cupel-field-wide {
+  flex: 2 1 220px;
+}
+
+.cupel-field input,
+.cupel-field select {
+  font: inherit;
+  font-size: 15px;
+  color: var(--cupel-text);
+  background: var(--cupel-bg);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  min-height: 40px;
+  padding: 6px 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+/* The table dims while a filter change loads. */
+.cupel-filters.phx-change-loading ~ .cupel-traces {
+  opacity: 0.55;
+  transition: opacity 120ms ease-in;
+}
+
+/* The trace table. */
+.cupel-traces {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--cupel-surface);
+  border: 1px solid var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  font-size: 14px;
+}
+
+.cupel-traces th,
+.cupel-traces td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--cupel-border);
+  vertical-align: middle;
+}
+
+.cupel-traces th {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cupel-muted);
+  white-space: nowrap;
+}
+
+.cupel-traces tbody tr:hover {
+  background: var(--cupel-bg);
+}
+
+.cupel-traces .cupel-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cupel-cell-name a {
+  font-weight: 600;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.cupel-cell-name a:hover {
+  text-decoration: underline;
+}
+
+.cupel-cell-started {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--cupel-muted);
+}
+
+.cupel-cell-models,
+.cupel-cell-scope {
+  overflow-wrap: anywhere;
+}
+
+.cupel-status {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cupel-muted);
+  background: var(--cupel-bg);
+  border: 1px solid var(--cupel-border);
+  white-space: nowrap;
+}
+
+.cupel-status-error {
+  color: var(--cupel-error);
+  background: var(--cupel-error-soft);
+  border-color: var(--cupel-error);
+}
+
+/* Pagination. */
+.cupel-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 16px 0 0;
+}
+
+.cupel-pager button {
+  font: inherit;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: var(--cupel-radius);
+  border: 1px solid var(--cupel-border);
+  background: var(--cupel-surface);
+  color: var(--cupel-text);
+  cursor: pointer;
+}
+
+.cupel-pager button:disabled {
+  color: var(--cupel-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+#cupel-page-info {
+  color: var(--cupel-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+/* Empty states. */
+.cupel-empty {
+  padding: 24px;
+  background: var(--cupel-surface);
+  border: 1px dashed var(--cupel-border);
+  border-radius: var(--cupel-radius);
+  color: var(--cupel-muted);
+}
+
+.cupel-empty p {
+  margin: 0 0 8px;
+}
+
+.cupel-empty a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+/* Phone width: each trace is a stacked card. Line 1 name and status; line 2 models,
+   tokens, cost and latency, then the start time and scope, wrapping as they need. */
+@media (max-width: 720px) {
+  .cupel-traces,
+  .cupel-traces tbody {
+    display: block;
+    border: 0;
+    background: none;
+  }
+
+  .cupel-traces thead {
+    display: none;
+  }
+
+  .cupel-traces tr.cupel-trace {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 12px;
+    margin: 0 0 10px;
+    padding: 4px 12px 10px;
+    background: var(--cupel-surface);
+    border: 1px solid var(--cupel-border);
+    border-radius: var(--cupel-radius);
+  }
+
+  .cupel-traces td {
+    padding: 0;
+    border: 0;
+    font-size: 13px;
+  }
+
+  .cupel-traces .cupel-num {
+    text-align: left;
+  }
+
+  .cupel-traces .cupel-cell-name {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .cupel-cell-name a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 15px;
+  }
+
+  .cupel-traces .cupel-cell-status {
+    order: 2;
+    flex: 0 0 auto;
+  }
+
+  .cupel-traces .cupel-cell-models,
+  .cupel-traces .cupel-cell-tokens,
+  .cupel-traces .cupel-cell-cost,
+  .cupel-traces .cupel-cell-latency {
+    order: 3;
+  }
+
+  /* Starts line 2: a full-width break before the models cell. */
+  .cupel-traces tr.cupel-trace::after {
+    content: "";
+    order: 2;
+    flex-basis: 100%;
+  }
+
+  .cupel-traces .cupel-cell-started,
+  .cupel-traces .cupel-cell-scope {
+    order: 4;
+    margin-top: 4px;
+    color: var(--cupel-muted);
+  }
+
+  .cupel-traces td:empty {
+    display: none;
+  }
+
+  .cupel-field {
+    flex-basis: 100%;
+  }
+}
+
 /* The 403 page. */
 .cupel-forbidden-wrap {
   max-width: 560px;

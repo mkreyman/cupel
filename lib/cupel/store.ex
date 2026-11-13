@@ -72,7 +72,8 @@ defmodule Cupel.Store do
   `:offset` (default 0), `:timeout` (default 5,000 ms), and the filters `:scope` (the
   root's scope), `:from` (inclusive) and `:to` (exclusive) on the root's `started_at`,
   `:model` (some visible span of the trace used it) and `:status` (`:error` when some
-  visible span errored, `:ok` when none did). A filter given as `nil` is not applied.
+  visible span errored, `:ok` when none did) and `:name` (the root's name contains it,
+  case-insensitively). A filter given as `nil` is not applied.
   """
   @spec list_traces(keyword()) :: {:ok, [Span.t()]} | error()
   def list_traces(opts \\ []) do
@@ -148,6 +149,68 @@ defmodule Cupel.Store do
   defp found([]), do: {:error, :not_found}
   defp found(spans), do: {:ok, spans}
 
+  @typedoc "One trace's totals over the spans the viewer can see."
+  @type totals :: %{
+          models: [String.t()],
+          total_tokens: non_neg_integer(),
+          cost: Decimal.t() | nil,
+          error?: boolean()
+        }
+
+  @doc """
+  Totals per trace for `trace_ids` (a page of at most a few hundred), in one grouped query
+  over the spans the viewer can see (`:scopes`, as `get_trace/2`): the distinct models in
+  name order, input plus output tokens, the summed cost (`nil` when every visible span's
+  cost is `nil`) and whether any visible span errored. A trace with no visible span is
+  absent from the map. Options: `:config`, `:scopes`, `:timeout`.
+  """
+  @spec trace_totals([String.t()], keyword()) :: {:ok, %{String.t() => totals()}} | error()
+  def trace_totals(trace_ids, opts \\ []) when is_list(trace_ids) do
+    case {trace_ids, scopes(opts)} do
+      {[], _} ->
+        {:ok, %{}}
+
+      {_, []} ->
+        {:ok, %{}}
+
+      {trace_ids, scopes} ->
+        config = config(opts)
+
+        query =
+          from(s in Span,
+            as: :span,
+            where: s.trace_id in ^trace_ids,
+            group_by: s.trace_id,
+            select: {
+              s.trace_id,
+              fragment("array_agg(DISTINCT ?) FILTER (WHERE ? IS NOT NULL)", s.model, s.model),
+              type(
+                sum(coalesce(s.input_tokens, 0) + coalesce(s.output_tokens, 0)),
+                :integer
+              ),
+              sum(s.cost),
+              fragment("bool_or(?)", s.status == ^:error)
+            }
+          )
+          |> visible_spans(scopes)
+
+        wrap(fn ->
+          rows = config.repo.all(query, repo_opts(opts, config, @read_timeout))
+          {:ok, Map.new(rows, &totals_row/1)}
+        end)
+    end
+  end
+
+  defp totals_row({trace_id, models, tokens, cost, error?}) do
+    {trace_id,
+     %{
+       models: Enum.sort(models || []),
+       total_tokens: tokens || 0,
+       cost: cost,
+       error?: error? == true
+     }}
+  end
+
   ## Queries
 
   defp traces_query(opts, scopes) do
@@ -158,7 +221,17 @@ defmodule Cupel.Store do
     |> filter_to(opts[:to])
     |> filter_model(opts[:model], scopes)
     |> filter_status(opts[:status], scopes)
+    |> filter_name(opts[:name])
   end
+
+  # The root's name contains `name`, case-insensitively; LIKE's wildcards and its escape
+  # character in the search text match themselves.
+  defp filter_name(query, name) when is_binary(name) and name != "" do
+    pattern = "%" <> String.replace(name, ["\\", "%", "_"], &("\\" <> &1)) <> "%"
+    where(query, [span: s], ilike(s.name, ^pattern))
+  end
+
+  defp filter_name(query, _), do: query
 
   defp restrict_roots(query, :all), do: query
   defp restrict_roots(query, scopes), do: where(query, [span: s], s.scope in ^scopes)
@@ -259,7 +332,7 @@ defmodule Cupel.Store do
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
   # :raise), with the instance's prefix.
-  @store_opts [:config, :scopes, :scope, :from, :to, :model, :status, :limit, :offset]
+  @store_opts [:config, :scopes, :scope, :from, :to, :model, :status, :name, :limit, :offset]
 
   defp repo_opts(opts, config, default_timeout) do
     opts

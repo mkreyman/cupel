@@ -30,3 +30,10 @@ All notable changes to this project are documented in this file. The format foll
   (default 30 days) every `:prune_interval`, at most 5,000 rows per statement, locking with
   `FOR UPDATE SKIP LOCKED` so several nodes prune together safely, and reports each run as
   `[:cupel, :pruner, :run]` (US-1.9).
+- The trace list at the dashboard's mount root: one row per trace with its models, status,
+  tokens, cost, latency, start time and scope, counted over the viewer's scopes only;
+  filters for scope, model, status, time range and name kept in the URL; 50 per page; empty
+  states that tell "nothing recorded yet" from "nothing matches" from "nothing recent"; the
+  no-redactor banner; and a flash that keeps the last rows when the database is slow or
+  unreachable. At phone width each trace is a card. `Cupel.Store` gains a `:name` filter
+  and `trace_totals/2`; `mix dev` installs Cupel's tables and seeds demo traces (US-1.11).
