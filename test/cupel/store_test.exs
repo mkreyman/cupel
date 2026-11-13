@@ -119,6 +119,16 @@ defmodule Cupel.StoreTest do
       assert Store.insert_all([span(%{})], config: cfg) == {:error, :unavailable}
     end
 
+    # Design principle 6: no started instance degrades, it never raises. No test starts an
+    # instance under the default name Cupel, so the default lookup misses here.
+    test "with no :config and no instance started as Cupel, every call is :not_started" do
+      assert Cupel.Config.fetch(Cupel) == :error
+      assert Store.list_traces() == {:error, :not_started}
+      assert Store.count_traces() == {:error, :not_started}
+      assert Store.get_trace("abc") == {:error, :not_started}
+      assert Store.insert_all([span(%{})]) == {:error, :not_started}
+    end
+
     test "an exception that is not a database error is not swallowed" do
       cfg = config(repo: Cupel.Test.FailingRepo)
 

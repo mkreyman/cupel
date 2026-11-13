@@ -11,7 +11,8 @@ defmodule Cupel.Store do
   # :model and :status filters look only at spans the viewer can see. Any other :scopes
   # value is treated as an empty list, so a bad value never widens what a viewer sees.
   #
-  # Database failures come back as {:error, :timeout | :unavailable}; nothing raises.
+  # Database failures come back as {:error, :timeout | :unavailable}, and a call with no
+  # :config while no instance is started as {:error, :not_started}; nothing raises.
 
   import Ecto.Query
 
@@ -25,34 +26,38 @@ defmodule Cupel.Store do
   @page_size 50
   @max_page_size 200
 
-  @type error :: {:error, :timeout | :unavailable}
+  @typedoc """
+  `:not_started` when no `:config` is given and no instance runs under `Cupel`;
+  `:timeout` when the query ran past its timeout; `:unavailable` for any other database
+  or connection failure.
+  """
+  @type error :: {:error, :not_started | :timeout | :unavailable}
   @type scopes :: :all | [String.t()]
 
   @doc """
   Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
   each idempotent, so a retry after a partial success writes only what is missing. Spans
   `Cupel.Span.to_row/1` rejects are skipped and counted as `invalid`. Options: `:config`
-  (default `Cupel.Config.get/0`), `:timeout` per chunk (default 15,000 ms).
+  (default: the instance started as `Cupel`, else `{:error, :not_started}`), `:timeout`
+  per chunk (default 15,000 ms).
   """
   @spec insert_all([map()], keyword()) ::
           {:ok, %{inserted: non_neg_integer(), invalid: non_neg_integer()}} | error()
   def insert_all(spans, opts \\ []) when is_list(spans) do
     {rows, invalid} = to_rows(spans)
 
-    case rows do
-      [] ->
-        {:ok, %{inserted: 0, invalid: invalid}}
+    with [_ | _] <- rows,
+         {:ok, config} <- config(opts) do
+      repo_opts =
+        repo_opts(opts, config, @insert_timeout) ++
+          [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
 
-      rows ->
-        config = config(opts)
-
-        repo_opts =
-          repo_opts(opts, config, @insert_timeout) ++
-            [on_conflict: :nothing, conflict_target: [:trace_id, :span_id]]
-
-        wrap(fn ->
-          {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
-        end)
+      wrap(fn ->
+        {:ok, %{inserted: insert_chunks(rows, config.repo, repo_opts), invalid: invalid}}
+      end)
+    else
+      [] -> {:ok, %{inserted: 0, invalid: invalid}}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -76,21 +81,19 @@ defmodule Cupel.Store do
   """
   @spec list_traces(keyword()) :: {:ok, [Span.t()]} | error()
   def list_traces(opts \\ []) do
-    case scopes(opts) do
-      [] ->
-        {:ok, []}
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        opts
+        |> traces_query(scopes)
+        |> order_by([span: s], desc: s.started_at, desc: s.id)
+        |> limit(^limit(opts))
+        |> offset(^offset(opts))
 
-      scopes ->
-        config = config(opts)
-
-        query =
-          opts
-          |> traces_query(scopes)
-          |> order_by([span: s], desc: s.started_at, desc: s.id)
-          |> limit(^limit(opts))
-          |> offset(^offset(opts))
-
-        wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+      wrap(fn -> {:ok, config.repo.all(query, repo_opts(opts, config, @read_timeout))} end)
+    else
+      :none -> {:ok, []}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -100,14 +103,13 @@ defmodule Cupel.Store do
   """
   @spec count_traces(keyword()) :: {:ok, non_neg_integer()} | error()
   def count_traces(opts \\ []) do
-    case scopes(opts) do
-      [] ->
-        {:ok, 0}
-
-      scopes ->
-        config = config(opts)
-        query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
-        wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query = opts |> traces_query(scopes) |> select([span: s], count(s.id))
+      wrap(fn -> {:ok, config.repo.one(query, repo_opts(opts, config, @read_timeout))} end)
+    else
+      :none -> {:ok, 0}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -120,26 +122,24 @@ defmodule Cupel.Store do
   def get_trace(trace_id, opts \\ [])
 
   def get_trace(trace_id, opts) when is_binary(trace_id) do
-    case scopes(opts) do
-      [] ->
-        {:error, :not_found}
+    with {:ok, scopes} <- visible_scopes(opts),
+         {:ok, config} <- config(opts) do
+      query =
+        from(s in Span,
+          as: :span,
+          where: s.trace_id == ^trace_id,
+          order_by: [asc: s.started_at, asc: s.id]
+        )
+        |> visible_spans(scopes)
 
-      scopes ->
-        config = config(opts)
-
-        query =
-          from(s in Span,
-            as: :span,
-            where: s.trace_id == ^trace_id,
-            order_by: [asc: s.started_at, asc: s.id]
-          )
-          |> visible_spans(scopes)
-
-        wrap(fn ->
-          query
-          |> config.repo.all(repo_opts(opts, config, @read_timeout))
-          |> found()
-        end)
+      wrap(fn ->
+        query
+        |> config.repo.all(repo_opts(opts, config, @read_timeout))
+        |> found()
+      end)
+    else
+      :none -> {:error, :not_found}
+      {:error, :not_started} = error -> error
     end
   end
 
@@ -229,8 +229,23 @@ defmodule Cupel.Store do
 
   defp config(opts) do
     case Keyword.get(opts, :config) do
-      %Config{} = config -> config
-      _ -> Config.get()
+      %Config{} = config -> {:ok, config}
+      _ -> default_config()
+    end
+  end
+
+  defp default_config do
+    case Config.fetch(Cupel) do
+      {:ok, config} -> {:ok, config}
+      :error -> {:error, :not_started}
+    end
+  end
+
+  # :none when the viewer can see no scope at all, so the read answers without a query.
+  defp visible_scopes(opts) do
+    case scopes(opts) do
+      [] -> :none
+      scopes -> {:ok, scopes}
     end
   end
 
