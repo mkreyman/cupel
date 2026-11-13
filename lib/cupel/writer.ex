@@ -7,8 +7,13 @@ defmodule Cupel.Writer do
   # receiving and enforcing its bound while the database is slow.
   #
   # Bounded in three places: the caller drops when the writer's mailbox is past max_queue,
-  # the buffer drops its oldest spans past writer_buffer_size, and an insert that does not
-  # answer within writer_insert_timeout_ms is killed and counted as a failure. Failures
+  # the buffer drops its oldest spans past writer_buffer_size spans or max_writer_bytes
+  # bytes, and an insert that does not answer within writer_insert_timeout_ms is killed and
+  # counted as a failure. The byte bound is a counter the writer keeps: each buffered span
+  # carries its :erlang.external_size/1, taken once after truncation and pricing, added on
+  # buffer and subtracted when it leaves (sent or dropped). Process.info(:memory) is not
+  # used for it because it does not count off-heap binaries, which is where large prompts
+  # live. Failures
   # back off through Cupel.Backoff with jitter; a retried batch is the same, already
   # redacted spans, and Store.insert_all/2 is ON CONFLICT DO NOTHING, so a batch whose
   # first attempt did commit is stored once.
@@ -65,8 +70,9 @@ defmodule Cupel.Writer do
   Hands `span_map` to the writer and returns `:ok` at once. Options: `:server` (default
   `Cupel.Writer`), `:instance` (default `Cupel`, for the telemetry metadata), `:max_queue`
   (default 10,000 messages), `:max_span_bytes` (default 1 MiB, by
-  `:erlang.external_size/1`) and `:max_writer_bytes` (default 256 MiB, the writer
-  process's `:memory`).
+  `:erlang.external_size/1`) and `:max_writer_bytes` (default 256 MiB, compared with the
+  writer process's `:memory`, its heap and mailbox; the writer bounds its buffer by
+  `config.max_writer_bytes` on its own count, see `Cupel.Config`).
 
   The span is dropped before it is sent, emitting `[:cupel, :writer, :dropped]` with
   `%{count: 1}`, with reason `:not_running` when no writer runs, `:too_large` when the
@@ -145,8 +151,10 @@ defmodule Cupel.Writer do
        insert_fun: Keyword.get(opts, :insert_fun, &Cupel.Store.insert_all/2),
        rand: Keyword.get(opts, :rand, &:rand.uniform/1),
        send_after: Keyword.get(opts, :send_after, &Process.send_after/3),
+       # Buffered spans as {span, bytes}, oldest first; bytes is their sum.
        queue: :queue.new(),
        len: 0,
+       bytes: 0,
        in_flight: nil,
        failures: 0,
        backoff_ms: nil,
@@ -165,10 +173,17 @@ defmodule Cupel.Writer do
         # after that and before buffering, so a retry never reprices.
         bounded = truncate_fields(redacted, state.config.max_field_bytes)
         {priced, warned} = Cost.apply(bounded, state.config.prices, state.warned)
+        size = :erlang.external_size(priced)
         was_empty = state.len == 0
 
         state =
-          %{state | queue: :queue.in(priced, state.queue), len: state.len + 1, warned: warned}
+          %{
+            state
+            | queue: :queue.in({priced, size}, state.queue),
+              len: state.len + 1,
+              bytes: state.bytes + size,
+              warned: warned
+          }
           |> trim()
           |> schedule_tick_if(was_empty)
 
@@ -232,14 +247,30 @@ defmodule Cupel.Writer do
 
   ## Buffer
 
-  defp trim(%{len: len, config: %{writer_buffer_size: bound}} = state) when len > bound do
-    excess = len - bound
-    {_dropped, queue} = :queue.split(excess, state.queue)
-    emit_dropped(state, excess, :buffer_full)
-    %{state | queue: queue, len: bound}
+  # Drops the oldest spans while the buffer is past writer_buffer_size spans or
+  # max_writer_bytes bytes, and reports them as one :buffer_full event.
+  defp trim(state) do
+    case drop_oldest(state, 0) do
+      {state, 0} ->
+        state
+
+      {state, dropped} ->
+        emit_dropped(state, dropped, :buffer_full)
+        state
+    end
   end
 
-  defp trim(state), do: state
+  defp drop_oldest(%{config: config} = state, dropped)
+       when state.len > config.writer_buffer_size or state.bytes > config.max_writer_bytes do
+    {{:value, {_span, size}}, queue} = :queue.out(state.queue)
+
+    drop_oldest(
+      %{state | queue: queue, len: state.len - 1, bytes: state.bytes - size},
+      dropped + 1
+    )
+  end
+
+  defp drop_oldest(state, dropped), do: {state, dropped}
 
   defp schedule_tick_if(%{flush_ref: nil} = state, true) do
     ref = make_ref()
@@ -276,7 +307,8 @@ defmodule Cupel.Writer do
     count = min(state.len, state.config.writer_batch_size)
     {batch, rest} = :queue.split(count, state.queue)
     batch = :queue.to_list(batch)
-    state = %{state | queue: rest, len: state.len - count}
+    sent = batch |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+    state = %{state | queue: rest, len: state.len - count, bytes: state.bytes - sent}
 
     case spawn_insert(state, batch) do
       {:ok, task} ->
@@ -307,7 +339,8 @@ defmodule Cupel.Writer do
   defp spawn_insert(state, batch) do
     %{insert_fun: fun, config: config} = state
     opts = [config: config, timeout: config.writer_insert_timeout_ms]
-    {:ok, Task.Supervisor.async_nolink(state.task_supervisor, fn -> fun.(batch, opts) end)}
+    spans = Enum.map(batch, &elem(&1, 0))
+    {:ok, Task.Supervisor.async_nolink(state.task_supervisor, fn -> fun.(spans, opts) end)}
   catch
     :exit, _ -> :error
   end
@@ -340,6 +373,7 @@ defmodule Cupel.Writer do
           | in_flight: nil,
             queue: :queue.join(:queue.from_list(in_flight.batch), state.queue),
             len: state.len + in_flight.count,
+            bytes: state.bytes + (in_flight.batch |> Enum.map(&elem(&1, 1)) |> Enum.sum()),
             failures: failures,
             backoff_ms: backoff,
             retry_ref: retry_ref

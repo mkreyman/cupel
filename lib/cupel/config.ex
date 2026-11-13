@@ -26,6 +26,9 @@ defmodule Cupel.Config do
     # US-1.18: crash isolation. Each stored field is bounded; the work tree restarts at most
     # max_restarts times in max_seconds, then the Guardian restarts it with backoff.
     max_field_bytes: [type: :pos_integer, default: 65_536],
+    # The writer's buffer, by the bytes it counts itself (:erlang.external_size/1 of each
+    # buffered span), so large off-heap binaries count too.
+    max_writer_bytes: [type: :pos_integer, default: 268_435_456],
     max_restarts: [type: :non_neg_integer, default: 3],
     max_seconds: [type: :pos_integer, default: 5],
     restart_backoff_min_ms: [type: :pos_integer, default: 1_000],
@@ -61,6 +64,7 @@ defmodule Cupel.Config do
           writer_backoff_max_ms: pos_integer(),
           prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}},
           max_field_bytes: pos_integer(),
+          max_writer_bytes: pos_integer(),
           max_restarts: non_neg_integer(),
           max_seconds: pos_integer(),
           restart_backoff_min_ms: pos_integer(),
