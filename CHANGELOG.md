@@ -444,3 +444,37 @@ All notable changes to this project are documented in this file. The format foll
   1,000 characters) and reads one span's content on its own, so a span past the
   2,000-span list cap is found; `search_traces` counts at most 10,000 traces and adds
   `total_capped` (hardening, #11 items 18, 20)
+- `query_sql` calls only the functions on an allow list (aggregates, window, math, string,
+  JSON, date/time, array, cast and comparison functions, `current_setting`) instead of
+  refusing a deny list, so `pg_advisory_lock`, `pg_create_physical_replication_slot`,
+  `pg_stat_reset`, `pg_hba_file_rules` and every other built-in off the list are refused by
+  name, including the attribute form `(42::bigint).pg_advisory_lock`; the plan check uses
+  the same list (hardening, #11 item 26, item 27).
+- `query_sql` refuses an operator defined in Cupel's schema, and a type whose input, cast
+  or domain check runs a function outside `pg_catalog`, before the statement is planned:
+  PostgreSQL ran such code while planning, and an inlined one left no trace in the plan
+  (hardening, #11 item 30).
+- `query_sql` cuts each row to 8,192 characters of its JSON text inside PostgreSQL, so a
+  huge value no longer reaches the BEAM before the 4,000-character cut; a cut row comes
+  back as that text with "…" and the result counts it in `rows_cut`. Values are now
+  PostgreSQL's JSON forms: an interval, uuid or bytea as Postgres text instead of Elixir
+  `inspect` output (hardening, #11 item 28).
+- `query_sql` refuses, naming the setting, while `mcp_include_content` is false: its rows are
+  span content, which the other tools leave out without it. Every MCP tool error's text is
+  cut to `mcp_max_result_bytes`, as results already were (hardening, #11 item 29).
+- `Cupel.Scorers.Judge` takes the judge's last verdict (the last balanced JSON object of
+  its last fenced block, or of the whole answer), so a judge that quotes an output's own
+  `{"score": 1}` ahead of its verdict is no longer scored by the quote; each `{{input}}`,
+  `{{expected}}` and `{{output}}` now sits between `<input>`, `<expected>`, `<output>`
+  tags it cannot close, under a line saying the text inside is data (hardening, #11 item 31).
+- `mix cupel.eval` takes `--fail-on-error` (exit 2 when an example of the experiment errored
+  or timed out) and `--min-score SCORER=X`, repeatable (exit 2 when that scorer's mean is
+  below X); a `--min-score` naming no scorer of the eval exits 1 before running. Without
+  them the task still exits 0 when examples fail (hardening, #11 item 32).
+- Two runs of one experiment at once split the pending examples instead of both running
+  each one: a run claims an example with a Postgres advisory lock (on one extra connection
+  it opens with the repo's settings) before running it, and the claims end with the run
+  (hardening, #11 item 33).
+- `query_sql` no longer allows `repeat`, `lpad`, `rpad` or `array_fill`, and refuses a
+  statement whose plan is over 262,144 bytes inside PostgreSQL, so a constant the planner
+  folds never reaches the app's node whole (hardening, #11 item 28).

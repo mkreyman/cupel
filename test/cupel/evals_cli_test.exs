@@ -52,6 +52,76 @@ defmodule Cupel.EvalsCLITest do
            ]
   end
 
+  # Hardening #11 item 32: the run above has an errored example and exits 0, so CI could
+  # not fail on a broken eval.
+  describe "--fail-on-error and --min-score" do
+    test "--fail-on-error exits 2 when an example errored or timed out", %{cfg: cfg} do
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "f", "--fail-on-error"],
+               config: cfg,
+               shell: Shell
+             ) == 2
+
+      assert {:error, "1 example errored or timed out (--fail-on-error)."} in lines()
+
+      # A resumed run reports the experiment's errors, not only this run's.
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "f", "--fail-on-error"],
+               config: cfg,
+               shell: Shell
+             ) == 2
+
+      assert {:error, "1 example errored or timed out (--fail-on-error)."} in lines()
+    end
+
+    test "--min-score NAME=X exits 2 when a mean is below X", %{cfg: cfg} do
+      assert CLI.run(["Cupel.Test.SampleEval", "--name", "m1", "--min-score", "exact_match=0.9"],
+               config: cfg,
+               shell: Shell
+             ) == 2
+
+      assert {:error, "exact_match: mean 0.667 is below --min-score 0.9."} in lines()
+
+      assert CLI.run(
+               [
+                 "Cupel.Test.SampleEval",
+                 "--name",
+                 "m2",
+                 "--min-score",
+                 "exact_match=0.6",
+                 "--min-score",
+                 "fun_scorer=1"
+               ],
+               config: cfg,
+               shell: Shell
+             ) == 0
+
+      refute Enum.any?(lines(), &match?({:error, _}, &1))
+    end
+
+    test "a --min-score that names no scorer, or is not NAME=X in 0..1, exits 1 first",
+         %{cfg: cfg} do
+      assert CLI.run(["Cupel.Test.SampleEval", "--min-score", "helpful=0.5"],
+               config: cfg,
+               shell: Shell
+             ) == 1
+
+      assert [{:error, message}] = lines()
+
+      assert message ==
+               "--min-score names helpful, which is not a scorer of Cupel.Test.SampleEval " <>
+                 "(exact_match, fun_scorer)."
+
+      for bad <- ["exact_match", "exact_match=x", "exact_match=1.5", "=0.5"] do
+        assert CLI.run(["Cupel.Test.SampleEval", "--min-score", bad], config: cfg, shell: Shell) ==
+                 1,
+               bad
+
+        assert [{:error, "Usage: mix cupel.eval" <> _}] = lines()
+      end
+
+      assert experiment_count() == 0
+    end
+  end
+
   test "--concurrency and --timeout reach the run", %{cfg: cfg} do
     assert CLI.run(
              ["Cupel.Test.SampleEval", "--name", "o", "--concurrency", "1", "--timeout", "5000"],
@@ -220,6 +290,27 @@ defmodule Cupel.EvalsCLITest do
         end)
 
       assert output =~ "Cupel is not started"
+    end
+
+    test "exits 2 when --fail-on-error finds an errored example" do
+      name = unique_name()
+      start_supervised!({Cupel, name: name, repo: Repo, redactors: [Cupel.Redactor.DropKeys]})
+
+      capture_io(fn ->
+        output =
+          capture_io(:stderr, fn ->
+            assert catch_exit(
+                     EvalTask.run([
+                       "Cupel.Test.SampleEval",
+                       "--instance",
+                       Atom.to_string(name),
+                       "--fail-on-error"
+                     ])
+                   ) == {:shutdown, 2}
+          end)
+
+        assert output =~ "errored or timed out (--fail-on-error)"
+      end)
     end
 
     # G22

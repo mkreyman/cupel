@@ -135,8 +135,13 @@ end
 ```
 
 ```sh
-mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME]
+mix cupel.eval MyApp.TicketEval [--name NAME] [--concurrency 4] [--timeout 60000] [--instance NAME] \
+  [--fail-on-error] [--min-score helpful=0.8]
 ```
+
+In CI, `--fail-on-error` exits 2 when an example errored or timed out, and each
+`--min-score SCORER=X` exits 2 when that scorer's mean is below X; without them the task
+exits 0 even when examples fail.
 
 Each example's result is stored as it finishes, so running the same command again resumes
 the experiment and runs only the examples without a result. Change `task_version` (or pass
@@ -171,8 +176,9 @@ dataset), `list_experiments`, `experiment_summary` and `compare_experiments`, wh
 default returns only the examples whose scores changed between two experiments.
 `load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
 question. Span input and output, and example inputs, expected values and outputs, stay out
-of tool results unless you start Cupel with `mcp_include_content: true`, and each result
-is capped at `mcp_max_result_bytes` (default 32,768).
+of tool results unless you start Cupel with `mcp_include_content: true` (the dev-only
+`query_sql` refuses to run without it), and each result or error text is capped at
+`mcp_max_result_bytes` (default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with the
 loopback address (`allow_dev` lets in only a request whose host and peer address are both

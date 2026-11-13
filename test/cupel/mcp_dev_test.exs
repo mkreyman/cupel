@@ -1,3 +1,28 @@
+defmodule Cupel.MCPDevTest.MeasuringRepo do
+  @moduledoc false
+  # Cupel.Test.Repo, telling the calling process how many bytes each query's rows took in
+  # the BEAM. Selected through config.repo.
+
+  alias Cupel.Test.Repo
+
+  @spec transaction((-> term()), keyword()) :: {:ok, term()} | {:error, term()}
+  def transaction(fun, opts), do: Repo.transaction(fun, opts)
+  @spec rollback(term()) :: no_return()
+  def rollback(value), do: Repo.rollback(value)
+  @spec query!(String.t(), list(), keyword()) :: Postgrex.Result.t()
+  def query!(sql, params, opts), do: Repo.query!(sql, params, opts)
+
+  @spec query(String.t(), list(), keyword()) :: {:ok, Postgrex.Result.t()} | {:error, term()}
+  def query(sql, params, opts) do
+    result = Repo.query(sql, params, opts)
+
+    with {:ok, %{rows: rows}} when is_list(rows) <- result,
+         do: send(self(), {:rows_bytes, :erlang.external_size(rows)})
+
+    result
+  end
+end
+
 defmodule Cupel.MCPDevTest do
   use Cupel.ConnCase, async: true
 
@@ -39,14 +64,29 @@ defmodule Cupel.MCPDevTest do
 
   # The dev mount reads its config from the session too, and needs no viewer. allow_dev
   # admits only a loopback Host from a loopback peer (hardening #11 item 19); the test
-  # conn's peer is 127.0.0.1 and its host www.example.com.
-  defp dev(conn, config \\ %{}), do: viewer_conn(%{conn | host: "localhost"}, %{}, config)
+  # conn's peer is 127.0.0.1 and its host www.example.com. query_sql needs
+  # mcp_include_content on (hardening #11 item 29), so it is on unless a test says.
+  defp dev(conn, config \\ %{}),
+    do:
+      viewer_conn(
+        %{conn | host: "localhost"},
+        %{},
+        Map.merge(%{mcp_include_content: true}, config)
+      )
 
   defp sql(conn, sql, args \\ %{}, config \\ %{}),
     do: call_tool(dev(conn, config), "/dev-mcp", "query_sql", Map.put(args, "sql", sql))
 
   defp store!(spans, config \\ config()),
     do: assert({:ok, %{invalid: 0}} = Store.insert_all(spans, config: config))
+
+  defp largest_rows_bytes(largest) do
+    receive do
+      {:rows_bytes, bytes} -> largest_rows_bytes(max(bytes, largest))
+    after
+      0 -> largest
+    end
+  end
 
   defp count do
     %{rows: [[n]]} = Repo.query!("SELECT count(*) FROM cupel_spans")
@@ -148,8 +188,57 @@ defmodule Cupel.MCPDevTest do
 
       [[_, cost, started] | _] = rows
       assert cost == "0.0125"
-      assert {:ok, ~U[2026-11-01 00:00:00.000000Z], 0} = DateTime.from_iso8601(started)
+      assert {:ok, started, _offset} = DateTime.from_iso8601(started)
+      assert DateTime.compare(started, ~U[2026-11-01 00:00:00Z]) == :eq
       assert Enum.at(rows, 1) |> Enum.at(1) == nil
+    end
+
+    # Hardening #11 item 28: the LIMIT bounded rows, not bytes, so a 2 MB value per row
+    # reached the BEAM whole before the 4,000-character cut.
+    # The value is built by an aggregate, which the planner never folds into the EXPLAIN.
+    test "each row is cut in SQL, so a huge value never reaches the BEAM", %{conn: conn} do
+      measuring = %{repo: Cupel.MCPDevTest.MeasuringRepo}
+
+      sql =
+        "select string_agg(left(s.span_id, 1), '') as big, 1 as n " <>
+          "from cupel_spans s cross join generate_series(1, 100000) g " <>
+          "group by s.span_id, s.started_at order by s.started_at limit 3"
+
+      assert {false, %{"rows" => rows, "rows_cut" => 3, "row_count" => 3}} =
+               sql(conn, sql, %{}, measuring)
+
+      for [text] <- rows, do: assert(text =~ ~r/^{"big":"(.)\1{100}/)
+
+      largest = largest_rows_bytes(0)
+      assert largest < 3 * 8_192 * 2, "#{largest} bytes of rows reached the BEAM"
+
+      # A row under the cut keeps its columns, in order, duplicates included.
+      assert {false, %{"columns" => ["a", "a", "b"], "rows" => [[1, 2, %{"k" => [1, "x"]}]]}} =
+               sql(conn, ~s(select 1 as a, 2 as a, '{"k": [1, "x"]}'::jsonb as b))
+
+      refute Map.has_key?(elem(sql(conn, "select 1"), 1), "rows_cut")
+    end
+
+    # Hardening #11 item 28, plan-time half: a constant the planner folds is printed whole
+    # in EXPLAIN VERBOSE. Size-expanding functions are refused by name (above); || through
+    # nested subqueries doubles a constant per level with no function at all, so the plan
+    # itself is bounded in PostgreSQL before it is sent.
+    test "a plan over the bound is refused in SQL and never reaches the BEAM", %{conn: conn} do
+      measuring = %{repo: Cupel.MCPDevTest.MeasuringRepo}
+
+      doubling =
+        Enum.reduce(1..19, "select 'x'::text as v0", fn level, inner ->
+          "select v#{level - 1} || v#{level - 1} as v#{level} from (#{inner}) s#{level}"
+        end)
+
+      assert {true, message} = sql(conn, doubling, %{}, measuring)
+
+      assert message ==
+               "query_sql refuses a statement whose plan is over 262,144 bytes " <>
+                 "(a constant the planner folds is printed whole)."
+
+      largest = largest_rows_bytes(0)
+      assert largest < 300_000, "#{largest} bytes of rows reached the BEAM"
     end
 
     # Review #6 finding 10: a JSON null is an absent argument (AC-1.21.5).
@@ -173,7 +262,8 @@ defmodule Cupel.MCPDevTest do
       assert message =~ ~s(column "nope" does not exist)
     end
 
-    test "search_path is the instance's prefix; an interval comes back inspected", %{conn: conn} do
+    test "search_path is the instance's prefix; an interval comes back as Postgres text",
+         %{conn: conn} do
       prefix = "cupel_q_#{System.unique_integer([:positive])}"
       Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
 
@@ -188,7 +278,45 @@ defmodule Cupel.MCPDevTest do
                  prefix: prefix
                })
 
-      assert age =~ "Postgrex.Interval"
+      assert age =~ ~r/^-?(\d+ days? )?\d{2}:\d{2}:\d{2}/
+    end
+
+    # Hardening #11 item 29: rows of cupel_spans are span content, which the other tools
+    # leave out unless mcp_include_content is on.
+    test "query_sql refuses, naming the setting, while mcp_include_content is off",
+         %{conn: conn} do
+      off = %{mcp_include_content: false, repo: Cupel.Test.FailingRepo}
+
+      assert {true, message} = sql(conn, "select input from cupel_spans", %{}, off)
+      assert message =~ "mcp_include_content"
+
+      # describe_tables shows no content and stays available.
+      assert {false, %{"tables" => [_ | _]}} =
+               call_tool(
+                 dev(conn, %{mcp_include_content: false}),
+                 "/dev-mcp",
+                 "describe_tables",
+                 %{}
+               )
+    end
+
+    # A Postgres error can quote a value whole; a tool error is cut to the cap too.
+    test "a tool error's text is cut to mcp_max_result_bytes", %{conn: conn} do
+      assert {true, message} =
+               sql(
+                 conn,
+                 "select ('x' || string_agg(left(s.span_id, 1), '')) ::int " <>
+                   "from cupel_spans s cross join generate_series(1, 5000) g group by s.span_id",
+                 %{},
+                 %{
+                   mcp_include_content: true,
+                   mcp_max_result_bytes: 300
+                 }
+               )
+
+      assert message =~ "invalid input syntax"
+      assert byte_size(message) <= 300
+      assert String.ends_with?(message, "…")
     end
 
     test "an unreachable database is the dashboard's text with HTTP 200", %{conn: conn} do
@@ -241,7 +369,9 @@ defmodule Cupel.MCPDevTest do
 
     test "a slow statement is cancelled at dashboard_query_timeout", %{conn: conn} do
       assert {true, text} =
-               sql(conn, "select pg_sleep(10)", %{}, %{dashboard_query_timeout: 50})
+               sql(conn, "select count(*) from generate_series(1, 1000000000)", %{}, %{
+                 dashboard_query_timeout: 50
+               })
 
       assert text == Load.timeout_no_range_message()
     end
@@ -353,6 +483,57 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select 'pg_read_file(''/etc/passwd'')' -- lo_import(1)")
     end
 
+    # Hardening #11 items 26 and 27: a deny list leaks the next built-in. These run outside
+    # the transaction (a session advisory lock, a replication slot, reset statistics) or
+    # read the server's configuration, and none was on the deny list.
+    test "a function outside the allow list is refused before any query", %{conn: conn} do
+      failing = %{repo: Cupel.Test.FailingRepo}
+
+      for {sql, function} <- [
+            {"select pg_advisory_lock(42)", "pg_advisory_lock"},
+            {"select pg_try_advisory_lock(42)", "pg_try_advisory_lock"},
+            {"select pg_create_physical_replication_slot('cupel_x')",
+             "pg_create_physical_replication_slot"},
+            {"select pg_drop_replication_slot('cupel_x')", "pg_drop_replication_slot"},
+            {"select pg_stat_reset()", "pg_stat_reset"},
+            {"select * from pg_hba_file_rules()", "pg_hba_file_rules"},
+            {"select * from pg_show_all_file_settings()", "pg_show_all_file_settings"},
+            {"select pg_current_logfile()", "pg_current_logfile"},
+            {"select pg_switch_wal()", "pg_switch_wal"},
+            # Hardening #11 item 28: output sized by a number, folded whole into the plan.
+            {"select repeat('x', 2000000)", "repeat"},
+            {"select lpad('x', 2000000, 'y')", "lpad"},
+            {"select rpad('x', 2000000)", "rpad"},
+            {"select array_fill(1, array[2000000])", "array_fill"},
+            {"select operator(pg_catalog.+)(1, 2)", "operator"}
+          ] do
+        assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"
+        assert message == "query_sql does not allow the function #{function}.", sql
+      end
+    end
+
+    # Attribute notation calls a one-argument function without a "(" after its name:
+    # (42::bigint).pg_advisory_lock takes the lock.
+    test "a function called by attribute notation is refused", %{conn: conn} do
+      for sql <- [
+            "select (42::bigint).pg_advisory_lock",
+            "select s.pg_advisory_lock from (select 42::bigint as k) s"
+          ] do
+        assert {true, "query_sql does not allow the function pg_advisory_lock."} =
+                 sql(conn, sql),
+               sql
+      end
+
+      assert %{rows: [[0]]} =
+               Repo.query!(
+                 "select count(*)::int from pg_locks " <>
+                   "where locktype = 'advisory' and classid = 0 and objid = 42 and objsubid = 1"
+               )
+
+      # A column whose name is also a function's (name) is still a column.
+      assert {false, %{"rows" => [[_]]}} = sql(conn, "select s.name from cupel_spans s")
+    end
+
     # PostgreSQL allows bytes 0x80-0xFF in a dollar-quote tag. A lexer that did not saw
     # $é$ as code, took the ' inside it for a string, and so hid the query_to_xml call
     # from the name checks; the plan showed no relation, so all three checks passed and
@@ -413,15 +594,23 @@ defmodule Cupel.MCPDevTest do
           ~s[AS $$ BEGIN RETURN 'secret'; END $$]
       )
 
+      for sql <- [~s[select "#{schema}".host_secret()], ~s[select "#{schema}".host_secret]] do
+        assert {true, "query_sql does not allow the function host_secret."} = sql(conn, sql)
+      end
+
+      # A host function named like an allowed one (in the prefix, beside Cupel's tables)
+      # would be the one an unqualified call finds for its argument types.
+      prefix = "cupel_f_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
       Repo.query!(
-        "CREATE FUNCTION public.host_fn_#{schema}() RETURNS text LANGUAGE plpgsql " <>
-          "AS $$ BEGIN RETURN 'secret'; END $$"
+        ~s[CREATE FUNCTION "#{prefix}".lower(int) RETURNS text LANGUAGE plpgsql ] <>
+          ~s[AS $$ BEGIN RETURN 'secret'; END $$]
       )
 
-      for sql <- [~s[select "#{schema}".host_secret()], "select host_fn_#{schema}()"] do
-        assert {true, message} = sql(conn, sql), "expected a refusal: #{sql}"
-        assert message =~ "query_sql calls only PostgreSQL's built-in functions"
-      end
+      assert {true, message} = sql(conn, "select lower(1)", %{}, %{prefix: prefix})
+      assert message =~ "query_sql calls only PostgreSQL's built-in functions"
+      assert message =~ "#{prefix}.lower"
     end
 
     test "Cupel's tables with built-in functions, joins and CTEs are allowed", %{conn: conn} do
@@ -437,13 +626,93 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select coalesce(max(started_at), now()) from public.cupel_spans")
     end
 
-    test "the sql guide names every refused function" do
+    test "the sql guide names every allowed function" do
       guide = File.read!(Application.app_dir(:cupel, "priv/cupel/guides/sql.md"))
-      {exact, prefixes} = Dev.denied()
 
-      for name <- exact ++ prefixes do
+      for {_group, names} <- Dev.allowed(), name <- names do
         assert guide =~ "`#{name}`", "the sql guide does not name #{name}"
       end
+    end
+
+    # Hardening #11 item 30: an operator is a call the name checks never see, and the
+    # planner runs it while folding constants. With a LANGUAGE sql function it is inlined
+    # and leaves no trace in the plan.
+    test "an operator outside pg_catalog is refused before it runs", %{conn: conn} do
+      prefix = "cupel_o_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+      Repo.query!(~s[CREATE TABLE "#{prefix}".ran (v text)])
+
+      Repo.query!(
+        ~s[CREATE FUNCTION "#{prefix}".probe(int, int) RETURNS boolean LANGUAGE plpgsql ] <>
+          ~s[IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'host code ran'; END $$]
+      )
+
+      Repo.query!(
+        ~s[CREATE OPERATOR "#{prefix}".=== ] <>
+          ~s[(LEFTARG = int, RIGHTARG = int, FUNCTION = "#{prefix}".probe)]
+      )
+
+      assert {true, message} = sql(conn, "select 1 === 2 as x", %{}, %{prefix: prefix})
+      assert message =~ "query_sql uses only PostgreSQL's built-in operators (pg_catalog)"
+      assert message =~ "#{prefix}.==="
+
+      # pg_catalog's operators still work there.
+      assert {false, %{"rows" => [[true]]}} =
+               sql(conn, "select 1 + 1 = 2 as x", %{}, %{prefix: prefix})
+    end
+
+    # A type's input function, cast or domain check is a call the name checks never see.
+    test "a type whose functions are outside pg_catalog is refused", %{conn: conn} do
+      prefix = "cupel_t_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE FUNCTION "#{prefix}".ok(text) RETURNS boolean LANGUAGE plpgsql ] <>
+          ~s[IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'host code ran'; END $$]
+      )
+
+      Repo.query!(~s[CREATE DOMAIN "#{prefix}".checked AS text CHECK ("#{prefix}".ok(VALUE))])
+      Repo.query!(~s[CREATE DOMAIN "#{prefix}".plain AS text])
+
+      for sql <- ["select 'x'::checked", "select cast('x' as checked)", "select checked 'x'"] do
+        assert {true, message} = sql(conn, sql, %{}, %{prefix: prefix}), sql
+        assert message =~ "#{prefix}.checked is not one", sql
+      end
+
+      assert {false, %{"rows" => [["x"]]}} =
+               sql(conn, "select 'x'::plain::text", %{}, %{prefix: prefix})
+    end
+
+    test "the guide's examples and common query shapes pass the checks", %{conn: conn} do
+      guide = File.read!(Application.app_dir(:cupel, "priv/cupel/guides/sql.md"))
+      examples = Regex.scan(~r/```sql\n(.*?)```/s, guide, capture: :all_but_first)
+      assert length(examples) >= 3
+
+      shapes = [
+        "select kind, count(*) filter (where status = 'error') as errors, " <>
+          "percentile_cont(0.95) within group (order by duration_us) as p95 " <>
+          "from cupel_spans group by kind",
+        "select name, row_number() over (partition by trace_id order by started_at) " <>
+          "from cupel_spans",
+        "select case when cost > 0 then 'paid' else 'free' end, extract(epoch from started_at), " <>
+          "coalesce(model, 'none'), attributes ->> 'x', input #> '{a}', cast(cost as numeric(10, 2)) " <>
+          "from cupel_spans where scope is distinct from 'x' and kind in ('llm', 'tool')",
+        "select k, count(*) from cupel_spans s, jsonb_object_keys(s.attributes) as k group by k",
+        "select exists (select 1 from cupel_spans), array(select span_id from cupel_spans), " <>
+          "date_trunc('day', now() at time zone 'utc')::date, 'x'::varchar(3), now() - interval '1 day'"
+      ]
+
+      for sql <- Enum.map(examples, &hd/1) ++ shapes do
+        assert {false, %{"rows" => _}} = sql(conn, sql), sql
+      end
+    end
+
+    test "an alias's or a CTE's column list is not a call", %{conn: conn} do
+      assert {false, %{"rows" => [[3]]}} =
+               sql(conn, "select max(n) from generate_series(1, 3) as g(n)")
+
+      assert {false, %{"rows" => [[1]]}} =
+               sql(conn, "with recursive r(n) as (select 1) select n from r")
     end
 
     test "EXPLAIN and SHOW are refused: the statement runs as a subquery", %{conn: conn} do
@@ -509,15 +778,26 @@ defmodule Cupel.MCPDevTest do
   end
 
   describe "values" do
-    test "uuid bytes, other bytes and structs" do
-      uuid =
-        <<0xA0, 0xEE, 0xBC, 0x99, 0x9C, 0x0B, 0x4E, 0xF8, 0xBB, 0x6D, 0x6B, 0xB9, 0xBD, 0x38,
-          0x0A, 0x11>>
-
-      assert Dev.value(uuid) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
-      assert Dev.value(<<0xFF, 0xFE>>) == inspect(<<0xFF, 0xFE>>)
+    test "a fraction is an exact string, at any depth" do
       assert Dev.value(%{"a" => [Decimal.new("1.50")]}) == %{"a" => ["1.5"]}
-      assert Dev.value(~D[2026-11-12]) == "2026-11-12"
+      assert Dev.value(Jason.OrderedObject.new([{"b", Decimal.new("0.10")}])) == %{"b" => "0.1"}
+      assert Dev.value(7) == 7
+    end
+
+    test "uuid, bytea, interval and timestamp columns come back as Postgres text",
+         %{conn: conn} do
+      assert {false, %{"rows" => [[uuid, bytes, interval, at]]}} =
+               sql(
+                 conn,
+                 "select 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '\\x0102'::bytea, " <>
+                   "interval '1 day 2 hours', timestamptz '2026-11-12 10:00:00+00'"
+               )
+
+      assert uuid == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+      assert bytes == "\\x0102"
+      assert interval == "1 day 02:00:00"
+      assert {:ok, at, _} = DateTime.from_iso8601(at)
+      assert DateTime.compare(at, ~U[2026-11-12 10:00:00Z]) == :eq
     end
 
     test "a text payload over the cap becomes the note" do

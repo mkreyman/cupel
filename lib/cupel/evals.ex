@@ -37,6 +37,9 @@ defmodule Cupel.Evals do
   alias Cupel.Store
 
   @page_size 500
+
+  # How long one claim query may take on the run's claims connection.
+  @claim_timeout 15_000
   @read_timeout 5_000
   @stopped_after 300_000
   @list_page_size 50
@@ -69,6 +72,15 @@ defmodule Cupel.Evals do
   result. A run that ends while an example still has none (an overlapping run is still
   filling it, or it was added after this run read its pages) leaves `finished_at` nil,
   and the run that stores the last missing result sets it.
+
+  Each example is claimed (a Postgres advisory lock on one connection the run opens with
+  the repo's settings, outside its pool) before it runs, so two runs of one experiment at
+  once split the pending examples and none runs twice. The claims end with the run, also
+  when it crashes; a run that cannot take a claim ends with `{:error, :unavailable}`.
+  The claim is a session advisory lock, so the claims connection must reach PostgreSQL
+  itself: when the repo points at PgBouncer in transaction mode, each claim and its
+  release can land on different server sessions and claims silently stop excluding one
+  another. Give such a host's eval runs a repo configured with a direct URL.
 
   `task_fun` gets the example's input (a map; a copied span's non-map input arrives as
   `%{"value" => v}`, see `Cupel.Example.unwrap/1`) and returns `{:ok, output}` or
@@ -189,7 +201,8 @@ defmodule Cupel.Evals do
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
-      stats = stream(experiment, dataset, task_fun, run_opts, sup, config)
+      claims = start_claims(sup, config)
+      stats = stream(experiment, dataset, task_fun, run_opts, {sup, claims}, config)
       finished = finish!(experiment, dataset, opts, config)
       {:ok, %{finished | stats: Map.put(stats, :skipped, skipped)}}
     after
@@ -268,10 +281,13 @@ defmodule Cupel.Evals do
     end
   end
 
-  defp stream(experiment, dataset, task_fun, run_opts, sup, config) do
+  defp stream(experiment, dataset, task_fun, run_opts, {sup, claims}, config) do
     zero = %{run: 0, errors: 0, timeouts: 0}
 
-    examples = pending_examples(experiment.id, dataset.id, run_opts.page_size, config)
+    examples =
+      experiment.id
+      |> pending_examples(dataset.id, run_opts.page_size, config)
+      |> Stream.filter(&claim(claims, experiment.id, &1.id, config))
 
     sup
     |> Task.Supervisor.async_stream_nolink(
@@ -286,8 +302,128 @@ defmodule Cupel.Evals do
     |> Enum.reduce(zero, fn element, stats ->
       outcome = outcome(element, run_opts.timeout)
       # The status stored, which a failed redaction turns into :error.
-      count(stats, store!(experiment, outcome, config))
+      status = store!(experiment, outcome, config)
+      release(claims, experiment.id, outcome.example_id, config)
+      count(stats, status)
     end)
+  end
+
+  ## Claims (hardening #11 item 33)
+  #
+  # Two runs of one experiment at once each read the same pending examples, so without a
+  # claim each task and judge call was paid twice. Before an example runs, the run takes
+  # a session advisory lock on (experiment, example) with pg_try_advisory_lock; an example
+  # another run holds, or one stored since this run read its page, is left alone. The lock
+  # is released once the result is stored.
+  #
+  # The locks live on a connection of their own, opened by one process per run under the
+  # run's task supervisor, not on the repo's pool: a pooled connection goes back to the
+  # pool between queries (a session lock would stay behind on it), and a long checkout
+  # would give the run's own queries no timeout and, under a host's Ecto sandbox, block
+  # every other query of the test. The claims therefore end with the run: on return,
+  # raise or crash the supervisor stops that process, its connection closes and Postgres
+  # drops every lock it held. A lost connection is not reopened (backoff_type: :stop), so
+  # the next claim fails and the run ends as a database failure that the next run
+  # resumes, never running unclaimed. A slow claim fails after @claim_timeout. Locks held
+  # by a crashed node's connection last until Postgres notices the socket is gone; until
+  # then those examples are skipped, the experiment stays unfinished, and a later run
+  # fills them.
+  defp start_claims(sup, config) do
+    {:ok, pid} = Task.Supervisor.start_child(sup, fn -> hold_claims(config) end)
+    pid
+  end
+
+  defp hold_claims(config) do
+    # Trapped, so the supervisor's shutdown and the connection's end are messages: this
+    # process returns normally and its linked connection closes with it.
+    Process.flag(:trap_exit, true)
+
+    case connect_claims(config.repo) do
+      {:ok, conn} -> serve_claims(conn)
+      _ -> :ok
+    end
+  end
+
+  # A repo whose config/0 is missing or raises leaves the run without claims: the first
+  # claim finds no process and ends the run as unavailable.
+  defp connect_claims(repo) do
+    Postgrex.start_link(claims_options(repo))
+  rescue
+    _ -> :error
+  end
+
+  defp serve_claims(conn) do
+    receive do
+      {:"$gen_call", from, {:query, sql, params}} ->
+        GenServer.reply(from, claims_query(conn, sql, params))
+        serve_claims(conn)
+
+      {:EXIT, _pid, _reason} ->
+        :ok
+    end
+  end
+
+  defp claims_query(conn, sql, params) do
+    Postgrex.query(conn, sql, params, timeout: @claim_timeout)
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  # The host repo's connection settings, as one connection outside its pool.
+  defp claims_options(repo) do
+    repo.config()
+    |> Keyword.drop([:name, :pool, :pool_size, :pool_count, :log, :telemetry_prefix])
+    |> Keyword.merge(pool_size: 1, backoff_type: :stop)
+  end
+
+  defp claim(claims, experiment_id, example_id, config) do
+    case claims_call(claims, "pg_try_advisory_lock", claim_key(config, experiment_id, example_id)) do
+      {:ok, %{rows: [[true]]}} ->
+        if stored?(experiment_id, example_id, config) do
+          release(claims, experiment_id, example_id, config)
+          false
+        else
+          true
+        end
+
+      {:ok, %{rows: [[false]]}} ->
+        false
+
+      other ->
+        # Ends the run; Store.guard/1 returns it as {:error, :unavailable}.
+        exit({:cupel_claim, other})
+    end
+  end
+
+  # Best effort: a lock this misses ends with the claims connection at the end of the run.
+  defp release(claims, experiment_id, example_id, config) do
+    claims_call(claims, "pg_advisory_unlock", claim_key(config, experiment_id, example_id))
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp claims_call(claims, function, {class, key}) do
+    GenServer.call(
+      claims,
+      {:query, "SELECT #{function}($1::int4, $2::int4)", [class, key]},
+      @claim_timeout + 1_000
+    )
+  end
+
+  # The two-int4 lock key: the class names Cupel's claims in the instance's prefix (two
+  # prefixes in one database never share one), the key hashes (experiment, example). Two
+  # examples whose hashes collide only make one of them wait for a later run.
+  defp claim_key(config, experiment_id, example_id) do
+    {:erlang.phash2({:cupel_eval_claim, config.prefix}),
+     :erlang.phash2({experiment_id, example_id}, 4_294_967_296) - 2_147_483_648}
+  end
+
+  defp stored?(experiment_id, example_id, config) do
+    query =
+      from(r in Result, where: r.experiment_id == ^experiment_id and r.example_id == ^example_id)
+
+    config.repo.exists?(query, repo_opts(config))
   end
 
   defp count(stats, :ok), do: %{stats | run: stats.run + 1}
