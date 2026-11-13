@@ -72,6 +72,10 @@ defmodule Cupel do
       Logger.warning(Cupel.Redactor.no_redactor_warning(), cupel: config.name)
     end
 
-    Supervisor.init([], strategy: :one_for_one)
+    children = [
+      {Cupel.Pruner, config: config}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
   end
 end
