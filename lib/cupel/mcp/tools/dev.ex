@@ -138,9 +138,15 @@ defmodule Cupel.MCP.Tools.Dev do
   #
   # The search_path is the prefix alone (pg_catalog stays implicitly first), so an
   # unqualified name finds Cupel's table or nothing outside the prefix.
-  @denied_exact ~w(copy loread lowrite pg_stat_file pg_stat_get_activity)
-  @denied_prefixes ~w(pg_read_ pg_ls_ pg_file_ pg_logdir_ pg_logical_ lo_ dblink
-                      query_to_xml cursor_to_xml table_to_xml schema_to_xml database_to_xml)
+  # Refused because they run SQL from a string (the plan check cannot see the inner
+  # statement), read files, large objects, other databases or other sessions, or act on the
+  # server.
+  @denied_exact ~w(copy loread lowrite pg_stat_file pg_stat_get_activity ts_stat ts_rewrite
+                   pg_cancel_backend pg_terminate_backend pg_reload_conf pg_rotate_logfile
+                   pg_promote set_config)
+  @denied_prefixes ~w(pg_read_ pg_ls_ pg_file_ pg_logdir_ pg_logical_ pg_stat_get_backend_
+                      lo_ dblink query_to_xml cursor_to_xml table_to_xml schema_to_xml
+                      database_to_xml)
 
   @doc false
   # The functions query_sql refuses by name, for the guide and the story.

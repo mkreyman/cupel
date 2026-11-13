@@ -129,8 +129,10 @@ end
 ```
 
 A request that carries an `Origin` header (a browser sends one) is answered only when that
-origin's host and port are the request's own; any other gets HTTP 403, so a web page cannot
-reach a local endpoint by DNS rebinding. Agents and `curl` send no `Origin` and pass. List
+origin is listed in `allowed_origins:`, or the request's host is loopback (`localhost`,
+`127.0.0.0/8`, `::1`) and the origin is that same host and port; any other gets HTTP 403,
+so a web page cannot reach a local endpoint by DNS rebinding (a non-loopback `Host` names
+whatever the attacker's DNS points at, so it proves nothing). Agents and `curl` send no `Origin` and pass. List
 the browser origins you trust with `allowed_origins: ["https://app.example.com"]`.
 
 The trace tools are `search_traces`, `get_trace` and `usage_summary`. The eval tools are

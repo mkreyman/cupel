@@ -320,7 +320,15 @@ defmodule Cupel.MCPDevTest do
             {"select dblink('dbname=x', 'select 1')", "dblink"},
             {"select query_to_xml('select 1', true, true, '')", "query_to_xml"},
             {"select table_to_xml('cupel_spans', true, true, '')", "table_to_xml"},
-            {"select pg_stat_get_activity(null)", "pg_stat_get_activity"}
+            {"select pg_stat_get_activity(null)", "pg_stat_get_activity"},
+            {"select pg_stat_get_backend_activity(1)", "pg_stat_get_backend_activity"},
+            {"select pg_stat_get_backend_pid(1)", "pg_stat_get_backend_pid"},
+            {"select * from ts_stat('select 1')", "ts_stat"},
+            {"select ts_rewrite('a'::tsquery, 'select 1')", "ts_rewrite"},
+            {"select pg_terminate_backend(1)", "pg_terminate_backend"},
+            {"select pg_cancel_backend(1)", "pg_cancel_backend"},
+            {"select pg_reload_conf()", "pg_reload_conf"},
+            {"select set_config('search_path', 'public', false)", "set_config"}
           ] do
         assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"
         assert message == "query_sql does not allow the function #{function}.", sql
@@ -328,6 +336,15 @@ defmodule Cupel.MCPDevTest do
 
       assert {true, message} = sql(conn, ~s[select U&"\\0070g_read_file"('x')], %{}, failing)
       assert message =~ ~s(U&"...")
+
+      # ts_stat runs its SQL string itself, so the plan check never sees the inner relation:
+      # against the real database it would return every word of pg_class's names.
+      assert {true, "query_sql does not allow the function ts_stat."} =
+               sql(
+                 conn,
+                 "select * from ts_stat('select to_tsvector(''simple'', relname::text) " <>
+                   "from pg_catalog.pg_class')"
+               )
 
       # Inside a string or a comment the name is text, not a call.
       assert {false, %{"rows" => [["pg_read_file('/etc/passwd')"]]}} =

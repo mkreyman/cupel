@@ -36,10 +36,13 @@ defmodule Cupel.MCP.Plug do
 
   # G7: MCP 2025-06-18 (Streamable HTTP) says a server MUST validate Origin, so a web page
   # cannot reach a local endpoint by DNS rebinding. A request with an Origin header is
-  # served only when that origin's host and port are the request's own, or the origin is in
-  # the mount's :allowed_origins; any other (a foreign site, "null", a malformed value) gets
-  # 403 before the body is read or the resolver asked. A request without Origin (an agent,
-  # curl) passes: browsers always send it on a cross-origin POST.
+  # served only when the origin is in the mount's :allowed_origins, or the request's host is
+  # loopback (localhost, 127.0.0.0/8, ::1) and the origin is that same host and port; any
+  # other (a foreign site, "null", a malformed value) gets 403 before the body is read or
+  # the resolver asked. The Host header is not trusted on its own: under rebinding the
+  # attacker's name resolves to this server, so Host and Origin both name the attacker's
+  # site and always match. A request without Origin (an agent, curl) passes: browsers
+  # always send it on a cross-origin POST.
   @impl Plug
   def call(conn, access) do
     if origin_allowed?(conn, Map.get(access, :allowed_origins, [])),
@@ -69,7 +72,8 @@ defmodule Cupel.MCP.Plug do
       [value] ->
         case Cupel.Router.origin(value) do
           {:ok, {_scheme, host, port} = origin} ->
-            (host == Cupel.Router.host(conn.host) and port == conn.port) or origin in allowed
+            origin in allowed or
+              (loopback?(host) and host == Cupel.Router.host(conn.host) and port == conn.port)
 
           :error ->
             false
@@ -77,6 +81,17 @@ defmodule Cupel.MCP.Plug do
 
       _many ->
         false
+    end
+  end
+
+  # A host already in Cupel.Router.host/1's canonical form.
+  defp loopback?("localhost"), do: true
+
+  defp loopback?(host) do
+    case :inet.parse_strict_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      _ -> false
     end
   end
 

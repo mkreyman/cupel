@@ -779,13 +779,40 @@ defmodule Cupel.MCPTest do
                |> json_response(403)
     end
 
-    test "the request's own origin and an absent Origin pass", %{conn: conn} do
-      for origin <- ["http://www.example.com", "http://WWW.example.com:80"] do
+    test "the request's own loopback origin and an absent Origin pass", %{conn: conn} do
+      for {host, origin} <- [
+            {"localhost", "http://localhost"},
+            {"LOCALHOST", "http://localhost:80"},
+            {"127.0.0.1", "http://127.0.0.1"},
+            {"127.0.0.2", "http://127.0.0.2"}
+          ] do
         assert %{"id" => 1, "result" => %{}} =
-                 conn |> viewer() |> with_origin(origin) |> rpc("ping") |> json_response(200)
+                 %{conn | host: host}
+                 |> viewer()
+                 |> with_origin(origin)
+                 |> rpc("ping")
+                 |> json_response(200)
       end
 
       assert %{"id" => 1, "result" => %{}} = conn |> viewer() |> rpc("ping") |> json_response(200)
+    end
+
+    # DNS rebinding: the attacker's page at evil.example resolves that name to the server,
+    # so the browser sends Host and Origin both as evil.example. A non-loopback host is
+    # attacker-chosen, so matching Origin to it proves nothing; only :allowed_origins does.
+    test "an Origin equal to a non-loopback Host is refused (DNS rebinding)", %{conn: conn} do
+      for {host, origin} <- [
+            {"evil.example", "http://evil.example"},
+            {"www.example.com", "http://www.example.com"},
+            {"WWW.example.com", "http://www.example.com:80"}
+          ] do
+        assert %{"error" => %{"code" => -32_001, "message" => @cross_origin}} =
+                 %{conn | host: host}
+                 |> viewer()
+                 |> with_origin(origin)
+                 |> rpc("ping")
+                 |> json_response(403)
+      end
     end
 
     # An IPv6 host: URI drops the brackets from the Origin, while a server may report the
@@ -812,9 +839,8 @@ defmodule Cupel.MCPTest do
         assert call.(host, origin).status == 200, "#{origin} against host #{host}"
       end
 
-      assert call.("[FE80::1]", "http://[fe80::1]:4000").status == 200
-
       for {host, origin} <- [
+            {"[FE80::1]", "http://[fe80::1]:4000"},
             {"::1", "http://[::2]:4000"},
             {"::1", "http://[::1]:4001"},
             {"[::1]", "http://localhost:4000"},
@@ -840,8 +866,7 @@ defmodule Cupel.MCPTest do
 
       for origin <- [
             "https://agent.example",
-            "https://agent.example:443",
-            "http://www.example.com"
+            "https://agent.example:443"
           ] do
         assert %{"result" => %{}} =
                  conn
@@ -854,7 +879,9 @@ defmodule Cupel.MCPTest do
       for origin <- [
             "http://agent.example",
             "https://agent.example:8443",
-            "https://other.example"
+            "https://other.example",
+            # the request's own, non-loopback origin: only a listed origin counts
+            "http://www.example.com"
           ] do
         assert %{"error" => %{"code" => -32_001}} =
                  conn

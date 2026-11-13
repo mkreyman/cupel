@@ -265,16 +265,19 @@ All notable changes to this project are documented in this file. The format foll
   batch `count`, `duration`, and metadata `name`, `writer`, `reason` (a kind, never the
   error text), `attempt` and `backoff_ms` (gap analysis G6).
 - The MCP endpoint validates `Origin`, as MCP 2025-06-18 requires: a request whose `Origin`
-  host and port are not the request's own (or a `null` or malformed one) gets HTTP 403 with
+  is not listed in `allowed_origins:` and is not the request's own loopback host and port
+  (`localhost`, `127.0.0.0/8`, `::1`), or is `null` or malformed, gets HTTP 403 with
   JSON-RPC error -32001 before the resolver is asked; a request without `Origin` passes.
-  An IP host is compared in its canonical form, so `http://[::1]:4000` matches a request
-  to `::1` or `[::1]` on port 4000.
+  A non-loopback `Host` is never trusted on its own, because under DNS rebinding it names
+  the attacker's site. An IP host is compared in its canonical form, so `http://[::1]:4000`
+  matches a request to `::1` or `[::1]` on port 4000.
   `cupel_mcp` takes `allowed_origins:` to trust more browser origins (gap analysis, G7).
 - `query_sql` reads only Cupel's `cupel_*` tables in the instance's prefix: a statement
   whose plan scans the host's own tables, `pg_catalog` or `information_schema` is refused,
   as are functions outside `pg_catalog` and, before any query, built-ins that read files,
-  large objects, other sessions or other databases (`pg_read_file`, `pg_ls_dir`, `lo_*`,
-  `dblink*`, `query_to_xml` and the rest listed in the `sql` guide); `search_path` is the
+  large objects, other sessions or other databases, run SQL from a string or act on the
+  server (`pg_read_file`, `pg_ls_dir`, `lo_*`, `dblink*`, `query_to_xml`, `ts_stat`,
+  `pg_stat_get_backend_*`, `pg_terminate_backend` and the rest listed in the `sql` guide); `search_path` is the
   prefix alone, without `public` (gap analysis, G8).
 - `Cupel.Store.usage/1` joins each LLM span to its trace root only when grouping by scope
   or filtering by a scopes list (gap analysis, G9).

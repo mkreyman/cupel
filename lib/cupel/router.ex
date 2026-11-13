@@ -128,8 +128,9 @@ defmodule Cupel.Router do
   Streamable HTTP without sessions) and keeps no state between requests. Connect an agent
   with `claude mcp add --transport http cupel http://127.0.0.1:4000/cupel/mcp`.
 
-  A request with an `Origin` header is answered only when that origin's host and port are
-  the request's own, or it is listed in `:allowed_origins`; any other gets HTTP 403 with
+  A request with an `Origin` header is answered only when it is listed in
+  `:allowed_origins`, or the request's host is loopback (`localhost`, `127.0.0.0/8`, `::1`)
+  and the origin is that same host and port; any other gets HTTP 403 with
   JSON-RPC error -32001 before the resolver is asked, so a web page cannot reach the
   endpoint by DNS rebinding. A request without `Origin` (an agent, `curl`) passes.
 

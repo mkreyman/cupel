@@ -21,11 +21,13 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 - Functions: only PostgreSQL's built-ins (schema `pg_catalog`): `count`, `sum`,
   `date_trunc`, `now`, `generate_series`, `jsonb_*` and the like. A function in any other
   schema is refused, as are these built-ins, by name, quoted or not: `copy`, `loread`,
-  `lowrite`, `pg_stat_file`, `pg_stat_get_activity`, and every function whose name starts
-  with `pg_read_`, `pg_ls_`, `pg_file_`, `pg_logdir_`, `pg_logical_`, `lo_`, `dblink`,
-  `query_to_xml`, `cursor_to_xml`, `table_to_xml`, `schema_to_xml` or `database_to_xml`
-  (they read the server's files, large objects, other sessions or other databases, or
-  run SQL from a string). A `U&"..."` identifier is refused too.
+  `lowrite`, `pg_stat_file`, `pg_stat_get_activity`, `ts_stat`, `ts_rewrite`,
+  `pg_cancel_backend`, `pg_terminate_backend`, `pg_reload_conf`, `pg_rotate_logfile`,
+  `pg_promote`, `set_config`, and every function whose name starts with `pg_read_`,
+  `pg_ls_`, `pg_file_`, `pg_logdir_`, `pg_logical_`, `pg_stat_get_backend_`, `lo_`,
+  `dblink`, `query_to_xml`, `cursor_to_xml`, `table_to_xml`, `schema_to_xml` or
+  `database_to_xml` (they read the server's files, large objects, other sessions or other
+  databases, run SQL from a string, or act on the server). A `U&"..."` identifier is refused too.
 - Text inside quotes and comments is never read as a name.
 - `limit` (default 100, at most 500) caps the rows; `"truncated": true` means there were
   more. Aggregate in SQL instead of reading many rows.
