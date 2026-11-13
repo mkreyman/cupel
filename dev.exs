@@ -73,12 +73,15 @@ defmodule Demo.Seed do
   def run(_mode, now) do
     week_ago = DateTime.add(now, -7, :day)
 
-    # The trace detail spec's trace (US-1.12). Its ids are fixed and the insert is
+    # Counted before the fixed traces below go in, so an empty database gets the demo set.
+    seeded = Cupel.Store.count_traces(from: week_ago)
+
+    # The trace detail spec's traces (US-1.12). Their ids are fixed and the insert is
     # idempotent, so a reboot keeps the first copy.
     insert(agent_trace(DateTime.add(now, -120, :second)))
     insert(long_trace(DateTime.add(now, -180, :second)))
 
-    case Cupel.Store.count_traces(from: week_ago) do
+    case seeded do
       {:ok, 0} ->
         # Spread over the week, newest first; the first eight inside the last hour.
         spans =

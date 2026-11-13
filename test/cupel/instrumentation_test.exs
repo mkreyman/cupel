@@ -370,6 +370,36 @@ defmodule Cupel.InstrumentationTest do
       assert reason =~ "scope"
       refute_received {:span, _}
     end
+
+    # Review #6 lean-review: the refused span's children must not fall back to the
+    # enclosing span's scope either, in this process or one the context is attached to.
+    test "everything under a span refused for its scope is dropped too",
+         %{sink: sink, inst: inst} do
+      Cupel.trace("r", [sink: sink, scope: "3", instance: inst], fn ->
+        Cupel.span("x", [sink: sink, scope: %{id: 7}], fn ->
+          assert_received {:internal_error, %{function: :span}}
+          assert %Cupel.Context{dropped: true} = ctx = Cupel.Context.current()
+          assert Cupel.span("inner", [sink: sink], fn -> :inner end) == :inner
+          assert Cupel.record_llm_call(%{model: "m", input: "tenant 7", sink: sink}) == :ok
+
+          task =
+            Task.async(fn ->
+              Cupel.Context.attach(ctx)
+              Cupel.span("in task", [sink: sink], fn -> :ok end)
+            end)
+
+          Task.await(task)
+        end)
+
+        Cupel.span("after", [sink: sink], fn -> :ok end)
+      end)
+
+      assert [%{name: "after", scope: "3"}, %{name: "r", scope: "3"}] =
+               2 |> collect() |> Enum.sort_by(& &1.name)
+
+      refute_received {:span, _}
+      refute_received {:internal_error, _}
+    end
   end
 
   test "an :instance of true or false is ignored like nil" do

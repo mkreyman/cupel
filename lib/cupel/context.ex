@@ -27,13 +27,19 @@ defmodule Cupel.Context do
   @key :"$cupel_context"
 
   @enforce_keys [:trace_id, :span_id]
-  defstruct [:trace_id, :span_id, scope: nil, instance: Cupel]
+  defstruct [:trace_id, :span_id, scope: nil, instance: Cupel, dropped: false]
 
+  @typedoc """
+  `dropped` is true inside a span Cupel refused to record (its `:scope` could not be
+  stored): every span and LLM call opened under it, in this process or one it is attached
+  to, is dropped too, so none of them is stored under another scope.
+  """
   @type t :: %__MODULE__{
           trace_id: String.t(),
           span_id: String.t(),
           scope: String.t() | nil,
-          instance: atom()
+          instance: atom(),
+          dropped: boolean()
         }
 
   # One stack entry: the context, and for a span this process opened, the fields

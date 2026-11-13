@@ -482,6 +482,40 @@ defmodule Cupel.WriterTest do
     end
   end
 
+  # Review #6 lean-review: a flush that cancels the backoff clears backoff_ms with it, even
+  # when its own insert is still running at the deadline.
+  test "a flush that cancels a backoff reports no backoff while its insert runs" do
+    test = self()
+    {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+    insert = fn spans, _ ->
+      case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+        0 ->
+          {:error, :unavailable}
+
+        _ ->
+          send(test, {:blocked, self()})
+
+          receive do
+            :go -> {:ok, %{inserted: length(spans), invalid: 0}}
+          end
+      end
+    end
+
+    writer = start_writer(insert_fun: insert, writer_batch_size: 100)
+    Writer.enqueue(span(%{}), server: writer)
+    send(writer, :flush)
+    assert %{backoff_ms: ms} = wait_settled(writer)
+    assert is_integer(ms)
+
+    assert Writer.flush(writer, 50) == {:error, :timeout}
+    assert_receive {:blocked, task}
+    assert %{in_flight: 1, backoff_ms: nil} = Writer.stats(writer)
+
+    send(task, :go)
+    assert %{buffered: 0, in_flight: 0, backoff_ms: nil} = wait_settled(writer)
+  end
+
   # Review #6 finding 4.
   test "flush/2 past its deadline leaves a healthy insert to finish" do
     test = self()

@@ -430,7 +430,7 @@ defmodule Cupel.Writer do
     if remaining(deadline) == 0 do
       {{:error, :timeout}, state}
     else
-      state = start_insert(%{state | retry_ref: nil})
+      state = start_insert(%{state | retry_ref: nil, backoff_ms: nil})
 
       case state.in_flight do
         %{task: _} -> drain(state, deadline, mode)

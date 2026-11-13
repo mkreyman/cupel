@@ -127,7 +127,9 @@ defmodule Cupel do
   `true` and `false`) as `to_string/1` of it, and `nil` as no scope. Any other value (a map,
   a list, a float, a boolean, a tuple) is never replaced by the parent's scope: the span is
   not recorded, `[:cupel, :internal_error]` is emitted with a reason naming the scope, and
-  the function still runs.
+  the function still runs. Every `span/3` and `record_llm_call/1` inside that function
+  (also in a process that attaches its context) is dropped too, silently, so none of them
+  is stored under the enclosing span's scope.
   """
   @type span_opts :: keyword()
 
@@ -212,11 +214,19 @@ defmodule Cupel do
   def record_llm_call(_fields), do: {:error, {:missing, :model}}
 
   defp send_llm_call(fields) do
-    parent = Context.current()
+    case Context.current() do
+      # Inside a span refused for its scope: the refusal was already reported.
+      %Context{dropped: true} ->
+        :ok
 
-    case inherit(fields, parent) do
-      {:ok, scope, instance} -> send_llm_call(fields, parent, scope, instance)
-      {:error, reason, instance} -> InternalError.emit(instance, :record_llm_call, :error, reason)
+      parent ->
+        case inherit(fields, parent) do
+          {:ok, scope, instance} ->
+            send_llm_call(fields, parent, scope, instance)
+
+          {:error, reason, instance} ->
+            InternalError.emit(instance, :record_llm_call, :error, reason)
+        end
     end
   end
 
@@ -275,24 +285,50 @@ defmodule Cupel do
             :erlang.raise(kind, reason, stacktrace)
         end
 
+      {:dropped, previous} ->
+        try do
+          fun.()
+        after
+          Context.put_stack(previous)
+        end
+
       :error ->
         fun.()
     end
   end
 
+  # A span whose given :scope is refused is not recorded, and neither is any span/3 or
+  # record_llm_call/1 under it: a dropped context is pushed for the duration of fun, so its
+  # children never fall back to the enclosing span's scope (another tenant's). Under a
+  # dropped context they stay silent; the refusal was reported once.
   defp open_span(function, name, opts) do
     InternalError.safely(instance_hint(opts), function, :error, fn ->
-      parent = if function == :span, do: Context.current()
-
-      case inherit(Map.new(opts), parent) do
-        {:ok, scope, instance} ->
-          push_span(function, name, opts, parent, scope, instance)
-
-        {:error, reason, instance} ->
-          InternalError.emit(instance, function, :error, reason)
-          :error
-      end
+      # trace/3 never takes a parent, so only span/3 is dropped under a dropped context.
+      open_checked(function, name, opts, if(function == :span, do: Context.current()))
     end)
+  end
+
+  defp open_checked(_function, _name, _opts, %Context{dropped: true}), do: :error
+
+  defp open_checked(function, name, opts, parent) do
+    case inherit(Map.new(opts), parent) do
+      {:ok, scope, instance} ->
+        push_span(function, name, opts, parent, scope, instance)
+
+      {:error, reason, instance} ->
+        InternalError.emit(instance, function, :error, reason)
+        previous = Context.stack()
+
+        dropped = %Context{
+          trace_id: Context.new_id(16),
+          span_id: Context.new_id(8),
+          instance: instance,
+          dropped: true
+        }
+
+        :ok = Context.put_stack([%{ctx: dropped, fields: nil} | previous])
+        {:dropped, previous}
+    end
   end
 
   defp push_span(function, name, opts, parent, scope, instance) do

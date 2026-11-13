@@ -116,13 +116,17 @@ All notable changes to this project are documented in this file. The format foll
   stands alone, so `date'...'` and `x.e'...'` are read as plain literals (review #6,
   finding 11).
 - A normal shutdown and `Cupel.Writer.flush/2` during a retry backoff send the buffer at
-  once instead of dropping it (review #6, finding 1).
+  once instead of dropping it, and `stats/1` reports no backoff once it is cancelled
+  (review #6, finding 1).
 - `Cupel.Writer.flush/2` past its deadline returns `{:error, :timeout}` and leaves a healthy
   insert in flight to finish, and `flush(server, :infinity)` works; each insert is still
   bounded by `writer_insert_timeout_ms` (review #6, finding 4).
 - A `:scope` given as an integer or an atom is stored as its string; any other non-string
   value records nothing and emits `[:cupel, :internal_error]` instead of falling back to the
-  parent's scope (review #6, finding 2).
+  parent's scope (review #6, finding 2); every span and LLM call opened inside it is dropped
+  too, so none falls back to the enclosing scope. `Cupel.Context` gains `dropped`.
+- `mix dev` seeds its 120 demo traces on an empty database again: it counts before inserting
+  the two fixed traces.
 - The `:name` option refuses `nil`, `true` and `false`, and a span's `:instance` of `true`
   or `false` is ignored like `nil` (review #6, finding 3).
 - A truncated struct, tuple or other value that is not plain JSON is stored as a marker
