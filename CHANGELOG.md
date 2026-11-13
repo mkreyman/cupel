@@ -111,6 +111,13 @@ All notable changes to this project are documented in this file. The format foll
   `JsonMatch`. Hosts declare evals with `use Cupel.Eval, dataset: ..., scorers: [...],
   task_version: ...` (options checked at compile time) and run them with
   `mix cupel.eval MyApp.SomeEval [--name N] [--concurrency C] [--timeout MS]` (US-1.14).
+  Two scorers with the same name are refused, by `run/4` and at compile time, since the
+  second would overwrite the first one's score.
+- `Cupel.Scorers.Judge`: an LLM-judge scorer over a host-supplied `judge_fn`, with a rubric
+  whose `{{input}}`, `{{expected}}` and `{{output}}` are filled in one pass; parses
+  `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge
+  that does not answer within 30 s, and turns a judge error, raise, throw or exit into a
+  score error without failing the result. No dependency is added (US-1.15).
 
 ### Fixed
 

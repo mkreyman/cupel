@@ -20,6 +20,21 @@ defmodule Cupel.Scorer do
       (`case_sensitive: false` by default)
     * `Cupel.Scorers.JsonMatch` - the fraction of `keys:` (default every expected key) whose
       values match between a map or JSON-string output and the expected map
+    * `Cupel.Scorers.Judge` - a model judges the output against a rubric, through a
+      function the host supplies (Cupel ships no HTTP client and holds no API key):
+
+          Cupel.Scorers.Judge.new(
+            judge_fn: &MyApp.LLM.complete/1,
+            rubric: "Does {{output}} answer {{input}} as {{expected}} does?",
+            name: "helpful"
+          )
+
+      `judge_fn` gets the prompt (the rubric with `{{input}}`, `{{expected}}` and
+      `{{output}}` replaced by their JSON, then a line asking for
+      `{"score": 0..1, "reason": "..."}`) and returns `{:ok, answer_text}` or
+      `{:error, reason}`. It is killed after `:timeout` (default 30,000 ms). `new/1` raises
+      `ArgumentError` naming a missing or invalid option. Two judges in one eval need
+      distinct `:name`s (default `"judge"`).
   """
 
   @doc "Scores `output` for `example`."
