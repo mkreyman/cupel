@@ -445,6 +445,89 @@ defmodule Cupel.WriterTest do
     assert_received :hanging
   end
 
+  # Review #6 finding 1: a pending backoff never keeps a shutdown or a flush from sending.
+  describe "during a backoff" do
+    setup do
+      {insert, _agent} = scripted_insert([{:error, :unavailable}, :ok])
+      writer = start_writer(insert_fun: insert, writer_batch_size: 100)
+      Writer.enqueue(span(%{}), server: writer)
+      Writer.enqueue(span(%{}), server: writer)
+      send(writer, :flush)
+      assert_receive {:attempt, [_, _]}
+      assert %{buffered: 2, backoff_ms: ms} = wait_settled(writer)
+      assert is_integer(ms)
+      assert_receive {:scheduled, {:retry, ref}, ^ms}
+      %{writer: writer, retry: ref}
+    end
+
+    test "a shutdown sends every buffered span", %{writer: writer} do
+      stop_supervised!(writer)
+      assert_receive {:attempt, [_, _]}
+    end
+
+    test "flush/2 sends the buffer now and the old retry is stale", %{writer: w, retry: ref} do
+      assert Writer.flush(w) == :ok
+      assert_receive {:attempt, [_, _]}
+      assert Writer.stats(w) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+
+      send(w, {:retry, ref})
+      assert Writer.stats(w) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+      refute_received {:attempt, _}
+    end
+
+    test "the bare :flush message still waits for the backoff", %{writer: writer} do
+      send(writer, :flush)
+      assert %{buffered: 2, in_flight: 0} = Writer.stats(writer)
+      refute_received {:attempt, _}
+    end
+  end
+
+  # Review #6 finding 4.
+  test "flush/2 past its deadline leaves a healthy insert to finish" do
+    test = self()
+
+    blocking = fn spans, _ ->
+      send(test, {:blocked, self()})
+
+      receive do
+        :go -> {:ok, %{inserted: length(spans), invalid: 0}}
+      end
+    end
+
+    writer = start_writer(insert_fun: blocking, writer_batch_size: 1)
+    Writer.enqueue(span(%{}), server: writer)
+    assert_receive {:blocked, task}
+
+    assert Writer.flush(writer, 0) == {:error, :timeout}
+    assert Process.alive?(task)
+    assert %{in_flight: 1, backoff_ms: nil} = Writer.stats(writer)
+
+    send(task, :go)
+    assert_receive {:event, [:cupel, :writer, :flush], %{count: 1}, _}
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+  end
+
+  test "flush/2 with :infinity drains, and the insert timeout still bounds it" do
+    writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
+    for _ <- 1..3, do: Writer.enqueue(span(%{}), server: writer)
+    assert Writer.flush(writer, :infinity) == :ok
+    assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
+
+    test = self()
+
+    hanging = fn _, _ ->
+      send(test, {:hanging, self()})
+      Process.sleep(:infinity)
+    end
+
+    slow = start_writer(insert_fun: hanging, writer_insert_timeout_ms: 1, rand: & &1)
+    Writer.enqueue(span(%{}), server: slow)
+    assert Writer.flush(slow, :infinity) == :ok
+    assert_received {:hanging, task}
+    refute Process.alive?(task)
+    assert Writer.stats(slow) == %{buffered: 1, in_flight: 0, backoff_ms: 1_000}
+  end
+
   test "flush/1 drains the buffer and waits for an insert in flight" do
     writer = start_writer(insert_fun: reporting_insert(), writer_batch_size: 2)
     for _ <- 1..5, do: Writer.enqueue(span(%{}), server: writer)

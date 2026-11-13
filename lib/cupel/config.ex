@@ -185,7 +185,7 @@ defmodule Cupel.Config do
   end
 
   defp valid?(value, :module), do: is_atom(value) and not is_nil(value) and not is_boolean(value)
-  defp valid?(value, :atom), do: is_atom(value)
+  defp valid?(value, :atom), do: is_atom(value) and value not in [nil, true, false]
   defp valid?(value, :string), do: is_binary(value)
   defp valid?(value, :boolean), do: is_boolean(value)
   defp valid?(value, :pos_integer), do: is_integer(value) and value > 0
@@ -269,7 +269,7 @@ defmodule Cupel.Config do
   end
 
   defp describe(:module), do: "a module"
-  defp describe(:atom), do: "an atom"
+  defp describe(:atom), do: "an atom other than nil, true or false"
   defp describe(:string), do: "a string"
   defp describe(:boolean), do: "a boolean"
   defp describe(:pos_integer), do: "a positive integer"

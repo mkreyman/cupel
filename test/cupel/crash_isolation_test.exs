@@ -439,6 +439,66 @@ defmodule Cupel.CrashIsolationTest do
     assert byte_size(head_b) == 1_023
   end
 
+  defmodule Message do
+    @moduledoc false
+    defstruct [:role, :content]
+  end
+
+  # Review #6 finding 7: a value a redactor passed through unchanged (a struct, a tuple)
+  # gets a marker without a head, so its content never reaches storage.
+  test "an oversized struct or tuple is truncated without a head" do
+    {_name, masked} =
+      start_writer(
+        max_field_bytes: 1_024,
+        redactors: [{Cupel.Redactor.Mask, patterns: [~r/\d{3}-\d{2}-\d{4}/]}]
+      )
+
+    messages = [
+      %Message{role: "user", content: "SSN 123-45-6789 " <> String.duplicate("x", 2_000)}
+    ]
+
+    Writer.enqueue(span(%{input: messages}), server: masked)
+    assert Writer.flush(masked) == :ok
+    assert_receive {:inserted, [stored]}
+
+    assert stored.input == %{
+             "cupel.truncated" => true,
+             "bytes" => byte_size(inspect(messages, limit: :infinity, printable_limit: :infinity))
+           }
+
+    {_name, hashed} =
+      start_writer(max_field_bytes: 1_024, redactors: [{Cupel.Redactor.HashContent, salt: "s"}])
+
+    tuple = {:messages, ["SSN 123-45-6789 " <> String.duplicate("y", 2_000)]}
+    with_date = [%{"at" => ~D[2026-01-01], "text" => String.duplicate("z", 2_000)}]
+    Writer.enqueue(span(%{output: tuple, attributes: %{"d" => with_date}}), server: hashed)
+    assert Writer.flush(hashed) == :ok
+    assert_receive {:inserted, [stored]}
+    assert %{"cupel.truncated" => true, "bytes" => _} = stored.output
+    refute Map.has_key?(stored.output, "head")
+    assert %{"cupel.truncated" => true} = stored.attributes
+    refute Map.has_key?(stored.attributes, "head")
+    refute inspect(stored) =~ "123-45-6789"
+  end
+
+  test "an oversized plain map gets the head of its redacted JSON" do
+    {_name, writer} =
+      start_writer(
+        max_field_bytes: 1_024,
+        redactors: [{Cupel.Redactor.Mask, patterns: [~r/\d{3}-\d{2}-\d{4}/]}]
+      )
+
+    input = [%{role: "user", content: "SSN 123-45-6789 " <> String.duplicate("x", 2_000)}]
+    Writer.enqueue(span(%{input: input}), server: writer)
+    assert Writer.flush(writer) == :ok
+    assert_receive {:inserted, [stored]}
+
+    masked = [%{role: "user", content: "SSN [REDACTED] " <> String.duplicate("x", 2_000)}]
+    assert %{"cupel.truncated" => true, "head" => head} = stored.input
+    assert head == binary_part(Jason.encode!(masked), 0, 1_024)
+    refute head =~ "123-45-6789"
+  end
+
   test "values within max_field_bytes and nil fields are stored as given" do
     {_name, writer} = start_writer(max_field_bytes: 1_024)
     s = span(%{input: "short", output: nil, attributes: %{"k" => "v"}})
