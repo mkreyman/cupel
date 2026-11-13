@@ -16,7 +16,7 @@ if Code.ensure_loaded?(:otel_exporter) do
       * `:instance` - the name of the Cupel instance whose writer receives the spans.
         Default `Cupel`.
       * `:sink` - a one-argument function given each span map. Default: hand it to the
-        instance's writer (`Cupel.Writer`), which never blocks.
+        instance's writer, which never blocks.
 
     `export/4` never raises and always returns `:ok`: a record that cannot be mapped or
     sent is skipped and reported as `[:cupel, :internal_error]` (measurements
