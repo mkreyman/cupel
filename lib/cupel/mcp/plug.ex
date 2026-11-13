@@ -69,7 +69,7 @@ defmodule Cupel.MCP.Plug do
       [value] ->
         case Cupel.Router.origin(value) do
           {:ok, {_scheme, host, port} = origin} ->
-            (host == String.downcase(conn.host) and port == conn.port) or origin in allowed
+            (host == Cupel.Router.host(conn.host) and port == conn.port) or origin in allowed
 
           :error ->
             false

@@ -785,6 +785,53 @@ defmodule Cupel.MCPTest do
       assert %{"id" => 1, "result" => %{}} = conn |> viewer() |> rpc("ping") |> json_response(200)
     end
 
+    # An IPv6 host: URI drops the brackets from the Origin, while a server may report the
+    # request's host as "::1" or "[::1]", in any case or spelling of the same address.
+    test "an IPv6 Origin matches the request's IPv6 host and port only", %{conn: conn} do
+      access =
+        Cupel.Router.__mcp_options__(
+          [allow_dev: true, config: {Cupel.Test.DashboardConfig, :build, []}],
+          :dev,
+          "/mcp"
+        )
+
+      ping = %{"jsonrpc" => "2.0", "id" => 1, "method" => "ping"}
+
+      call = fn host, origin ->
+        conn
+        |> Map.merge(%{host: host, port: 4000, method: "POST", body_params: ping})
+        |> with_origin(origin)
+        |> MCPPlug.call(access)
+      end
+
+      for host <- ["::1", "[::1]", "[0:0:0:0:0:0:0:1]"],
+          origin <- ["http://[::1]:4000", "http://[0:0::1]:4000"] do
+        assert call.(host, origin).status == 200, "#{origin} against host #{host}"
+      end
+
+      assert call.("[FE80::1]", "http://[fe80::1]:4000").status == 200
+
+      for {host, origin} <- [
+            {"::1", "http://[::2]:4000"},
+            {"::1", "http://[::1]:4001"},
+            {"[::1]", "http://localhost:4000"},
+            {"::1", "http://[::1"}
+          ] do
+        resp = call.(host, origin)
+        assert resp.status == 403, "#{origin} against host #{host}"
+        assert %{"error" => %{"code" => -32_001}} = Jason.decode!(resp.resp_body)
+      end
+
+      # Through the router: the test adapter takes the host from an absolute URL.
+      assert %{"result" => %{}} =
+               conn
+               |> viewer()
+               |> with_origin("http://[::1]:4000")
+               |> put_req_header("content-type", "application/json")
+               |> post("http://[::1]:4000/mcp", Jason.encode!(ping))
+               |> json_response(200)
+    end
+
     test ":allowed_origins widens the check to the listed origins only", %{conn: conn} do
       ping = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => "ping"})
 

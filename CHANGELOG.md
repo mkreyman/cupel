@@ -202,6 +202,8 @@ All notable changes to this project are documented in this file. The format foll
 - The MCP endpoint validates `Origin`, as MCP 2025-06-18 requires: a request whose `Origin`
   host and port are not the request's own (or a `null` or malformed one) gets HTTP 403 with
   JSON-RPC error -32001 before the resolver is asked; a request without `Origin` passes.
+  An IP host is compared in its canonical form, so `http://[::1]:4000` matches a request
+  to `::1` or `[::1]` on port 4000.
   `cupel_mcp` takes `allowed_origins:` to trust more browser origins (gap analysis, G7).
 - `query_sql` reads only Cupel's `cupel_*` tables in the instance's prefix: a statement
   whose plan scans the host's own tables, `pg_catalog` or `information_schema` is refused,

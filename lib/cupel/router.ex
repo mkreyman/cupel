@@ -195,13 +195,27 @@ defmodule Cupel.Router do
          true <- is_binary(host) and host != "",
          true <- uri.path in [nil, ""] and is_nil(uri.query) and is_nil(uri.fragment),
          true <- is_nil(uri.userinfo) do
-      {:ok, {scheme, String.downcase(host), uri.port || URI.default_port(scheme)}}
+      {:ok, {scheme, host(host), uri.port || URI.default_port(scheme)}}
     else
       _ -> :error
     end
   end
 
   def origin(_origin), do: :error
+
+  @doc false
+  # A host as the Origin check compares it: lower-cased, an IP address without IPv6
+  # brackets and in its canonical spelling ("[0:0::1]" and "::1" are one host), so the
+  # Origin's host (URI drops the brackets) and the request's (a server may keep them) match.
+  @spec host(String.t()) :: String.t()
+  def host(host) do
+    bare = host |> String.downcase() |> String.trim_leading("[") |> String.trim_trailing("]")
+
+    case :inet.parse_strict_address(String.to_charlist(bare)) do
+      {:ok, address} -> address |> :inet.ntoa() |> to_string()
+      {:error, _} -> String.downcase(host)
+    end
+  end
 
   # Mix.env/0 of the host router's compile, or :prod where Mix is not loaded (a release
   # compiling routes at run time). Read at macro expansion, never at run time.
