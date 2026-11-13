@@ -64,3 +64,16 @@ All notable changes to this project are documented in this file. The format foll
   writer, with the scope read from a configurable attribute (`"cupel.scope"`). It compiles
   only when the host has `:opentelemetry`; a record it cannot map is skipped and reported
   as `[:cupel, :internal_error]` (US-1.7).
+- Crash isolation: `{Cupel, opts}` is a `:transient` supervisor with id `{Cupel, name}`;
+  the writer, task supervisor and pruner run in a work tree (`:max_restarts` 3 in
+  `:max_seconds` 5) that `Cupel.Guardian` restarts with backoff (`:restart_backoff_min_ms`
+  1 s to `:restart_backoff_max_ms` 5 min, reset after `:restart_stable_ms` 60 s up),
+  reporting `[:cupel, :tree, :down]` and `[:cupel, :tree, :up]`, so a fault in Cupel never
+  spends the host's restart intensity. `trace/3`, `span/3`, `annotate/1`,
+  `record_llm_call/1` and `Writer.enqueue/2` never raise from Cupel's own code and report
+  `[:cupel, :internal_error]`; enqueue drops a span over `:max_span_bytes` (1 MiB) as
+  `:too_large` and refuses a writer over `:max_writer_bytes` (256 MiB) as `:overloaded`;
+  the writer truncates input, output and attributes past `:max_field_bytes` (64 KiB) after
+  redaction, and drops its oldest buffered spans as `:buffer_full` while the bytes it
+  counts for them (`:erlang.external_size/1`, so off-heap binaries included) exceed the
+  `:max_writer_bytes` option (US-1.18).

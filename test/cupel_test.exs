@@ -53,9 +53,9 @@ defmodule CupelTest do
   end
 
   test "child_spec/1 is keyed by the instance name" do
-    assert %{id: :other, type: :supervisor} =
+    assert %{id: {Cupel, :other}, type: :supervisor, restart: :transient} =
              Cupel.child_spec(name: :other, repo: Cupel.Test.Repo)
 
-    assert %{id: Cupel} = Cupel.child_spec(repo: Cupel.Test.Repo)
+    assert %{id: {Cupel, Cupel}} = Cupel.child_spec(repo: Cupel.Test.Repo)
   end
 end

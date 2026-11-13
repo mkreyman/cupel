@@ -468,13 +468,20 @@ defmodule Cupel.WriterTest do
     start_supervised!({Cupel, name: name, repo: Cupel.Test.Repo})
 
     writer = Module.concat(name, "Writer")
-    assert is_pid(Process.whereis(writer))
+    assert is_pid(await_work_tree(name))
     assert is_pid(Process.whereis(Module.concat(name, "TaskSupervisor")))
     assert Writer.stats(writer) == %{buffered: 0, in_flight: 0, backoff_ms: nil}
 
-    # which_children lists the last started first; the task supervisor starts before the writer.
+    # The writer runs in the work tree (US-1.18). which_children lists the last started
+    # first; the task supervisor starts before the writer.
     task_sup = Module.concat(name, "TaskSupervisor")
-    ids = name |> Supervisor.which_children() |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+
+    ids =
+      Module.concat(name, "WorkTree")
+      |> Supervisor.which_children()
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.reverse()
+
     assert [^task_sup, ^writer | _] = ids
   end
 

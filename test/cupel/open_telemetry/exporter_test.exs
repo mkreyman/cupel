@@ -54,7 +54,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
         start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst, writer_buffer_size: 1})
       end)
 
-      writer = Process.whereis(Module.concat(inst, Writer))
+      writer = Cupel.Fixtures.await_work_tree(inst)
       :ok = :sys.suspend(writer)
       on_exit(fn -> if Process.alive?(writer), do: :sys.resume(writer) end)
 

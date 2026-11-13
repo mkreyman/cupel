@@ -405,6 +405,7 @@ defmodule Cupel.PrunerTest do
     test "the Cupel supervisor starts the pruner under the instance's name" do
       name = unique_name()
       start_supervised!({Cupel, name: name, repo: Repo, redactors: [Cupel.Redactor.DropKeys]})
+      await_work_tree(name)
 
       # `Pruner` is aliased to Cupel.Pruner in this file, so the bare segment is a string.
       pid = Process.whereis(Module.concat(name, "Pruner"))

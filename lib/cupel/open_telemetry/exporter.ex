@@ -255,7 +255,7 @@ if Code.ensure_loaded?(:otel_exporter) do
     end
 
     defp default_sink(instance) do
-      # Module.concat(instance, "Writer"), the name Cupel.init/1 registers; the alias
+      # Module.concat(instance, "Writer"), the name Cupel.WorkTree registers; the alias
       # Writer here would expand to Cupel.Writer.
       server = Module.concat(instance, "Writer")
 
