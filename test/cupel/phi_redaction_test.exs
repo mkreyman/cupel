@@ -59,6 +59,38 @@ defmodule Cupel.PhiRedactionTest do
     Repo.get_by!(Cupel.Span, trace_id: trace_id, name: name)
   end
 
+  # Hardening #11 item 2: with DropKeys as the only redactor, the error text and stack
+  # trace of a failed call carry no argument or matched value.
+  test "a failed trace stores the error's shape and arity, never the values" do
+    {inst, writer} = start_instance(redactors: [{Cupel.Redactor.DropKeys, keys: ["api_key"]}])
+    ssn = Enum.random([@ssn])
+
+    assert_raise FunctionClauseError, fn ->
+      Cupel.trace("lookup", [instance: inst], fn -> Lookup.by_ssn(ssn) end)
+    end
+
+    assert_raise MatchError, fn ->
+      Cupel.trace("match", [instance: inst], fn ->
+        {:ok, _} = Enum.random([{:error, %{"ssn" => ssn}}])
+      end)
+    end
+
+    assert Writer.flush(writer) == :ok
+
+    %{rows: rows} =
+      Repo.query!(
+        "SELECT row_to_json(s)::text FROM cupel_spans s WHERE name IN ('lookup', 'match')"
+      )
+
+    assert length(rows) == 2
+    for [row] <- rows, do: refute(row =~ @ssn)
+
+    lookup = Repo.get_by!(Cupel.Span, name: "lookup")
+    assert lookup.attributes["exception.stacktrace"] =~ "Lookup.by_ssn/1"
+    match = Repo.get_by!(Cupel.Span, name: "match")
+    assert match.error =~ "** (MatchError) no match of right hand side value: {:error, %{"
+  end
+
   describe "G1: HashContent covers error and attributes, end to end" do
     test "a raised error, its stacktrace, annotate keys and record_llm_call keys" do
       {inst, writer} = start_instance(redactors: [{HashContent, salt: "s"}])

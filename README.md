@@ -72,7 +72,10 @@ Cupel process or reaches the database:
 ```
 
 `Mask` and `HashContent` cover a span's input, output, attributes and error text;
-`DropKeys` removes map entries from input, output and attributes. `HashContent` keeps a
+`DropKeys` removes map entries from input, output and attributes, and does not touch error
+text. A failed span's error text and stack trace never quote the call's arguments or the
+value a match failed on (frames show arity, a `MatchError` the term's shape), but an
+exception's own message is stored as raised, cut to 1 KB. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,
 finish reason, request ids) readable. The same redactors run over the examples you add
 with `Cupel.Datasets.add_example/3` and over every stored eval result (output, error and

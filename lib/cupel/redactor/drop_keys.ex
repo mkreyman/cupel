@@ -6,9 +6,13 @@ defmodule Cupel.Redactor.DropKeys do
 
   Every map entry whose key, compared as a string, is in `:keys` is removed, at any depth of
   the span's `:input`, `:output` and `:attributes`, inside lists as well as maps. Structs
-  are values and are not walked. `:error` is a string, which has no keys, so it is never
-  touched: pair DropKeys with `Cupel.Redactor.Mask` or `Cupel.Redactor.HashContent` when
-  error text can carry sensitive values. Other fields are never touched.
+  are values and are not walked. DropKeys does not cover error text: `:error` and the
+  `"exception.stacktrace"` attribute are strings, which have no keys, so they are never
+  touched. Cupel keeps a failed call's arguments and matched values out of both (frames
+  show arity, a `MatchError` shows the term's shape), but an exception's own message is
+  stored as raised (cut to 1 KB): pair DropKeys with `Cupel.Redactor.Mask` or
+  `Cupel.Redactor.HashContent` when that text can carry sensitive values. Other fields are
+  never touched.
   """
 
   @behaviour Cupel.Redactor

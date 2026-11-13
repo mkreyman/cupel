@@ -309,3 +309,8 @@ All notable changes to this project are documented in this file. The format foll
 - `Cupel.Redactor.Mask` fails closed when a pattern hits PCRE's match or recursion limit:
   it raises `Cupel.Redactor.Mask.MatchLimitError`, so the span is dropped as
   `:redactor_error` instead of stored unmasked (hardening, #11 item 1).
+- A failed span's stack trace shows each frame's arity instead of its arguments, and its
+  error text shows the shape of the term a `MatchError`, `CaseClauseError`, `KeyError`,
+  throw or exit carried (atoms kept, other values as `<binary>`, `<integer>`, ...), with an
+  exception's own message cut to 1 KB, so a DropKeys-only setup no longer stores the
+  values the failed call handled (hardening, #11 item 2).

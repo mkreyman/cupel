@@ -39,6 +39,7 @@ defmodule Cupel do
 
   alias Cupel.Config
   alias Cupel.Context
+  alias Cupel.ErrorText
   alias Cupel.InternalError
 
   @span_fields [:model, :provider, :input, :output, :input_tokens, :output_tokens, :cost]
@@ -387,8 +388,8 @@ defmodule Cupel do
           {:ok, nil, %{}}
 
         {:error, kind, reason, stacktrace} ->
-          {:error, Exception.format_banner(kind, reason, stacktrace),
-           %{"exception.stacktrace" => format_stacktrace(stacktrace)}}
+          {:error, ErrorText.banner(kind, reason, stacktrace),
+           %{"exception.stacktrace" => ErrorText.stacktrace(stacktrace)}}
       end
 
     base = %{
@@ -526,12 +527,6 @@ defmodule Cupel do
 
   defp non_neg_int(n) when is_integer(n) and n >= 0, do: n
   defp non_neg_int(_), do: 0
-
-  defp format_stacktrace(stacktrace) do
-    Exception.format_stacktrace(stacktrace)
-  rescue
-    _ -> inspect(stacktrace)
-  end
 
   # The instance's :now clock (Cupel.Config); the system clock for an instance not started.
   defp now(instance) do

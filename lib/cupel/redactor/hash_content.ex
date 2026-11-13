@@ -32,7 +32,8 @@ defmodule Cupel.Redactor.HashContent do
   inspected reason) is hashed whole.
 
   In `:attributes`, every value is walked as above (so every string in it is hashed,
-  `"exception.stacktrace"` included, which prints a failed call's arguments) except the
+  `"exception.stacktrace"` included, which an exporter-fed span may carry with a failed
+  call's arguments) except the
   values of these top-level keys, which name the call rather than carry its content and
   stay readable:
 
