@@ -12,7 +12,6 @@ defmodule Cupel.Web.Experiments do
   @int8_max 9_223_372_036_854_775_807
 
   @not_found "This experiment does not exist, or it is outside the scopes you can see."
-  @no_scopes "Your access to Cupel covers no scopes, so there is nothing to show here. Ask whoever runs this app to grant you a scope."
 
   @doc "Rows per page on every experiments screen."
   @spec page_size() :: pos_integer()
@@ -21,10 +20,6 @@ defmodule Cupel.Web.Experiments do
   @doc "The #experiment-not-found text."
   @spec not_found() :: String.t()
   def not_found, do: @not_found
-
-  @doc "The no-scopes text (README fixed strings)."
-  @spec no_scopes() :: String.t()
-  def no_scopes, do: @no_scopes
 
   ## Paths
 

@@ -18,6 +18,7 @@ defmodule Cupel.Web.Layout do
   def nav_items do
     [
       {"Traces", "/", :traces},
+      {"Datasets", "/datasets", :datasets},
       {"Experiments", "/experiments", :experiments}
     ]
   end

@@ -119,6 +119,12 @@ All notable changes to this project are documented in this file. The format foll
   `{"score": 0..1, "reason": ...}` from a bare, fenced or chatty answer, kills a judge
   that does not answer within 30 s, and turns a judge error, raise, throw or exit into a
   score error without failing the result. No dependency is added (US-1.15).
+- Datasets screens: `<mount>/datasets` lists the datasets the viewer's scopes allow, 50 a
+  page, and `<mount>/datasets/:id` shows a dataset's examples, deletes one added by
+  mistake, and "Run experiment" shows the `use Cupel.Eval` line and the `mix cupel.eval`
+  command with copy buttons. On the trace detail screen, "Add to dataset" copies the
+  selected span into a dataset of its scope, or into a new one named in the form; a repeat
+  adds nothing. A "Datasets" link joins the navigation (US-1.16).
 - The experiments screens: `/experiments` lists the experiments the viewer's scopes allow,
   newest first, 50 per page, with a dataset filter; `/experiments/:id` shows the summary
   over all results, the run status (Finished, Running, or Stopped after 5 minutes with no

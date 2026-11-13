@@ -180,7 +180,7 @@ defmodule Cupel.Web.ExperimentListLive do
     </nav>
 
     <div :if={@empty} id="experiments-empty" class="cupel-empty">
-      <p :if={@empty == :no_scopes}>{Experiments.no_scopes()}</p>
+      <p :if={@empty == :no_scopes}>{Load.no_scopes_message()}</p>
       <p :if={@empty == :none}>{empty()}</p>
     </div>
     """

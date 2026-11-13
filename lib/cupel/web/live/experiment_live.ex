@@ -263,7 +263,7 @@ defmodule Cupel.Web.ExperimentLive do
             <option :for={x <- @others} value={x.id}>{Experiments.label(x)}</option>
           </select>
         </label>
-        <button type="submit" class="cupel-button">Compare</button>
+        <button type="submit" class="cupel-button cupel-button-primary">Compare</button>
       </form>
       <p :if={@others == []} id="compare-none" class="cupel-note">{@compare_none}</p>
 
