@@ -74,15 +74,18 @@ defmodule Cupel.Redactor.MaskTest do
                "nothing here"
     end
 
-    test "an exported regex is checked too" do
-      exported = Regex.compile!("\\d{3}-\\d{2}-\\d{4}|(a|aa)+b", [:export])
+    # Exported regexes (the E modifier) exist from Elixir 1.19; Cupel's floor is 1.17.
+    if Version.match?(System.version(), ">= 1.19.0") do
+      test "an exported regex is checked too" do
+        exported = Regex.compile!("\\d{3}-\\d{2}-\\d{4}|(a|aa)+b", [:export])
 
-      assert_raise Mask.MatchLimitError, fn ->
-        Mask.redact(span(%{input: @hostile}), patterns: [exported])
+        assert_raise Mask.MatchLimitError, fn ->
+          Mask.redact(span(%{input: @hostile}), patterns: [exported])
+        end
+
+        assert Mask.redact(span(%{input: "ssn 123-45-6789"}), patterns: [exported]).input ==
+                 "ssn [REDACTED]"
       end
-
-      assert Mask.redact(span(%{input: "ssn 123-45-6789"}), patterns: [exported]).input ==
-               "ssn [REDACTED]"
     end
   end
 

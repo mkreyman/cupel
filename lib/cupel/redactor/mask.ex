@@ -84,7 +84,15 @@ defmodule Cupel.Redactor.Mask do
     end
   end
 
+  # An exported regex (the `E` modifier, Elixir 1.19+) carries no compiled pattern until
+  # Regex.import/1 compiles it. Regex.import/1 does not exist before 1.19, and no regex is
+  # exported there, so it is called through apply/3 to compile on Cupel's 1.17 floor.
   defp compiled(%Regex{opts: opts} = regex) do
-    if :export in opts, do: Regex.re_pattern(Regex.import(regex)), else: Regex.re_pattern(regex)
+    if :export in opts do
+      # credo:disable-for-next-line Credo.Check.Refactor.Apply
+      Regex.re_pattern(apply(Regex, :import, [regex]))
+    else
+      Regex.re_pattern(regex)
+    end
   end
 end
