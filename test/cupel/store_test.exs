@@ -288,7 +288,7 @@ defmodule Cupel.StoreTest do
       assert Store.count_traces(only_a) == {:ok, 1}
       assert Store.get_trace(b, only_a) == {:error, :not_found}
       assert Store.get_trace(n, only_a) == {:error, :not_found}
-      assert {:ok, [_, _]} = Store.get_trace(a, only_a)
+      assert {:ok, %{spans: [_, _]}} = Store.get_trace(a, only_a)
 
       assert Store.list_traces(config: cfg, scopes: []) == {:ok, []}
       assert Store.count_traces(config: cfg, scopes: []) == {:ok, 0}
@@ -316,7 +316,9 @@ defmodule Cupel.StoreTest do
 
       insert!([root | children], cfg)
 
-      assert {:ok, spans} = Store.get_trace(root.trace_id, config: cfg, scopes: ["tenant-a"])
+      assert {:ok, %{spans: spans}} =
+               Store.get_trace(root.trace_id, config: cfg, scopes: ["tenant-a"])
+
       assert length(spans) == 3
     end
 
@@ -340,7 +342,7 @@ defmodule Cupel.StoreTest do
       refute root.trace_id in root_ids(Store.list_traces([{:status, :error} | only_a]))
       assert root.trace_id in root_ids(Store.list_traces([{:status, :ok} | only_a]))
 
-      assert {:ok, [visible]} = Store.get_trace(root.trace_id, only_a)
+      assert {:ok, %{spans: [visible]}} = Store.get_trace(root.trace_id, only_a)
       assert visible.span_id == root.span_id
 
       # Under :all the same child decides both filters.
@@ -355,7 +357,7 @@ defmodule Cupel.StoreTest do
       assert Store.get_trace(orphan.trace_id, config: cfg, scopes: ["tenant-a"]) ==
                {:error, :not_found}
 
-      assert {:ok, [_]} = Store.get_trace(orphan.trace_id, config: cfg)
+      assert {:ok, %{spans: [_]}} = Store.get_trace(orphan.trace_id, config: cfg)
     end
 
     test "a scopes value that is not a list of strings shows nothing", %{cfg: cfg, a: a} do
@@ -382,11 +384,52 @@ defmodule Cupel.StoreTest do
 
       insert!(Enum.reverse([root | children]), cfg)
 
-      assert {:ok, spans} = Store.get_trace(root.trace_id, config: cfg)
+      assert {:ok, %{spans: spans, truncated: false}} =
+               Store.get_trace(root.trace_id, config: cfg)
+
       assert Enum.map(spans, & &1.name) == ["span", "s1", "s2", "s3"]
 
       assert Store.get_trace("0000000000000000000000000000ffff", config: cfg) ==
                {:error, :not_found}
+    end
+
+    # Design principle 6: one runaway trace never loads unbounded rows.
+    test "caps the spans at :max_spans, default 2,000, and says it truncated", %{cfg: cfg} do
+      root = span(%{started_at: ~U[2026-11-12 10:00:00Z]})
+
+      children =
+        for i <- 1..2_001 do
+          span(%{
+            trace_id: root.trace_id,
+            parent_span_id: root.span_id,
+            started_at: DateTime.add(root.started_at, i, :millisecond),
+            name: "c#{i}"
+          })
+        end
+
+      insert!([root | children], cfg)
+
+      assert {:ok, %{spans: spans, truncated: true}} = Store.get_trace(root.trace_id, config: cfg)
+      assert length(spans) == 2_000
+      assert hd(spans).span_id == root.span_id
+      assert List.last(spans).name == "c1999"
+
+      assert {:ok, %{spans: [first, second], truncated: true}} =
+               Store.get_trace(root.trace_id, config: cfg, max_spans: 2)
+
+      assert {first.span_id, second.name} == {root.span_id, "c1"}
+
+      # A trace of exactly :max_spans spans is complete, not truncated.
+      assert {:ok, %{spans: all, truncated: false}} =
+               Store.get_trace(root.trace_id, config: cfg, max_spans: 2_002)
+
+      assert length(all) == 2_002
+
+      # A bad :max_spans falls back to the default.
+      assert {:ok, %{spans: default, truncated: true}} =
+               Store.get_trace(root.trace_id, config: cfg, max_spans: 0)
+
+      assert length(default) == 2_000
     end
 
     test "a trace_id that is not a string is not found", %{cfg: cfg} do

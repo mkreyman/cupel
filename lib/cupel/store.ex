@@ -25,6 +25,7 @@ defmodule Cupel.Store do
   @chunk_size 1_000
   @page_size 50
   @max_page_size 200
+  @max_spans 2_000
 
   @typedoc """
   `:not_started` when no `:config` is given and no instance runs under `Cupel`;
@@ -33,6 +34,7 @@ defmodule Cupel.Store do
   """
   @type error :: {:error, :not_started | :timeout | :unavailable}
   @type scopes :: :all | [String.t()]
+  @type trace :: %{spans: [Span.t()], truncated: boolean()}
 
   @doc """
   Writes `spans` with `ON CONFLICT (trace_id, span_id) DO NOTHING`, in chunks of 1,000 rows,
@@ -114,11 +116,16 @@ defmodule Cupel.Store do
   end
 
   @doc """
-  Returns every span of `trace_id` the viewer can see, in start order (`started_at` then
-  `id`, ascending), or `{:error, :not_found}` when there is none. Options: `:config`,
-  `:scopes`, `:timeout`.
+  Returns the spans of `trace_id` the viewer can see, in start order (`started_at` then
+  `id`, ascending), as `{:ok, %{spans: spans, truncated: truncated}}`, or
+  `{:error, :not_found}` when there is none.
+
+  At most `:max_spans` spans (default 2,000) are read, so one runaway trace never loads
+  unbounded rows; `truncated` is true when the trace has more visible spans than that, and
+  `spans` then holds the first `:max_spans` in start order. Options: `:config`, `:scopes`,
+  `:max_spans`, `:timeout`.
   """
-  @spec get_trace(String.t(), keyword()) :: {:ok, [Span.t()]} | {:error, :not_found} | error()
+  @spec get_trace(String.t(), keyword()) :: {:ok, trace()} | {:error, :not_found} | error()
   def get_trace(trace_id, opts \\ [])
 
   def get_trace(trace_id, opts) when is_binary(trace_id) do
@@ -131,11 +138,13 @@ defmodule Cupel.Store do
           order_by: [asc: s.started_at, asc: s.id]
         )
         |> visible_spans(scopes)
+        # One row past the cap tells a full trace from a truncated one.
+        |> limit(^(max_spans(opts) + 1))
 
       wrap(fn ->
         query
         |> config.repo.all(repo_opts(opts, config, @read_timeout))
-        |> found()
+        |> found(max_spans(opts))
       end)
     else
       :none -> {:error, :not_found}
@@ -145,8 +154,12 @@ defmodule Cupel.Store do
 
   def get_trace(_trace_id, _opts), do: {:error, :not_found}
 
-  defp found([]), do: {:error, :not_found}
-  defp found(spans), do: {:ok, spans}
+  defp found([], _max), do: {:error, :not_found}
+
+  defp found(spans, max) do
+    {kept, rest} = Enum.split(spans, max)
+    {:ok, %{spans: kept, truncated: rest != []}}
+  end
 
   ## Queries
 
@@ -264,6 +277,13 @@ defmodule Cupel.Store do
     end
   end
 
+  defp max_spans(opts) do
+    case Keyword.get(opts, :max_spans) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @max_spans
+    end
+  end
+
   defp offset(opts) do
     case Keyword.get(opts, :offset) do
       n when is_integer(n) and n >= 0 -> n
@@ -274,7 +294,18 @@ defmodule Cupel.Store do
   # The caller's options other than the Store's own go through to the repo (a real Ecto
   # repo ignores unknown ones but refuses query keys such as :limit; the test repos read
   # :raise), with the instance's prefix.
-  @store_opts [:config, :scopes, :scope, :from, :to, :model, :status, :limit, :offset]
+  @store_opts [
+    :config,
+    :scopes,
+    :scope,
+    :from,
+    :to,
+    :model,
+    :status,
+    :limit,
+    :offset,
+    :max_spans
+  ]
 
   defp repo_opts(opts, config, default_timeout) do
     opts

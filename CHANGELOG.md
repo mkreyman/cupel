@@ -23,7 +23,8 @@ All notable changes to this project are documented in this file. The format foll
   failing redactor fails the span instead of letting it through unredacted, and an instance
   started with no redactor logs one warning (US-1.4).
 - `Cupel.Store`: idempotent chunked `insert_all/2`, paginated `list_traces/1` and
-  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`; a viewer's
+  `count_traces/1` with scope, time, model and status filters, and `get_trace/2`, which
+  returns at most `:max_spans` spans (default 2,000) and says when it truncated; a viewer's
   `:scopes` restrict every read, and database failures return `{:error, :timeout}` or
   `{:error, :unavailable}` instead of raising, and a call with no `:config` while no
   instance is started returns `{:error, :not_started}` (US-1.3).
