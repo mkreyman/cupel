@@ -44,7 +44,7 @@ defmodule Cupel.Config do
     # scorers together).
     eval_concurrency: [type: :pos_integer, default: 4],
     eval_timeout_ms: [type: :pos_integer, default: 60_000],
-    # The instance's clock, read wherever Cupel stamps a time (gap analysis G5).
+    # The instance's clock, read wherever Cupel stamps or compares a time.
     now: [type: {:fun, 0}, default: &DateTime.utc_now/0]
   ]
 

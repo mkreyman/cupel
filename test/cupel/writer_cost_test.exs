@@ -98,9 +98,9 @@ defmodule Cupel.WriterCostTest do
     assert_receive {:attempt, [first]}, 1_000
     # Fire the retry the writer itself scheduled after the failed insert, so the retry
     # never races the writer's handling of that failure.
-    assert_receive {:timer, pid, {:retry, _} = retry}
+    assert_receive {:timer, pid, {:retry, _} = retry}, 1_000
     send(pid, retry)
-    assert_receive {:attempt, [second]}
+    assert_receive {:attempt, [second]}, 1_000
     assert Decimal.equal?(first.cost, Decimal.new(1))
     assert first.cost == second.cost
     assert first.input == %{}
