@@ -3,7 +3,7 @@ defmodule Cupel.Web.DashboardMountTest do
 
   import ExUnit.CaptureLog
 
-  alias Cupel.Web.Assets
+  alias Cupel.Web.{Assets, Auth}
 
   @refused "You do not have access to Cupel. Ask whoever runs this app to grant it."
   @no_resolver "Cupel needs a resolver before it can show this page."
@@ -86,6 +86,47 @@ defmodule Cupel.Web.DashboardMountTest do
     test "a session with no viewer is refused", %{conn: conn} do
       assert {:error, {:redirect, %{to: "/cupel/forbidden"}}} =
                conn |> init_test_session(%{}) |> live("/cupel")
+    end
+  end
+
+  # Design principle 6: a mount whose Cupel instance is not started never answers 500.
+  describe "an unstarted Cupel instance" do
+    @not_started "Cupel is not started. Add {Cupel, repo: MyApp.Repo} to your application's supervision tree."
+
+    test "an allowed viewer gets 503 with the not-started string", %{conn: conn} do
+      conn = viewer_conn(conn, %{"can_view" => true})
+
+      assert {:error, {:redirect, %{to: "/unstarted/forbidden"}}} = live(conn, "/unstarted")
+
+      page = get(conn, "/unstarted/forbidden")
+      assert page.status == 503
+      assert page |> html_response(503) |> text_of("#cupel-forbidden") == @not_started
+    end
+
+    test "a refused viewer is told only that they are refused", %{conn: conn} do
+      conn = viewer_conn(conn, %{"can_view" => false})
+
+      assert {:error, {:redirect, %{to: "/unstarted/forbidden"}}} = live(conn, "/unstarted")
+
+      page = get(conn, "/unstarted/forbidden")
+      assert page.status == 403
+      assert forbidden_text(page) == @refused
+    end
+
+    test "on_mount redirects when the instance stops after the page load decided access" do
+      session = %{
+        "cupel_access" => %{"allowed" => true, "reason" => nil, "scopes" => :all},
+        "cupel_path" => "/unstarted",
+        "cupel_config" => {Cupel.Web.Auth, :default_config, [:cupel_test_never_started]},
+        "cupel_live_socket_path" => "/live"
+      }
+
+      socket = %Phoenix.LiveView.Socket{}
+
+      assert {:halt, %Phoenix.LiveView.Socket{redirected: {:redirect, %{to: to}}}} =
+               Auth.on_mount(:default, %{}, session, socket)
+
+      assert to == "/unstarted/forbidden"
     end
   end
 
@@ -213,11 +254,12 @@ defmodule Cupel.Web.DashboardMountTest do
     end
   end
 
-  defp forbidden_text(conn) do
-    conn
-    |> html_response(403)
+  defp forbidden_text(conn), do: conn |> html_response(403) |> text_of("#cupel-forbidden")
+
+  defp text_of(html, selector) do
+    html
     |> LazyHTML.from_document()
-    |> LazyHTML.query("#cupel-forbidden")
+    |> LazyHTML.query(selector)
     |> LazyHTML.text()
     |> String.trim()
   end

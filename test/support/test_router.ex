@@ -1,7 +1,8 @@
 defmodule Cupel.Test.Router do
   @moduledoc false
-  # Two dashboard mounts: /cupel with the test resolver and the session-driven config, and
-  # /locked with neither, so it refuses every viewer.
+  # Three dashboard mounts: /cupel with the test resolver and the session-driven config, and
+  # /locked with neither, so it refuses every viewer; /unstarted reads an instance that
+  # never runs, through the default :config builder.
 
   use Phoenix.Router
 
@@ -22,5 +23,11 @@ defmodule Cupel.Test.Router do
       config: {Cupel.Test.DashboardConfig, :build, []}
 
     cupel_dashboard "/locked", as: :cupel_locked
+
+    # The default :config builder pointed at an instance no test starts.
+    cupel_dashboard "/unstarted",
+      resolver: Cupel.Test.Resolver,
+      config: {Cupel.Web.Auth, :default_config, [:cupel_test_never_started]},
+      as: :cupel_unstarted
   end
 end
