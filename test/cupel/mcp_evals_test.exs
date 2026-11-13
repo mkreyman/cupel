@@ -549,8 +549,7 @@ defmodule Cupel.MCPEvalsTest do
         handler,
         [:cupel, :test, :repo, :query],
         fn _event, _measurements, %{source: source}, _ ->
-          if source == "cupel_examples" and self() == test_pid,
-            do: send(test_pid, {:example_read, handler})
+          if self() == test_pid, do: send(test_pid, {:read, handler, source})
         end,
         nil
       )
@@ -561,7 +560,8 @@ defmodule Cupel.MCPEvalsTest do
                call_tool(conn, "compare_experiments", args)
 
       assert next == Enum.at(examples, 5 * 199 - 1)
-      assert reads(handler) == 5
+      # Five example pages, and the experiment pair is checked once per call, not per page.
+      assert reads(handler) == %{"cupel_examples" => 5, "cupel_experiments" => 1}
 
       assert {false, %{"rows" => [row], "total" => 1} = payload} =
                call_tool(conn, "compare_experiments", Map.put(args, "after", next))
@@ -641,11 +641,12 @@ defmodule Cupel.MCPEvalsTest do
     Repo.insert_all(Result, rows)
   end
 
-  defp reads(handler, n \\ 0) do
+  # Queries the test process ran since the last call, counted by source table.
+  defp reads(handler, counts \\ %{}) do
     receive do
-      {:example_read, ^handler} -> reads(handler, n + 1)
+      {:read, ^handler, source} -> reads(handler, Map.update(counts, source, 1, &(&1 + 1)))
     after
-      0 -> n
+      0 -> counts
     end
   end
 end

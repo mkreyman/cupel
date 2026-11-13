@@ -147,7 +147,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- `Cupel.Datasets.add_example/2` refuses a struct (a date, time or decimal) or an explicit
+- `Cupel.Datasets.add_example/3` refuses a struct (a date, time or decimal) or an explicit
   `nil` as `input`, `expected` or `metadata` with `{:error, changeset}`, so a dataset never
   holds a row it cannot read back; a dataset deleted while a span is copied into it is
   `{:error, :not_found}` (review #7, findings 1 to 3).

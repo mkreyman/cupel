@@ -681,46 +681,65 @@ defmodule Cupel.Evals do
   @spec compare(term(), term(), keyword()) ::
           {:ok, [compare_row()]} | {:error, :not_found | :different_datasets} | error()
   def compare(a_id, b_id, opts \\ []) do
-    with :ok <- valid_id(a_id),
-         :ok <- valid_id(b_id),
-         {:ok, experiments} <- visible_experiments(opts),
-         {:ok, config} <- config(opts) do
-      Store.guard(fn -> compare_rows(a_id, b_id, experiments, opts, config) end)
-    else
-      :none -> {:error, :not_found}
-      {:error, :not_started} = error -> error
+    case compare_pager(a_id, b_id, opts) do
+      {:ok, page} -> page.(opts)
+      error -> error
     end
   end
 
-  defp compare_rows(a_id, b_id, experiments, opts, config) do
+  @doc false
+  # Checks the pair once and returns a function reading one compare/3 page per call, given
+  # the page options (:limit, :offset, :after, :content, :timeout), so a caller paging
+  # through a dataset does not re-read the experiments for every page.
+  @spec compare_pager(term(), term(), keyword()) ::
+          {:ok, (keyword() -> {:ok, [compare_row()]} | error())}
+          | {:error, :not_found | :different_datasets}
+          | error()
+  def compare_pager(a_id, b_id, opts \\ []) do
+    with :ok <- valid_id(a_id),
+         :ok <- valid_id(b_id),
+         {:ok, experiments} <- visible_experiments(opts),
+         {:ok, config} <- config(opts),
+         {:ok, dataset_id} <-
+           Store.guard(fn -> shared_dataset(a_id, b_id, experiments, opts, config) end) do
+      {:ok,
+       fn page_opts ->
+         Store.guard(fn -> compare_page(a_id, b_id, dataset_id, page_opts, config) end)
+       end}
+    else
+      :none -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  defp shared_dataset(a_id, b_id, experiments, opts, config) do
     pair =
       from(x in experiments, where: x.id in ^[a_id, b_id], select: {x.id, x.dataset_id})
 
     found = Map.new(config.repo.all(pair, read_opts(opts, config)))
 
     case {Map.fetch(found, a_id), Map.fetch(found, b_id)} do
-      {{:ok, dataset_id}, {:ok, dataset_id}} ->
-        query =
-          from(e in Example,
-            left_join: ra in Result,
-            on: ra.example_id == e.id and ra.experiment_id == ^a_id,
-            left_join: rb in Result,
-            on: rb.example_id == e.id and rb.experiment_id == ^b_id,
-            where: e.dataset_id == ^dataset_id,
-            order_by: [asc: e.id],
-            limit: ^limit(opts),
-            offset: ^offset(opts)
-          )
-
-        query = query |> compare_after(Keyword.get(opts, :after)) |> compare_select(opts)
-        {:ok, config.repo.all(query, read_opts(opts, config))}
-
-      {{:ok, _}, {:ok, _}} ->
-        {:error, :different_datasets}
-
-      _ ->
-        {:error, :not_found}
+      {{:ok, dataset_id}, {:ok, dataset_id}} -> {:ok, dataset_id}
+      {{:ok, _}, {:ok, _}} -> {:error, :different_datasets}
+      _ -> {:error, :not_found}
     end
+  end
+
+  defp compare_page(a_id, b_id, dataset_id, opts, config) do
+    query =
+      from(e in Example,
+        left_join: ra in Result,
+        on: ra.example_id == e.id and ra.experiment_id == ^a_id,
+        left_join: rb in Result,
+        on: rb.example_id == e.id and rb.experiment_id == ^b_id,
+        where: e.dataset_id == ^dataset_id,
+        order_by: [asc: e.id],
+        limit: ^limit(opts),
+        offset: ^offset(opts)
+      )
+
+    query = query |> compare_after(Keyword.get(opts, :after)) |> compare_select(opts)
+    {:ok, config.repo.all(query, read_opts(opts, config))}
   end
 
   defp compare_after(query, id) when is_integer(id) and id >= 0,

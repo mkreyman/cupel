@@ -297,9 +297,13 @@ defmodule Cupel.MCP.Tools.Evals do
     %{"only_changed" => only_changed?, "limit" => limit} = args
     content? = context.config.mcp_include_content
     keep? = if only_changed?, do: &changed?/1, else: fn _row -> true end
-    scan = %{a: a, b: b, keep?: keep?, limit: limit, opts: opts(context) ++ [content: content?]}
+    opts = opts(context) ++ [content: content?]
+    per_page = if only_changed?, do: @compare_page - 1, else: limit
 
-    case collect(scan, if(only_changed?, do: @compare_page - 1, else: limit), args["after"]) do
+    with {:ok, page} <- Evals.compare_pager(a, b, opts) do
+      collect(%{page: page, keep?: keep?, limit: limit, opts: opts}, per_page, args["after"])
+    end
+    |> case do
       {:ok, rows, next_after} ->
         rows = Enum.map(rows, &compare_row(&1, content?))
         payload = %{rows: rows, total: length(rows)}
@@ -325,7 +329,7 @@ defmodule Cupel.MCP.Tools.Evals do
     do: collect(scan, per_page, after_id, @compare_pages, {[], 0})
 
   defp collect(scan, per_page, after_id, pages_left, acc) do
-    case Evals.compare(scan.a, scan.b, scan.opts ++ [limit: per_page + 1, after: after_id]) do
+    case scan.page.(scan.opts ++ [limit: per_page + 1, after: after_id]) do
       {:ok, page} ->
         {scanned, beyond} = Enum.split(page, per_page)
         page_done(keep(scanned, scan, acc), scanned, beyond != [], scan, per_page, pages_left)

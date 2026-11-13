@@ -34,8 +34,11 @@ defmodule CupelTest do
     test "is logged once, at warning level, when no redactor is configured" do
       boot(name: unique_name(), repo: Cupel.Test.Repo)
 
+      # Up to 1 s: under the full parallel suite the logger can deliver after the default
+      # 100 ms; assert_receive returns as soon as the event arrives.
       assert_receive {:cupel_log, :warning,
-                      "No redactor is configured. Message content is stored as sent."}
+                      "No redactor is configured. Message content is stored as sent."},
+                     1_000
 
       refute_receive {:cupel_log, _, _}, 100
     end
