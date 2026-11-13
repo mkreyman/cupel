@@ -1,6 +1,6 @@
-# Sightline design
+# Cupel design
 
-Sightline gives an Elixir/Phoenix application what Arize Phoenix and Langfuse give a
+Cupel gives an Elixir/Phoenix application what Arize Phoenix and Langfuse give a
 Python one: a record of every LLM call, tool call and agent step, a screen to read
 them on, and an eval runner that turns real traces into datasets and scores new
 versions of a prompt or a model against them. Unlike those tools it is a library,
@@ -9,7 +9,7 @@ is a LiveView mounted in the host's router, the way LiveDashboard and Oban Web a
 
 ## Why it exists (prior art, 2026-11-12)
 
-The capture side is already solved on Hex, and Sightline does not redo it:
+The capture side is already solved on Hex, and Cupel does not redo it:
 
 | package | what it does | latest | recent downloads |
 |---|---|---|---|
@@ -25,26 +25,26 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
 ## What it is made of
 
 1. **Ingest.** Three ways in, all producing the same span record:
-   - `Sightline.trace/3` and `Sightline.span/3` wrap a function, as `:telemetry.span/3`
+   - `Cupel.trace/3` and `Cupel.span/3` wrap a function, as `:telemetry.span/3`
      does, for an application that calls an LLM through its own client.
-   - `Sightline.record_llm_call/1` records a finished call after the fact.
-   - `Sightline.OpenTelemetry.Exporter`, an OpenTelemetry span exporter, reads spans
+   - `Cupel.record_llm_call/1` records a finished call after the fact.
+   - `Cupel.OpenTelemetry.Exporter`, an OpenTelemetry span exporter, reads spans
      that ReqLLM, LangChain, agent_obs or any OpenTelemetry instrumentation already
      produce, and maps the GenAI semantic conventions and OpenInference attributes onto
      the span record. It compiles only when the host has `:opentelemetry`.
-2. **Redaction.** A `Sightline.Redactor` behaviour runs on every span before it is
+2. **Redaction.** A `Cupel.Redactor` behaviour runs on every span before it is
    written. Built-ins drop keys, mask by regex, and replace message content with a
-   hash. A host that handles PHI configures it; with none configured Sightline stores
+   hash. A host that handles PHI configures it; with none configured Cupel stores
    what it is given and logs once at boot that no redactor is set.
 3. **Writer.** One buffered writer process per node batches spans into the database.
    The calling process only sends a message; it never waits on the database.
 4. **Store.** Ecto schemas in the host's Postgres, created by a versioned migration
-   the host generates (`Sightline.Migration`, as Oban does). Every list is paginated.
-5. **Cost.** Token counts multiplied by a price table the host configures. Sightline
+   the host generates (`Cupel.Migration`, as Oban does). Every list is paginated.
+5. **Cost.** Token counts multiplied by a price table the host configures. Cupel
    ships no prices, because a bundled list goes stale.
 6. **Retention.** A pruner process deletes spans older than the configured age in
    bounded batches.
-7. **Dashboard.** `sightline_dashboard "/sightline"` in the host router mounts a trace
+7. **Dashboard.** `cupel_dashboard "/cupel"` in the host router mounts a trace
    list and a trace detail screen (span tree, messages, tool calls with arguments and
    results, tokens, cost, latency, errors). Access goes through a resolver the host
    supplies. It ships its own small CSS and JS, so it does not depend on the host's
@@ -52,14 +52,23 @@ evals over them. That is the gap. KB finding `be0bcb35` records the scan.
 8. **Evals** (release 2). Datasets of examples, many of them copied from real traces;
    an experiment runs a task function over a dataset and scores each output with
    scorers; a screen compares two experiments side by side. An LLM-judge scorer calls
-   a function the host supplies, so Sightline needs no HTTP client.
+   a function the host supplies, so Cupel needs no HTTP client.
+9. **MCP.** `cupel_mcp "/cupel/mcp"` in the host router serves the same data to a coding
+   agent (Claude Code, Codex) over MCP: search traces, read one trace, total tokens and
+   cost by model, and in release 2 build datasets from spans and compare experiments.
+   It uses the dashboard's resolver and scopes, keeps no session, returns size-capped
+   summaries, and leaves message content out unless the host turns it on. Read-only SQL
+   exists only on a dev mount (`allow_dev` in `:dev`), where every viewer sees every
+   scope anyway, because on any other mount raw SQL would bypass the scope filter.
+   Agent guides load on demand (`load_guide`), and `mix cupel.gen.skill` writes them
+   as a Claude Code skill.
 
 ## Design principles
 
-Sightline follows the Elixir library guidelines: it reads no application environment, takes
+Cupel follows the Elixir library guidelines: it reads no application environment, takes
 every setting as an option, and injects every collaborator through a behaviour with a default,
 so a host's tests never touch global state to steer it. Its surface is declarative (a child
-spec, a router macro, `use Sightline.Eval` with options), its core is pure functions over plain
+spec, a router macro, `use Cupel.Eval` with options), its core is pure functions over plain
 maps, and processes exist only for batching, scheduling and concurrency. The epic README's
 `## Design principles` is the binding list.
 
@@ -74,16 +83,16 @@ and each is actively maintained. Figures from the Hex API on 2026-11-12.
 | `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
 | `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
 | `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
-| `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Sightline calls it directly |
-| `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Sightline's own events |
+| `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Cupel calls it directly |
+| `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Cupel's own events |
 | `opentelemetry_api` | optional | 1.5.0 | 2025-10-17 | 3.0M | the exporter only |
 | `opentelemetry` | optional | 1.7.0 | 2025-10-17 | 2.8M | the exporter's behaviour; the repo released `opentelemetry_exporter` 1.11.0 on 2026-09-16, so the project is active and the API is stable by design |
 
-Considered and dropped, because Sightline can do the job in a few dozen lines of its own:
+Considered and dropped, because Cupel can do the job in a few dozen lines of its own:
 
-| package | what it would have done | what Sightline does instead |
+| package | what it would have done | what Cupel does instead |
 |---|---|---|
-| `nimble_options` | validate configuration | `Sightline.Config` validates its own small keyword list |
+| `nimble_options` | validate configuration | `Cupel.Config` validates its own small keyword list |
 | `oban` | schedule the pruner and eval runs | a supervised pruner process (its delete is idempotent, so two nodes running it is harmless); an eval run starts its own `Task.Supervisor` and uses `Task.async_stream/3` |
 | `req` | call a model for the LLM-judge scorer | the host passes a judge function, which already uses the host's own client |
 | `protobuf`, an OTLP receiver | accept spans over the network | an in-process exporter; a service that wants OTLP over the network can run an OpenTelemetry Collector |
@@ -94,7 +103,7 @@ Dev and test only: `ex_doc`, `credo`, `dialyxir`, `esbuild`, `bandit` (the `mix 
 
 A new runtime dependency needs the same check before it is added: released in the last
 12 months (or stable by design, said so here), widely used, and not something
-Sightline can write in under a day.
+Cupel can write in under a day.
 
 ## The span record
 
@@ -118,10 +127,10 @@ root span is the one with no parent.
 
 ## Failure design
 
-- **Partition.** Sightline talks to one thing, the host's database. When it cannot be
+- **Partition.** Cupel talks to one thing, the host's database. When it cannot be
   reached the writer keeps its buffer, retries with backoff, and past the buffer's
-  bound drops the oldest spans and counts them (`[:sightline, :writer, :dropped]`).
-  The host's request never waits on Sightline and never fails because of it.
+  bound drops the oldest spans and counts them (`[:cupel, :writer, :dropped]`).
+  The host's request never waits on Cupel and never fails because of it.
 - **State.** Spans in flight live in the writer's memory and are lost if the node dies
   before a flush (at most one flush interval, default 1 s, or one batch). Everything
   written lives in Postgres. Configuration lives in the host's config.
@@ -133,7 +142,7 @@ root span is the one with no parent.
   `(scope, started_at)` and `started_at`; the unique `(trace_id, span_id)` index serves
   lookups by trace. An eval task gets a per-example timeout
   (default 60 s) and a timed-out example is recorded as an error, not retried.
-- **Reach.** The writer and pruner run under `Sightline`'s supervisor in each host
+- **Reach.** The writer and pruner run under `Cupel`'s supervisor in each host
   node. The dashboard reads the database, so any node serves any trace. An experiment
   runs in the process that started it (a mix task or an IEx call); its results are in
   the database, so the screen shows progress from any node.
@@ -150,16 +159,16 @@ root span is the one with no parent.
 
 ## Releases
 
-- **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard.
-- **Release 2, evals:** datasets, experiments, scorers, eval screens.
+- **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard, MCP trace tools.
+- **Release 2, evals:** datasets, experiments, scorers, eval screens, MCP eval tools.
 
 HomeCareBilling is the first host. Moving HCB's three eval tools (`HomeCareBilling.Mcp.Eval`,
-`mix hcb.paper_capture.eval`, `HomeCareBilling.AI.ReplayLLM`) onto Sightline is an HCB
+`mix hcb.paper_capture.eval`, `HomeCareBilling.AI.ReplayLLM`) onto Cupel is an HCB
 epic, written after release 2, not part of this repository.
 
 ## Defaults the owner may change
 
-- Name: Sightline (free on Hex on 2026-11-12). License: Apache-2.0.
+- Name: Cupel (free on Hex on 2026-11-12). License: Apache-2.0.
 - Repository private until the owner chooses to publish it and the Hex package.
 - Writer: batch 100 spans or 1 s; buffer bound 10,000 spans; insert timeout 15 s.
 - Retention: 30 days; pruner every hour, 5,000 rows per delete.
