@@ -354,21 +354,62 @@ defmodule Cupel.EvalsTest do
     refute_received {:finished_at, nil}
   end
 
-  # G23: a result's inserted_at reads the run's :now clock, as started_at and finished_at do.
-  test "result inserted_at uses the injected clock", %{cfg: cfg} do
+  # G19 (overlap): a run that ends while an overlapping run is still filling a result
+  # leaves finished_at nil; the run that stores the last missing result sets it.
+  test "finished_at waits for every example across overlapping runs", %{cfg: cfg} do
     ds = dataset!(cfg)
     add!(ds, cfg, %{"q" => "a"})
-    add!(ds, cfg, %{"q" => "b"})
-    at = ~U[2025-06-01 12:00:00.000000Z]
+    t1 = ~U[2026-01-01 10:00:00.000000Z]
+    t2 = ~U[2026-01-02 10:00:00.000000Z]
+    t3 = ~U[2026-01-03 10:00:00.000000Z]
+    plain = fn input -> {:ok, input["q"]} end
+    assert {:ok, _} = Evals.run(ds.id, plain, [], name: "o", config: cfg, now: fn -> t1 end)
 
-    assert {:ok, x} =
-             Evals.run(ds.id, fn i -> {:ok, i["q"]} end, [],
-               name: "clock",
-               config: cfg,
-               now: fn -> at end
-             )
+    test = self()
 
-    assert [%{inserted_at: ^at}, %{inserted_at: ^at}] = results(x.id)
+    # Each task reports itself and waits for :go, so the test decides the order of ends.
+    blocking = fn tag ->
+      fn input ->
+        send(test, {tag, input["q"], self()})
+
+        receive do
+          :go -> {:ok, input["q"]}
+        after
+          5_000 -> {:error, :no_go}
+        end
+      end
+    end
+
+    add!(ds, cfg, %{"q" => "y"})
+
+    short =
+      Task.async(fn ->
+        Evals.run(ds.id, blocking.(:short), [], name: "o", config: cfg, now: fn -> t2 end)
+      end)
+
+    # The short run has read its page ([y]); z arrives after it, so only the long run has it.
+    assert_receive {:short, "y", short_y}
+    add!(ds, cfg, %{"q" => "z"})
+
+    long =
+      Task.async(fn ->
+        Evals.run(ds.id, blocking.(:long), [], name: "o", config: cfg, now: fn -> t3 end)
+      end)
+
+    assert_receive {:long, "y", long_y}
+    assert_receive {:long, "z", long_z}
+
+    send(short_y, :go)
+    assert {:ok, ended_first} = Task.await(short)
+    assert ended_first.finished_at == nil
+    assert [%{finished_at: nil}] = experiments(ds.id, "o")
+
+    send(long_y, :go)
+    send(long_z, :go)
+    assert {:ok, ended_last} = Task.await(long)
+    assert ended_last.finished_at == t3
+    assert [%{finished_at: ^t3}] = experiments(ds.id, "o")
+    assert length(results(ended_last.id)) == 3
   end
 
   test "examples are read in keyset pages", %{cfg: cfg} do

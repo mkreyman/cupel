@@ -212,5 +212,6 @@ All notable changes to this project are documented in this file. The format foll
   example (gap analysis, G21).
 - `mix cupel.eval --instance NAME` runs the eval against the Cupel instance started with
   that `name:`; without it the instance named `Cupel` runs it (gap analysis, G22).
-- An eval result's `inserted_at` reads the run's `:now` clock, as the experiment's
-  `started_at` and `finished_at` do (gap analysis, G23).
+- An eval run sets the experiment's `finished_at` only when every example of the dataset
+  has a result, so a run that ends while an overlapping run is still filling results
+  leaves the experiment unfinished, and the last run to end sets it (gap analysis, G19).

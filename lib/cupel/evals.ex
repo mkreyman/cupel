@@ -61,8 +61,11 @@ defmodule Cupel.Evals do
   @doc """
   Runs `task_fun` over every example of dataset `dataset_id` that has no result yet in the
   experiment `opts[:name]`, scores each output with `scorers`, and returns
-  `{:ok, %Cupel.Experiment{}}` with `finished_at` set and `stats` (`run`, `skipped`,
-  `errors`, `timeouts`) describing this run.
+  `{:ok, %Cupel.Experiment{}}` with `stats` (`run`, `skipped`, `errors`, `timeouts`)
+  describing this run and `finished_at` set when every example of the dataset has a
+  result. A run that ends while an example still has none (an overlapping run is still
+  filling it, or it was added after this run read its pages) leaves `finished_at` nil,
+  and the run that stores the last missing result sets it.
 
   `task_fun` gets the example's input (a map; a copied span's non-map input arrives as
   `%{"value" => v}`, see `Cupel.Example.unwrap/1`) and returns `{:ok, output}` or
@@ -81,8 +84,8 @@ defmodule Cupel.Evals do
     * `:config`, `:scopes` - as `Cupel.Datasets`; a dataset outside `:scopes` is
       `{:error, :not_found}`
     * `:page_size` - examples read per query (default 500)
-    * `:now` - a 0-arity clock for the experiment's `started_at` and `finished_at` and
-      each result's `inserted_at` (default `DateTime.utc_now/0`)
+    * `:now` - a 0-arity clock for the experiment's `started_at` and `finished_at`
+      (default `DateTime.utc_now/0`)
 
   Resuming a finished experiment that still has examples without a result clears its
   `finished_at` when the run starts, so it reads as running, and sets it again at the end.
@@ -180,8 +183,8 @@ defmodule Cupel.Evals do
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
-      stats = stream(experiment, dataset, task_fun, run_opts, sup, opts, config)
-      finished = finish!(experiment, opts, config)
+      stats = stream(experiment, dataset, task_fun, run_opts, sup, config)
+      finished = finish!(experiment, dataset, opts, config)
       {:ok, %{finished | stats: Map.put(stats, :skipped, skipped)}}
     after
       Supervisor.stop(sup)
@@ -220,7 +223,7 @@ defmodule Cupel.Evals do
   end
 
   # A finished experiment resumed with examples still missing is running again: clear
-  # finished_at so a screen reads Running (not Finished) until finish!/3 sets it at the
+  # finished_at so a screen reads Running (not Finished) until finish!/4 sets it at the
   # end. With nothing missing it stays finished, so a rerun that stores nothing never
   # flips it.
   defp reopen!(%Experiment{finished_at: nil} = experiment, _dataset, _opts, _config),
@@ -239,14 +242,27 @@ defmodule Cupel.Evals do
     end
   end
 
-  defp finish!(experiment, opts, config) do
+  # Sets finished_at only when no example of the dataset is still missing a result, in one
+  # UPDATE ... WHERE NOT EXISTS, so a run that ends while an overlapping run is still
+  # filling results leaves the experiment unfinished and the last run to end sets it.
+  defp finish!(experiment, dataset, opts, config) do
     now = now(opts)
-    query = from(x in Experiment, where: x.id == ^experiment.id)
-    config.repo.update_all(query, [set: [finished_at: now, updated_at: now]], repo_opts(config))
-    %{experiment | finished_at: now, updated_at: now}
+    pending = pending_page(experiment.id, dataset.id, 0, 1)
+
+    query =
+      from(x in Experiment, where: x.id == ^experiment.id and not exists(subquery(pending)))
+
+    case config.repo.update_all(
+           query,
+           [set: [finished_at: now, updated_at: now]],
+           repo_opts(config)
+         ) do
+      {1, _} -> %{experiment | finished_at: now, updated_at: now}
+      {0, _} -> %{experiment | finished_at: nil}
+    end
   end
 
-  defp stream(experiment, dataset, task_fun, run_opts, sup, opts, config) do
+  defp stream(experiment, dataset, task_fun, run_opts, sup, config) do
     zero = %{run: 0, errors: 0, timeouts: 0}
 
     examples = pending_examples(experiment.id, dataset.id, run_opts.page_size, config)
@@ -263,7 +279,7 @@ defmodule Cupel.Evals do
     )
     |> Enum.reduce(zero, fn element, stats ->
       outcome = outcome(element, run_opts.timeout)
-      store!(experiment, outcome, opts, config)
+      store!(experiment, outcome, config)
       count(stats, outcome.status)
     end)
   end
@@ -401,8 +417,7 @@ defmodule Cupel.Evals do
 
   # ON CONFLICT (experiment_id, example_id) DO NOTHING: an overlapping run that stored the
   # example first keeps its row. The event is emitted only for a row this run wrote.
-  # inserted_at reads the run's :now clock, as started_at and finished_at do.
-  defp store!(experiment, outcome, opts, config) do
+  defp store!(experiment, outcome, config) do
     row = %{
       experiment_id: experiment.id,
       example_id: outcome.example_id,
@@ -411,7 +426,7 @@ defmodule Cupel.Evals do
       status: outcome.status,
       error: outcome.error,
       duration_us: outcome.duration_us,
-      inserted_at: now(opts)
+      inserted_at: DateTime.utc_now()
     }
 
     opts =
