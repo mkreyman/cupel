@@ -306,3 +306,13 @@ All notable changes to this project are documented in this file. The format foll
   empty dataset (gap analysis, G16).
 - `plug` is declared as a dependency (`~> 1.20`); `phoenix` already brought it, so nothing
   new is fetched (gap analysis, G17).
+- `query_sql` calls only the functions on an allow list (aggregates, window, math, string,
+  JSON, date/time, array, cast and comparison functions, `current_setting`) instead of
+  refusing a deny list, so `pg_advisory_lock`, `pg_create_physical_replication_slot`,
+  `pg_stat_reset`, `pg_hba_file_rules` and every other built-in off the list are refused by
+  name, including the attribute form `(42::bigint).pg_advisory_lock`; the plan check uses
+  the same list (hardening, #11 item 26, item 27).
+- `query_sql` refuses an operator defined in Cupel's schema, and a type whose input, cast
+  or domain check runs a function outside `pg_catalog`, before the statement is planned:
+  PostgreSQL ran such code while planning, and an inlined one left no trace in the plan
+  (hardening, #11 item 30).

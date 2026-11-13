@@ -239,7 +239,9 @@ defmodule Cupel.MCPDevTest do
 
     test "a slow statement is cancelled at dashboard_query_timeout", %{conn: conn} do
       assert {true, text} =
-               sql(conn, "select pg_sleep(10)", %{}, %{dashboard_query_timeout: 50})
+               sql(conn, "select count(*) from generate_series(1, 1000000000)", %{}, %{
+                 dashboard_query_timeout: 50
+               })
 
       assert text == Load.timeout_no_range_message()
     end
@@ -351,6 +353,52 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select 'pg_read_file(''/etc/passwd'')' -- lo_import(1)")
     end
 
+    # Hardening #11 items 26 and 27: a deny list leaks the next built-in. These run outside
+    # the transaction (a session advisory lock, a replication slot, reset statistics) or
+    # read the server's configuration, and none was on the deny list.
+    test "a function outside the allow list is refused before any query", %{conn: conn} do
+      failing = %{repo: Cupel.Test.FailingRepo}
+
+      for {sql, function} <- [
+            {"select pg_advisory_lock(42)", "pg_advisory_lock"},
+            {"select pg_try_advisory_lock(42)", "pg_try_advisory_lock"},
+            {"select pg_create_physical_replication_slot('cupel_x')",
+             "pg_create_physical_replication_slot"},
+            {"select pg_drop_replication_slot('cupel_x')", "pg_drop_replication_slot"},
+            {"select pg_stat_reset()", "pg_stat_reset"},
+            {"select * from pg_hba_file_rules()", "pg_hba_file_rules"},
+            {"select * from pg_show_all_file_settings()", "pg_show_all_file_settings"},
+            {"select pg_current_logfile()", "pg_current_logfile"},
+            {"select pg_switch_wal()", "pg_switch_wal"},
+            {"select operator(pg_catalog.+)(1, 2)", "operator"}
+          ] do
+        assert {true, message} = sql(conn, sql, %{}, failing), "expected a refusal: #{sql}"
+        assert message == "query_sql does not allow the function #{function}.", sql
+      end
+    end
+
+    # Attribute notation calls a one-argument function without a "(" after its name:
+    # (42::bigint).pg_advisory_lock takes the lock.
+    test "a function called by attribute notation is refused", %{conn: conn} do
+      for sql <- [
+            "select (42::bigint).pg_advisory_lock",
+            "select s.pg_advisory_lock from (select 42::bigint as k) s"
+          ] do
+        assert {true, "query_sql does not allow the function pg_advisory_lock."} =
+                 sql(conn, sql),
+               sql
+      end
+
+      assert %{rows: [[0]]} =
+               Repo.query!(
+                 "select count(*)::int from pg_locks " <>
+                   "where locktype = 'advisory' and classid = 0 and objid = 42 and objsubid = 1"
+               )
+
+      # A column whose name is also a function's (name) is still a column.
+      assert {false, %{"rows" => [[_]]}} = sql(conn, "select s.name from cupel_spans s")
+    end
+
     # PostgreSQL allows bytes 0x80-0xFF in a dollar-quote tag. A lexer that did not saw
     # $é$ as code, took the ' inside it for a string, and so hid the query_to_xml call
     # from the name checks; the plan showed no relation, so all three checks passed and
@@ -411,15 +459,23 @@ defmodule Cupel.MCPDevTest do
           ~s[AS $$ BEGIN RETURN 'secret'; END $$]
       )
 
+      for sql <- [~s[select "#{schema}".host_secret()], ~s[select "#{schema}".host_secret]] do
+        assert {true, "query_sql does not allow the function host_secret."} = sql(conn, sql)
+      end
+
+      # A host function named like an allowed one (in the prefix, beside Cupel's tables)
+      # would be the one an unqualified call finds for its argument types.
+      prefix = "cupel_f_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
       Repo.query!(
-        "CREATE FUNCTION public.host_fn_#{schema}() RETURNS text LANGUAGE plpgsql " <>
-          "AS $$ BEGIN RETURN 'secret'; END $$"
+        ~s[CREATE FUNCTION "#{prefix}".lower(int) RETURNS text LANGUAGE plpgsql ] <>
+          ~s[AS $$ BEGIN RETURN 'secret'; END $$]
       )
 
-      for sql <- [~s[select "#{schema}".host_secret()], "select host_fn_#{schema}()"] do
-        assert {true, message} = sql(conn, sql), "expected a refusal: #{sql}"
-        assert message =~ "query_sql calls only PostgreSQL's built-in functions"
-      end
+      assert {true, message} = sql(conn, "select lower(1)", %{}, %{prefix: prefix})
+      assert message =~ "query_sql calls only PostgreSQL's built-in functions"
+      assert message =~ "#{prefix}.lower"
     end
 
     test "Cupel's tables with built-in functions, joins and CTEs are allowed", %{conn: conn} do
@@ -435,13 +491,93 @@ defmodule Cupel.MCPDevTest do
                sql(conn, "select coalesce(max(started_at), now()) from public.cupel_spans")
     end
 
-    test "the sql guide names every refused function" do
+    test "the sql guide names every allowed function" do
       guide = File.read!(Application.app_dir(:cupel, "priv/cupel/guides/sql.md"))
-      {exact, prefixes} = Dev.denied()
 
-      for name <- exact ++ prefixes do
+      for {_group, names} <- Dev.allowed(), name <- names do
         assert guide =~ "`#{name}`", "the sql guide does not name #{name}"
       end
+    end
+
+    # Hardening #11 item 30: an operator is a call the name checks never see, and the
+    # planner runs it while folding constants. With a LANGUAGE sql function it is inlined
+    # and leaves no trace in the plan.
+    test "an operator outside pg_catalog is refused before it runs", %{conn: conn} do
+      prefix = "cupel_o_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+      Repo.query!(~s[CREATE TABLE "#{prefix}".ran (v text)])
+
+      Repo.query!(
+        ~s[CREATE FUNCTION "#{prefix}".probe(int, int) RETURNS boolean LANGUAGE plpgsql ] <>
+          ~s[IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'host code ran'; END $$]
+      )
+
+      Repo.query!(
+        ~s[CREATE OPERATOR "#{prefix}".=== ] <>
+          ~s[(LEFTARG = int, RIGHTARG = int, FUNCTION = "#{prefix}".probe)]
+      )
+
+      assert {true, message} = sql(conn, "select 1 === 2 as x", %{}, %{prefix: prefix})
+      assert message =~ "query_sql uses only PostgreSQL's built-in operators (pg_catalog)"
+      assert message =~ "#{prefix}.==="
+
+      # pg_catalog's operators still work there.
+      assert {false, %{"rows" => [[true]]}} =
+               sql(conn, "select 1 + 1 = 2 as x", %{}, %{prefix: prefix})
+    end
+
+    # A type's input function, cast or domain check is a call the name checks never see.
+    test "a type whose functions are outside pg_catalog is refused", %{conn: conn} do
+      prefix = "cupel_t_#{System.unique_integer([:positive])}"
+      Repo.query!(~s(CREATE SCHEMA "#{prefix}"))
+
+      Repo.query!(
+        ~s[CREATE FUNCTION "#{prefix}".ok(text) RETURNS boolean LANGUAGE plpgsql ] <>
+          ~s[IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'host code ran'; END $$]
+      )
+
+      Repo.query!(~s[CREATE DOMAIN "#{prefix}".checked AS text CHECK ("#{prefix}".ok(VALUE))])
+      Repo.query!(~s[CREATE DOMAIN "#{prefix}".plain AS text])
+
+      for sql <- ["select 'x'::checked", "select cast('x' as checked)", "select checked 'x'"] do
+        assert {true, message} = sql(conn, sql, %{}, %{prefix: prefix}), sql
+        assert message =~ "#{prefix}.checked is not one", sql
+      end
+
+      assert {false, %{"rows" => [["x"]]}} =
+               sql(conn, "select 'x'::plain::text", %{}, %{prefix: prefix})
+    end
+
+    test "the guide's examples and common query shapes pass the checks", %{conn: conn} do
+      guide = File.read!(Application.app_dir(:cupel, "priv/cupel/guides/sql.md"))
+      examples = Regex.scan(~r/```sql\n(.*?)```/s, guide, capture: :all_but_first)
+      assert length(examples) >= 3
+
+      shapes = [
+        "select kind, count(*) filter (where status = 'error') as errors, " <>
+          "percentile_cont(0.95) within group (order by duration_us) as p95 " <>
+          "from cupel_spans group by kind",
+        "select name, row_number() over (partition by trace_id order by started_at) " <>
+          "from cupel_spans",
+        "select case when cost > 0 then 'paid' else 'free' end, extract(epoch from started_at), " <>
+          "coalesce(model, 'none'), attributes ->> 'x', input #> '{a}', cast(cost as numeric(10, 2)) " <>
+          "from cupel_spans where scope is distinct from 'x' and kind in ('llm', 'tool')",
+        "select k, count(*) from cupel_spans s, jsonb_object_keys(s.attributes) as k group by k",
+        "select exists (select 1 from cupel_spans), array(select span_id from cupel_spans), " <>
+          "date_trunc('day', now() at time zone 'utc')::date, 'x'::varchar(3), now() - interval '1 day'"
+      ]
+
+      for sql <- Enum.map(examples, &hd/1) ++ shapes do
+        assert {false, %{"rows" => _}} = sql(conn, sql), sql
+      end
+    end
+
+    test "an alias's or a CTE's column list is not a call", %{conn: conn} do
+      assert {false, %{"rows" => [[3]]}} =
+               sql(conn, "select max(n) from generate_series(1, 3) as g(n)")
+
+      assert {false, %{"rows" => [[1]]}} =
+               sql(conn, "with recursive r(n) as (select 1) select n from r")
     end
 
     test "EXPLAIN and SHOW are refused: the statement runs as a subquery", %{conn: conn} do

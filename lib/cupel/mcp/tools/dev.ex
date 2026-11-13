@@ -108,8 +108,8 @@ defmodule Cupel.MCP.Tools.Dev do
   @spec query_sql(map(), Tools.context()) :: {:ok, map()} | {:tool_error, String.t()}
   def query_sql(%{"sql" => sql, "limit" => limit}, %{config: config}) do
     with {:ok, body} <- one_statement(sql),
-         {:ok, calls} <- allowed_text(body) do
-      run(body, calls, limit, config)
+         {:ok, masked} <- allowed_text(body) do
+      run(body, masked, limit, config)
     end
   end
 
@@ -120,38 +120,100 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  # G8: what query_sql may read. DESIGN says "read-only SQL over Cupel's tables", and the
-  # READ ONLY transaction alone stops writes, not reads: without these checks a dev mount
-  # read the host's own tables (in the default prefix, public, beside Cupel's), the
-  # catalogs, and the server's files (pg_read_file, as the superuser a dev database often
-  # runs as). Three checks, each refusing with a tool error that names what it refused:
+  # G8 and hardening #11 items 26, 27 and 30: what query_sql may read and call. DESIGN says
+  # "read-only SQL over Cupel's tables", and the READ ONLY transaction alone stops neither
+  # reads nor what survives its rollback: a session advisory lock, a replication slot, reset
+  # statistics. A deny list of such functions leaked the next one, so calls go through an
+  # allow list. Each check refuses with a tool error naming what it refused:
   #
-  #   1. before any query, on the text outside strings and comments: no function from
-  #      @denied (by name, quoted or not, schema-qualified or not) and no U&"..." identifier
-  #      (its escapes could spell a denied name);
-  #   2. every name called as a function resolves only to a built-in in pg_catalog (no
-  #      host function, whose body could read anything);
+  #   1. before any query, on the text outside strings and comments: no U&"..." identifier
+  #      (its escapes spell any name), and every name written before a "(" is a function
+  #      on @allowed, a keyword or type name that takes a "(" (@keywords), or a column list
+  #      after AS, WITH or RECURSIVE (an alias or a CTE, not a call);
+  #   2. before the statement is planned, from the catalogs: no called name resolves
+  #      outside pg_catalog; no name after a "." is a function off the allow list
+  #      (attribute notation calls a one-argument function: (42::bigint).pg_advisory_lock);
+  #      no operator written in the text is one of the prefix schema's (a host operator runs
+  #      host code, at plan time when it folds, and an inlined SQL one leaves no trace in the
+  #      plan); no name in the text is a type whose input, cast or domain check calls a
+  #      function outside pg_catalog;
   #   3. EXPLAIN (VERBOSE) of the statement reads only relations named cupel_* in the
   #      instance's prefix: the plan names each relation it scans with its schema, after
   #      views are expanded, so pg_catalog, information_schema (views over pg_catalog) and
-  #      the host's tables are all refused however the statement spells them.
+  #      the host's tables are all refused however the statement spells them; and checks 1
+  #      and 2 run again over the plan's expressions.
   #
-  # The search_path is the prefix alone (pg_catalog stays implicitly first), so an
-  # unqualified name finds Cupel's table or nothing outside the prefix.
-  # Refused because they run SQL from a string (the plan check cannot see the inner
-  # statement), read files, large objects, other databases or other sessions, or act on the
-  # server.
-  @denied_exact ~w(copy loread lowrite pg_stat_file pg_stat_get_activity ts_stat ts_rewrite
-                   pg_cancel_backend pg_terminate_backend pg_reload_conf pg_rotate_logfile
-                   pg_promote set_config)
-  @denied_prefixes ~w(pg_read_ pg_ls_ pg_file_ pg_logdir_ pg_logical_ pg_stat_get_backend_
-                      lo_ dblink query_to_xml cursor_to_xml table_to_xml schema_to_xml
-                      database_to_xml)
+  # The search_path is the prefix alone (pg_catalog stays implicitly first, and pg_temp is
+  # never searched for functions or operators), so an unqualified name finds Cupel's table,
+  # a built-in, or something in the prefix that check 2 sees.
+  @allowed [
+    aggregates: ~w(count sum avg min max array_agg string_agg json_agg jsonb_agg json_agg_strict
+         jsonb_agg_strict json_object_agg jsonb_object_agg json_object_agg_strict
+         jsonb_object_agg_strict json_object_agg_unique jsonb_object_agg_unique
+         json_object_agg_unique_strict jsonb_object_agg_unique_strict bool_and bool_or every
+         bit_and bit_or bit_xor any_value stddev stddev_pop stddev_samp variance var_pop
+         var_samp corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept
+         regr_r2 regr_slope regr_sxx regr_sxy regr_syy percentile_cont percentile_disc mode
+         grouping),
+    window: ~w(row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value
+         last_value nth_value),
+    math: ~w(abs ceil ceiling floor round trunc sign sqrt cbrt exp ln log log10 power pow mod div
+         width_bucket random pi degrees radians sin cos tan asin acos atan atan2 gcd lcm
+         factorial scale min_scale trim_scale),
+    string:
+      ~w(length char_length character_length octet_length bit_length lower upper initcap left
+         right substr substring position strpos replace translate btrim ltrim rtrim lpad rpad
+         concat concat_ws split_part string_to_array array_to_string regexp_replace
+         regexp_match regexp_matches regexp_split_to_array regexp_split_to_table regexp_like
+         regexp_count regexp_substr regexp_instr starts_with repeat reverse md5 sha224 sha256
+         sha384 sha512 encode decode format quote_ident quote_literal quote_nullable to_hex
+         ascii chr overlay normalize),
+    json: ~w(to_json to_jsonb row_to_json array_to_json json_build_object jsonb_build_object
+         json_build_array jsonb_build_array json_object jsonb_object json_array_length
+         jsonb_array_length json_each jsonb_each json_each_text jsonb_each_text
+         json_extract_path jsonb_extract_path json_extract_path_text jsonb_extract_path_text
+         json_object_keys jsonb_object_keys json_array_elements jsonb_array_elements
+         json_array_elements_text jsonb_array_elements_text json_typeof jsonb_typeof
+         json_strip_nulls jsonb_strip_nulls jsonb_pretty jsonb_set jsonb_set_lax jsonb_insert
+         jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array
+         jsonb_path_query_first json_to_record jsonb_to_record json_to_recordset
+         jsonb_to_recordset),
+    date_time:
+      ~w(now clock_timestamp statement_timestamp transaction_timestamp date_trunc date_part
+         date_bin extract age make_date make_time make_timestamp make_timestamptz
+         make_interval to_timestamp to_date to_char to_number justify_days justify_hours
+         justify_interval isfinite timezone date_add date_subtract generate_series),
+    arrays: ~w(array_length cardinality array_position array_positions array_append array_prepend
+         array_cat array_remove array_replace array_dims array_lower array_upper array_ndims
+         trim_array unnest generate_subscripts),
+    casts:
+      ~w(text int2 int4 int8 float4 float8 numeric bool date time timetz timestamp timestamptz
+         interval varchar bpchar name uuid jsonb pg_typeof),
+    comparison: ~w(num_nulls num_nonnulls),
+    settings: ~w(current_setting)
+  ]
+
+  @allowed_names @allowed |> Keyword.values() |> List.flatten() |> MapSet.new()
+
+  # Words that stand before a "(" in SQL, or in the expressions an EXPLAIN prints, without
+  # calling a function: clauses, CASE, ANY, ROW, ARRAY, the SQL-standard forms (COALESCE,
+  # EXTRACT, TRIM, JSON_OBJECT...) and type names with a modifier (numeric(10, 2),
+  # character varying(3)).
+  @keywords ~w(select from where and or not in exists any some all as on using join lateral
+               values row array cast case when then else end filter over within group by
+               order partition having union intersect except with recursive is distinct like
+               ilike similar to between coalesce nullif greatest least trim collation for zone
+               escape only rollup cube sets materialized varying character char varchar
+               numeric decimal dec float bit time timestamp interval second current_time
+               current_timestamp localtime localtimestamp limit offset fetch first next window
+               rows range groups json json_object json_array json_arrayagg json_objectagg
+               json_query json_value json_exists json_scalar json_serialize json_table columns)
+            |> MapSet.new()
 
   @doc false
-  # The functions query_sql refuses by name, for the guide and the story.
-  @spec denied() :: {[String.t()], [String.t()]}
-  def denied, do: {@denied_exact, @denied_prefixes}
+  # The functions query_sql allows, by group, for the guide and the story.
+  @spec allowed() :: keyword([String.t()])
+  def allowed, do: @allowed
 
   defp allowed_text(body) do
     masked = mask(body)
@@ -160,18 +222,22 @@ defmodule Cupel.MCP.Tools.Dev do
       Regex.match?(~r/u&"/i, masked) ->
         {:tool_error, ~s(query_sql does not allow U&"..." identifiers; write the name plainly.)}
 
-      name = Enum.find(identifiers(masked), &denied?/1) ->
-        {:tool_error, "query_sql does not allow the function #{name}."}
+      name = refused_call(masked) ->
+        {:tool_error, refused_function(name)}
 
       true ->
-        {:ok, calls(masked)}
+        {:ok, masked}
     end
   end
 
-  defp denied?(name),
-    do: name in @denied_exact or String.starts_with?(name, @denied_prefixes)
+  defp refused_call(masked),
+    do:
+      Enum.find(calls(masked), &(not MapSet.member?(@allowed_names, &1) and &1 not in @keywords))
 
-  @identifier ~r/"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*)/u
+  defp refused_function(name), do: "query_sql does not allow the function #{name}."
+
+  @name ~S'(?:"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))'
+  @identifier Regex.compile!(@name, "u")
 
   # Every identifier of the masked text: a quoted one as written ("" is one "), an unquoted
   # one lower-cased, as Postgres folds it.
@@ -179,23 +245,47 @@ defmodule Cupel.MCP.Tools.Dev do
     @identifier
     |> Regex.scan(masked, capture: :all_but_first)
     |> Enum.map(&identifier/1)
+    |> Enum.uniq()
   end
 
   defp identifier([quoted]), do: String.replace(quoted, ~s(""), ~s("))
   defp identifier(["", plain]), do: String.downcase(plain)
 
   # The names written before a "(": function calls, and also keywords and type names
-  # (count, in, numeric), which match no function outside pg_catalog.
-  @call ~r/(?:"((?:[^"]|"")*)"|([A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*))\s*\(/u
+  # (count, in, numeric). A name after AS, WITH or RECURSIVE is an alias's or a CTE's
+  # column list (generate_series(1, 3) AS g(n)), not a call.
+  @call Regex.compile!("(?:\\b(as|with|recursive)\\s+)?" <> @name <> "\\s*\\(", "iu")
 
   defp calls(masked) do
     @call
+    |> Regex.scan(masked, capture: :all_but_first)
+    |> Enum.flat_map(fn
+      ["" | name] -> [identifier(name)]
+      [_alias | _name] -> []
+    end)
+    |> Enum.uniq()
+  end
+
+  # The names written after a ".": a schema's table, a table's column, or a function called
+  # by attribute notation.
+  @dotted Regex.compile!("\\.\\s*" <> @name, "u")
+
+  defp dotted(masked) do
+    @dotted
     |> Regex.scan(masked, capture: :all_but_first)
     |> Enum.map(&identifier/1)
     |> Enum.uniq()
   end
 
-  defp run(body, calls, limit, config) do
+  # Runs of operator characters, as PostgreSQL's scanner reads them (op_chars).
+  defp operators(masked) do
+    ~r{[+\-*/<>=~!@#%^&|`?]+}
+    |> Regex.scan(masked)
+    |> List.flatten()
+    |> Enum.uniq()
+  end
+
+  defp run(body, masked, limit, config) do
     %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
     wrapped = "SELECT * FROM (\n" <> body <> "\n) AS cupel_q LIMIT #{limit + 1}"
@@ -214,6 +304,10 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
+            # The catalog checks' recursive estimates are far off, and JIT compiling them
+            # took 300 to 600 ms a call.
+            repo.query!("SET LOCAL jit = off", [], timeout: ms, log: false)
+
             repo.query!(
               "SET LOCAL search_path TO #{Cupel.Migration.quote_ident(prefix)}",
               [],
@@ -221,7 +315,7 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, wrapped, calls, prefix, ms))
+            repo.rollback(checked_select(repo, wrapped, masked, prefix, ms))
           end,
           timeout: ms + 2_000
         )
@@ -235,10 +329,19 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  defp checked_select(repo, wrapped, calls, prefix, ms) do
-    with :ok <- built_in_functions(repo, calls, ms),
+  defp checked_select(repo, wrapped, masked, prefix, ms) do
+    with :ok <- attribute_calls(repo, masked, prefix, ms),
+         :ok <- catalog_checks(repo, masked, prefix, ms),
          :ok <- cupel_relations(repo, wrapped, prefix, ms) do
       select(repo, wrapped, ms)
+    end
+  end
+
+  # Check 2, over the statement's text or a plan's expressions.
+  defp catalog_checks(repo, masked, prefix, ms) do
+    with :ok <- built_in_functions(repo, calls(masked), ms),
+         :ok <- built_in_operators(repo, operators(masked), prefix, ms) do
+      built_in_types(repo, identifiers(masked), ms)
     end
   end
 
@@ -263,13 +366,126 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  # A name after a "." that is a function off the allow list, unless it is a column of one
+  # of Cupel's tables (a column wins over attribute notation).
+  @attribute_calls """
+  SELECT p.proname
+  FROM pg_catalog.pg_proc p
+  WHERE p.proname = ANY($1)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $2 AND left(c.relname, 6) = 'cupel_' AND a.attnum > 0
+        AND NOT a.attisdropped AND a.attname = p.proname)
+  ORDER BY 1
+  LIMIT 1
+  """
+
+  defp attribute_calls(repo, masked, prefix, ms) do
+    case Enum.reject(dotted(masked), &MapSet.member?(@allowed_names, &1)) do
+      [] ->
+        :ok
+
+      names ->
+        case repo.query!(@attribute_calls, [names, prefix], timeout: ms, log: false).rows do
+          [] -> :ok
+          [[name]] -> {:refused, refused_function(name)}
+        end
+    end
+  end
+
+  # Only the prefix's operators are reachable: OPERATOR(schema.op) is refused by name.
+  @foreign_operators """
+  SELECT n.nspname, o.oprname
+  FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+  WHERE n.nspname = $2 AND n.nspname <> 'pg_catalog'
+    AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS r(run) WHERE strpos(r.run, o.oprname) > 0)
+  ORDER BY 1, 2
+  LIMIT 1
+  """
+
+  defp built_in_operators(_repo, [], _prefix, _ms), do: :ok
+
+  defp built_in_operators(repo, runs, prefix, ms) do
+    case repo.query!(@foreign_operators, [runs, prefix], timeout: ms, log: false).rows do
+      [] ->
+        :ok
+
+      [[schema, name]] ->
+        {:refused,
+         "query_sql uses only PostgreSQL's built-in operators (pg_catalog); " <>
+           "#{schema}.#{name} is not one."}
+    end
+  end
+
+  # A type named in the text (by ::, CAST, a typed literal) runs its input function, its
+  # casts and, for a domain, its checks, some at plan time. Refused when any of those, for
+  # the type or a type it is built on (a domain's base, an array's element, a row's
+  # columns), is a function outside pg_catalog.
+  @foreign_types """
+  WITH RECURSIVE named AS (
+    SELECT t.oid, n.nspname, t.typname
+    FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    WHERE t.typname = ANY($1) AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  ), parts AS (
+    SELECT oid, nspname, typname FROM named
+    UNION
+    SELECT b.oid, parts.nspname, parts.typname
+    FROM parts
+    JOIN pg_catalog.pg_type x ON x.oid = parts.oid
+    CROSS JOIN LATERAL (
+      SELECT x.typbasetype UNION ALL SELECT x.typelem
+      UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = x.typrelid AND a.attnum > 0
+    ) AS b(oid)
+    WHERE b.oid <> 0
+  ), foreign_proc AS (
+    SELECT p.oid
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname <> 'pg_catalog'
+  )
+  SELECT DISTINCT parts.nspname, parts.typname
+  FROM parts
+  WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = parts.oid
+                  AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                  AND d.refobjid IN (SELECT oid FROM foreign_proc))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                JOIN pg_catalog.pg_depend d
+                  ON d.classid = 'pg_catalog.pg_constraint'::regclass AND d.objid = k.oid
+                WHERE k.contypid = parts.oid
+                  AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                  AND d.refobjid IN (SELECT oid FROM foreign_proc))
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast c
+                WHERE parts.oid IN (c.castsource, c.casttarget)
+                  AND c.castfunc IN (SELECT oid FROM foreign_proc))
+  ORDER BY 1, 2
+  LIMIT 1
+  """
+
+  defp built_in_types(_repo, [], _ms), do: :ok
+
+  defp built_in_types(repo, names, ms) do
+    case repo.query!(@foreign_types, [names], timeout: ms, log: false).rows do
+      [] ->
+        :ok
+
+      [[schema, name]] ->
+        {:refused,
+         "query_sql uses only types whose functions are PostgreSQL's built-ins; " <>
+           "#{schema}.#{name} is not one."}
+    end
+  end
+
   defp cupel_relations(repo, wrapped, prefix, ms) do
     case select(repo, "EXPLAIN (VERBOSE, FORMAT JSON) " <> wrapped, ms) do
       {:rows, %{rows: [[plan]]}} ->
         plan = plan_json(plan)
 
         with :ok <- plan_relations(plan, prefix) do
-          plan_functions(repo, plan, ms)
+          plan_checks(repo, plan, prefix, ms)
         end
 
       other ->
@@ -289,18 +505,20 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
-  # The name checks again, over the expressions PostgreSQL itself parsed (the plan's
-  # Output, Filter, Function Call and the like): the deny list, then pg_catalog-only. This
-  # catches calls the statement's text does not show, such as one inside a view's
-  # definition. It is a second check, not the gate: planning has already run any call the
-  # planner folds into a constant or evaluates to estimate selectivity, so the text checks
-  # (and a lexer that ends quotes and comments where PostgreSQL does) must stop a call first.
-  defp plan_functions(repo, plan, ms) do
-    masked = plan |> plan_strings() |> Enum.map_join("\n", &mask/1)
+  # Checks 1 and 2 again, over the expressions PostgreSQL itself parsed (the plan's Output,
+  # Filter, Function Call and the like). This catches calls the statement's text does not
+  # show, such as one inside a view's definition. It is a second check, not the gate:
+  # planning has already run any call the planner folds into a constant or evaluates to
+  # estimate selectivity, so the text checks (and a lexer that ends quotes and comments
+  # where PostgreSQL does) must stop a call first. The plan prints every call as name(...),
+  # so attribute notation needs no check here.
+  defp plan_checks(repo, plan, prefix, ms) do
+    # The ; keeps one string's last word from reading as a call on the next one's "(".
+    masked = plan |> plan_strings() |> Enum.map_join("\n;\n", &mask/1)
 
-    case Enum.find(identifiers(masked), &denied?/1) do
-      nil -> built_in_functions(repo, calls(masked), ms)
-      name -> {:refused, "query_sql does not allow the function #{name}."}
+    case refused_call(masked) do
+      nil -> catalog_checks(repo, masked, prefix, ms)
+      name -> {:refused, refused_function(name)}
     end
   end
 

@@ -18,16 +18,73 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 - Relations: only Cupel's tables (`cupel_*`) in Cupel's schema. Cupel reads the statement's
   plan (views expanded) and refuses any other relation by name: the app's own tables,
   even in the same schema, `pg_catalog` and `information_schema`.
-- Functions: only PostgreSQL's built-ins (schema `pg_catalog`): `count`, `sum`,
-  `date_trunc`, `now`, `generate_series`, `jsonb_*` and the like. A function in any other
-  schema is refused, as are these built-ins, by name, quoted or not: `copy`, `loread`,
-  `lowrite`, `pg_stat_file`, `pg_stat_get_activity`, `ts_stat`, `ts_rewrite`,
-  `pg_cancel_backend`, `pg_terminate_backend`, `pg_reload_conf`, `pg_rotate_logfile`,
-  `pg_promote`, `set_config`, and every function whose name starts with `pg_read_`,
-  `pg_ls_`, `pg_file_`, `pg_logdir_`, `pg_logical_`, `pg_stat_get_backend_`, `lo_`,
-  `dblink`, `query_to_xml`, `cursor_to_xml`, `table_to_xml`, `schema_to_xml` or
-  `database_to_xml` (they read the server's files, large objects, other sessions or other
-  databases, run SQL from a string, or act on the server). A `U&"..."` identifier is refused too.
+- Functions: only those on the list below, and only PostgreSQL's own (schema
+  `pg_catalog`). Any other name called as a function (`pg_advisory_lock`,
+  `pg_read_file`, `set_config`, a function of the app's) is refused by name before anything
+  runs, quoted or not, schema-qualified or not, and so is the attribute form
+  `(42::bigint).pg_advisory_lock`. Functions not on the list can hold locks, create
+  replication slots or reset statistics past the rolled-back transaction, or read the
+  server's files and settings.
+  - Aggregates: `count`, `sum`, `avg`, `min`, `max`, `array_agg`, `string_agg`, `json_agg`,
+    `jsonb_agg`, `json_agg_strict`, `jsonb_agg_strict`, `json_object_agg`,
+    `jsonb_object_agg`, `json_object_agg_strict`, `jsonb_object_agg_strict`,
+    `json_object_agg_unique`, `jsonb_object_agg_unique`, `json_object_agg_unique_strict`,
+    `jsonb_object_agg_unique_strict`, `bool_and`, `bool_or`, `every`, `bit_and`, `bit_or`,
+    `bit_xor`, `any_value`, `stddev`, `stddev_pop`, `stddev_samp`, `variance`, `var_pop`,
+    `var_samp`, `corr`, `covar_pop`, `covar_samp`, `regr_avgx`, `regr_avgy`, `regr_count`,
+    `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`,
+    `percentile_cont`, `percentile_disc`, `mode`, `grouping`.
+  - Window: `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`,
+    `lag`, `lead`, `first_value`, `last_value`, `nth_value`.
+  - Math: `abs`, `ceil`, `ceiling`, `floor`, `round`, `trunc`, `sign`, `sqrt`, `cbrt`,
+    `exp`, `ln`, `log`, `log10`, `power`, `pow`, `mod`, `div`, `width_bucket`, `random`,
+    `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`,
+    `gcd`, `lcm`, `factorial`, `scale`, `min_scale`, `trim_scale`.
+  - Strings: `length`, `char_length`, `character_length`, `octet_length`, `bit_length`,
+    `lower`, `upper`, `initcap`, `left`, `right`, `substr`, `substring`, `position`,
+    `strpos`, `replace`, `translate`, `btrim`, `ltrim`, `rtrim`, `lpad`, `rpad`, `concat`,
+    `concat_ws`, `split_part`, `string_to_array`, `array_to_string`, `regexp_replace`,
+    `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`,
+    `regexp_like`, `regexp_count`, `regexp_substr`, `regexp_instr`, `starts_with`,
+    `repeat`, `reverse`, `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `encode`,
+    `decode`, `format`, `quote_ident`, `quote_literal`, `quote_nullable`, `to_hex`,
+    `ascii`, `chr`, `overlay`, `normalize`.
+  - JSON: `to_json`, `to_jsonb`, `row_to_json`, `array_to_json`, `json_build_object`,
+    `jsonb_build_object`, `json_build_array`, `jsonb_build_array`, `json_object`,
+    `jsonb_object`, `json_array_length`, `jsonb_array_length`, `json_each`, `jsonb_each`,
+    `json_each_text`, `jsonb_each_text`, `json_extract_path`, `jsonb_extract_path`,
+    `json_extract_path_text`, `jsonb_extract_path_text`, `json_object_keys`,
+    `jsonb_object_keys`, `json_array_elements`, `jsonb_array_elements`,
+    `json_array_elements_text`, `jsonb_array_elements_text`, `json_typeof`,
+    `jsonb_typeof`, `json_strip_nulls`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
+    `jsonb_set_lax`, `jsonb_insert`, `jsonb_path_exists`, `jsonb_path_match`,
+    `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`,
+    `json_to_record`, `jsonb_to_record`, `json_to_recordset`, `jsonb_to_recordset`, and
+    the SQL-standard `JSON_OBJECT`, `JSON_ARRAY`, `JSON_QUERY`, `JSON_VALUE`, `JSON_EXISTS`.
+  - Dates and times: `now`, `clock_timestamp`, `statement_timestamp`,
+    `transaction_timestamp`, `date_trunc`, `date_part`, `date_bin`, `extract`, `age`,
+    `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `make_interval`,
+    `to_timestamp`, `to_date`, `to_char`, `to_number`, `justify_days`, `justify_hours`,
+    `justify_interval`, `isfinite`, `timezone`, `date_add`, `date_subtract`,
+    `generate_series`.
+  - Arrays: `array_length`, `cardinality`, `array_position`, `array_positions`,
+    `array_append`, `array_prepend`, `array_cat`, `array_remove`, `array_replace`,
+    `array_dims`, `array_lower`, `array_upper`, `array_ndims`, `trim_array`, `unnest`,
+    `generate_subscripts`.
+  - Casts: `::type` and `CAST(x AS type)`, and the function forms `text`, `int2`, `int4`,
+    `int8`, `float4`, `float8`, `numeric`, `bool`, `date`, `time`, `timetz`, `timestamp`,
+    `timestamptz`, `interval`, `varchar`, `bpchar`, `name`, `uuid`, `jsonb`, `pg_typeof`.
+  - Comparison: `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, `num_nulls`,
+    `num_nonnulls`.
+  - Settings: `current_setting`.
+- Operators and types: only PostgreSQL's own. An operator defined in Cupel's schema, or a
+  type whose input, cast or domain check runs a function outside `pg_catalog`, is refused
+  before the statement is planned (PostgreSQL runs such code while planning).
+- A name followed by `(` after `AS`, `WITH` or `RECURSIVE` is a column list, not a call
+  (`generate_series(1, 3) AS g(n)`, `WITH RECURSIVE r(n) AS ...`). A later CTE's column
+  list (`WITH a AS (...), b(n) AS (...)`) reads as a call to `b` and is refused: name the
+  columns inside that CTE instead. `OPERATOR(...)` is refused. A `U&"..."` identifier is
+  refused too.
 - Text inside quotes and comments is never read as a name. The same name checks run again
   over the calls in the statement's plan, as PostgreSQL parsed it (a view's definition
   included).
