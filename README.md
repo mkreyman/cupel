@@ -231,7 +231,8 @@ with `Cupel.Datasets.add_example/3` and over every stored eval result (output, e
 scorer details), and each stored field is bounded by `max_field_bytes` (default 65,536).
 A span, example or result whose redactor fails is never stored unredacted. With
 `HashContent`, an added example's text is stored hashed, so an eval task cannot read it:
-for evals over sensitive data, prefer `Mask` or `DropKeys`. See `Cupel.Redactor`.
+for evals over sensitive data, prefer `Mask` or `DropKeys` (see [Evals](#evals) for the
+limit). See `Cupel.Redactor`.
 
 ## Retention
 
@@ -276,11 +277,11 @@ the experiment and runs only the examples without a result. Change `task_version
 (the `name:` it was started with, e.g. `MyApp.Cupel`); without it the instance named
 `Cupel` runs the eval.
 
-An eval needs the real text. An application that hashes or drops input and output before
-storage (`HashContent`, `DropKeys` on those fields, or no `:input` and `:output` recorded)
-cannot build a useful dataset from its own traces, and its redactors run over the examples it
-adds by hand too. Run evals on an instance whose redactors leave the text readable, with data
-that is not sensitive.
+An eval needs readable text. An application that stores its messages hashed (`HashContent`),
+drops them (`DropKeys` with the key that holds the text, such as `content`) or never records
+`:input` and `:output` cannot build a useful dataset from its own traces, and the examples it
+adds by hand go through the same redactors. For evals over sensitive data, use redactors that
+remove only the sensitive parts: `Mask`, or `DropKeys` with the keys that hold them.
 
 ## Connecting a coding agent (MCP)
 

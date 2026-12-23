@@ -356,7 +356,7 @@ defmodule Demo.Seed do
         input_tokens: 1_210,
         output_tokens: 312,
         cache_read_tokens: 4_096,
-        cost: Decimal.new("0.008310"),
+        cost: Decimal.new("0.0095388"),
         started_at: at.(4),
         duration_us: 1_934_000
       }),

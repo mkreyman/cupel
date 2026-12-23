@@ -4,6 +4,13 @@ Evals turn real traces into test cases: a dataset holds examples (an input and, 
 known, the expected output), an experiment runs the app's task over a dataset and scores
 each output, and two experiments are compared side by side.
 
+Evals are experimental: the API may change in any 0.x release.
+
+A dataset needs readable text. When the input or output of the failing spans is hashed
+(`sha256:...`), dropped or missing, the app redacts content before storage: do not copy those
+spans, no eval task can use them. When a tool answers "omitted: mcp_include_content is false",
+you cannot see the text, but it may still be stored: ask the developer which it is.
+
 ## The loop
 
 1. Find the failing calls: `search_traces` with `status: "error"`, then `get_trace` with
