@@ -199,6 +199,118 @@ defmodule Cupel.InstrumentationTest do
     assert span.attributes == %{"output" => "ignored-string-key"}
   end
 
+  # #14: a client that returns {:error, reason} marks its span failed without raising.
+  describe "annotate/1 and the outcome" do
+    defp outcome(sink, fun) do
+      result = Cupel.trace("r", [sink: sink], fun)
+      assert_received {:span, span}
+      {result, span}
+    end
+
+    test ":error fails the span and leaves the return value alone", %{sink: sink} do
+      {result, span} =
+        outcome(sink, fn ->
+          Cupel.annotate(error: "rate limited", http_status: 429)
+          {:error, :rate_limited}
+        end)
+
+      assert result == {:error, :rate_limited}
+      assert {span.status, span.error} == {:error, "rate limited"}
+      assert span.attributes == %{"http_status" => 429}
+      assert {:ok, %{status: :error, error: "rate limited"}} = Cupel.Span.to_row(span)
+
+      {_, span} = outcome(sink, fn -> Cupel.annotate(%{error: {:http, 500}}) end)
+      assert {span.status, span.error} == {:error, "{:http, 500}"}
+    end
+
+    test ":status alone fails the span, and :ok clears an earlier failure", %{sink: sink} do
+      {_, span} = outcome(sink, fn -> Cupel.annotate(status: :error) end)
+      assert {span.status, span.error} == {:error, nil}
+
+      {_, span} =
+        outcome(sink, fn ->
+          Cupel.annotate(error: "first try")
+          Cupel.annotate(status: :ok, model: "m1")
+        end)
+
+      assert {span.status, span.error, span.model} == {:ok, nil, "m1"}
+
+      {_, span} =
+        outcome(sink, fn ->
+          Cupel.annotate(error: "kept")
+          Cupel.annotate(status: :error, error: nil)
+        end)
+
+      assert {span.status, span.error} == {:error, "kept"}
+    end
+
+    test ":error wins over status: :ok in either order", %{sink: sink} do
+      for fields <- [[status: :ok, error: "e"], [error: "e", status: :ok]] do
+        {_, span} = outcome(sink, fn -> Cupel.annotate(fields) end)
+        assert {span.status, span.error} == {:error, "e"}
+      end
+    end
+
+    test "another :status, and string keys, are attributes", %{sink: sink} do
+      {_, span} =
+        outcome(sink, fn -> Cupel.annotate(%{:status => 429, "error" => "text"}) end)
+
+      assert {span.status, span.error} == {:ok, nil}
+      assert span.attributes == %{"status" => 429, "error" => "text"}
+
+      {_, span} = outcome(sink, fn -> Cupel.annotate(status: nil, error: nil) end)
+      assert {span.status, span.error, span.attributes} == {:ok, nil, %{}}
+    end
+
+    test "a :status that is not an outcome is kept beside an :error", %{sink: sink} do
+      {_, span} = outcome(sink, fn -> Cupel.annotate(error: "rate limited", status: 429) end)
+      assert {span.status, span.error} == {:error, "rate limited"}
+      assert span.attributes == %{"status" => 429}
+    end
+
+    test "record_llm_call/1 reads :status and :error the same way", %{sink: sink} do
+      for {fields, expected} <- [
+            {[status: :error], {:error, nil, %{}}},
+            {[status: :ok], {:ok, nil, %{}}},
+            {[status: :ok, error: "e"], {:error, "e", %{}}},
+            {[status: 429, error: "e"], {:error, "e", %{"status" => 429}}}
+          ] do
+        :ok = Cupel.record_llm_call([model: "m", sink: sink] ++ fields)
+        assert_received {:span, span}
+        assert {span.status, span.error, span.attributes} == expected
+      end
+    end
+
+    test "a raise is recorded over what was annotated", %{sink: sink} do
+      for fields <- [[status: :ok], [error: "annotated"]] do
+        assert_raise ArgumentError, fn ->
+          Cupel.trace("r", [sink: sink], fn ->
+            Cupel.annotate(fields)
+            raise ArgumentError, "boom"
+          end)
+        end
+
+        assert_received {:span, span}
+        assert span.status == :error
+        assert span.error =~ "ArgumentError"
+        assert Map.has_key?(span.attributes, "exception.stacktrace")
+      end
+    end
+  end
+
+  test "annotate/1 and record_llm_call/1 set the prompt-cache tokens", %{sink: sink} do
+    counts = [cache_read_tokens: 50_000, cache_write_tokens: 7]
+
+    Cupel.trace("r", [sink: sink], fn -> Cupel.annotate(counts) end)
+    assert_received {:span, span}
+    assert {span.cache_read_tokens, span.cache_write_tokens} == {50_000, 7}
+
+    :ok = Cupel.record_llm_call([model: "m", sink: sink] ++ counts)
+    assert_received {:span, span}
+    assert {span.cache_read_tokens, span.cache_write_tokens} == {50_000, 7}
+    assert span.attributes == %{}
+  end
+
   test "annotate/1 on an attached context without an open span sends nothing", %{sink: sink} do
     Context.attach(%Context{trace_id: "t", span_id: "s", scope: nil, instance: Cupel})
     assert Cupel.annotate(model: "m") == :ok

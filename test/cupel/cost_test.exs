@@ -73,11 +73,14 @@ defmodule Cupel.CostTest do
           %{input: "NaN", output: 1},
           %{input: 1, output: Decimal.new("-2")},
           %{input: 1},
+          %{input: 1, output: 1, cache_read: 0.1},
+          %{input: 1, output: 1, cache_write: nil},
           :not_a_map
         ] do
       message =
-        "Cupel :prices for \"m\": input and output must be non-negative Decimals, integers " <>
-          "or decimal strings (USD per 1M tokens), got: #{inspect(entry)}"
+        "Cupel :prices for \"m\": input and output (and cache_read and cache_write, when " <>
+          "given) must be non-negative Decimals, integers or decimal strings (USD per 1M " <>
+          "tokens), got: #{inspect(entry)}"
 
       assert_raise ArgumentError, message, fn ->
         Config.validate!(repo: Cupel.Test.Repo, prices: %{"m" => entry})
@@ -117,6 +120,72 @@ defmodule Cupel.CostTest do
 
   test "apply/3 passes something that is not a span through" do
     assert Cost.apply(:junk, @prices, MapSet.new()) == {:junk, MapSet.new()}
+  end
+
+  # #17 item 1: Anthropic reports cached input apart from input_tokens.
+  describe "prompt-cache tokens" do
+    @cached %{
+      "claude-x" => %{
+        input: Decimal.new("3.00"),
+        output: Decimal.new("15.00"),
+        cache_read: Decimal.new("0.30"),
+        cache_write: Decimal.new("3.75")
+      }
+    }
+
+    test "are priced at the cache prices" do
+      span = %{
+        model: "claude-x",
+        input_tokens: 200,
+        output_tokens: 100,
+        cache_read_tokens: 50_000,
+        cache_write_tokens: 2_000
+      }
+
+      # 0.0006 + 0.0015 + 0.015 + 0.0075
+      assert Decimal.equal?(Cost.compute(span, @cached), Decimal.new("0.0246"))
+
+      only_read = %{model: "claude-x", cache_read_tokens: 1_000}
+      assert Decimal.equal?(Cost.compute(only_read, @cached), Decimal.new("0.0003"))
+    end
+
+    test "without a cache price blank the cost, and zero of them do not" do
+      span = %{model: "claude-x", input_tokens: 200, cache_read_tokens: 50_000}
+      assert Cost.compute(span, @prices) == nil
+
+      zero = %{model: "claude-x", input_tokens: 1000, cache_read_tokens: 0, cache_write_tokens: 0}
+      assert Decimal.equal?(Cost.compute(zero, @prices), Decimal.new("0.003"))
+
+      assert Cost.compute(%{span | cache_read_tokens: -1}, @cached) == nil
+    end
+
+    test "without a cache price are warned about once per model" do
+      model = "uncached-#{System.unique_integer([:positive])}"
+      prices = %{model => @prices["claude-x"]}
+      span = %{model: model, input_tokens: 1, cache_write_tokens: 5, cost: nil}
+
+      log =
+        capture_log(fn ->
+          assert {%{cost: nil}, warned} = Cost.apply(span, prices, MapSet.new())
+          assert {_, ^warned} = Cost.apply(span, prices, warned)
+        end)
+
+      assert length(String.split(log, "No cache price for model #{inspect(model)}")) == 2
+    end
+
+    test "Config keeps the cache prices given" do
+      config =
+        Config.validate!(
+          repo: Cupel.Test.Repo,
+          prices: %{"m" => %{input: 3, output: 15, cache_read: "0.3"}}
+        )
+
+      assert config.prices["m"] == %{
+               input: Decimal.new(3),
+               output: Decimal.new(15),
+               cache_read: Decimal.new("0.3")
+             }
+    end
   end
 
   # TC-1.8.6

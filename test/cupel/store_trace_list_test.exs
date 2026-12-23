@@ -77,6 +77,7 @@ defmodule Cupel.StoreTraceListTest do
                models: ["claude-sonnet-4-5"],
                total_tokens: 1500,
                cost: Decimal.new("0.0123000000"),
+               unpriced_calls: 0,
                error?: true
              }
 
@@ -84,6 +85,7 @@ defmodule Cupel.StoreTraceListTest do
                models: ["claude-sonnet-4-5", "gpt-4o"],
                total_tokens: 12,
                cost: nil,
+               unpriced_calls: 2,
                error?: false
              }
 
@@ -127,6 +129,7 @@ defmodule Cupel.StoreTraceListTest do
                     models: ["secret"],
                     total_tokens: 500,
                     cost: Decimal.new("9.0000000000"),
+                    unpriced_calls: 0,
                     error?: false
                   }
                 }}

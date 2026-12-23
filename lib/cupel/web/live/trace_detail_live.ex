@@ -266,6 +266,8 @@ defmodule Cupel.Web.TraceDetailLive do
       error?: span.status == :error,
       input_tokens: Format.tokens(span.input_tokens),
       output_tokens: Format.tokens(span.output_tokens),
+      cache_read_tokens: Format.tokens(span.cache_read_tokens),
+      cache_write_tokens: Format.tokens(span.cache_write_tokens),
       cost: Format.cost(span.cost),
       duration: Format.duration(span.duration_us),
       error: if(content? and span.status == :error, do: SpanContent.build(span.error)),
@@ -497,6 +499,10 @@ defmodule Cupel.Web.TraceDetailLive do
           <dd id="span-input-tokens">{@panel.input_tokens}</dd>
           <dt>Output tokens</dt>
           <dd id="span-output-tokens">{@panel.output_tokens}</dd>
+          <dt :if={@panel.cache_read_tokens != ""}>Cache read tokens</dt>
+          <dd :if={@panel.cache_read_tokens != ""} id="span-cache-read-tokens">{@panel.cache_read_tokens}</dd>
+          <dt :if={@panel.cache_write_tokens != ""}>Cache write tokens</dt>
+          <dd :if={@panel.cache_write_tokens != ""} id="span-cache-write-tokens">{@panel.cache_write_tokens}</dd>
           <dt>Cost</dt>
           <dd id="span-cost">{@panel.cost}</dd>
           <dt>Duration</dt>

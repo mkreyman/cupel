@@ -80,7 +80,7 @@ defmodule Cupel.Config do
           writer_insert_timeout_ms: pos_integer(),
           writer_backoff_min_ms: pos_integer(),
           writer_backoff_max_ms: pos_integer(),
-          prices: %{optional(String.t()) => %{input: Decimal.t(), output: Decimal.t()}},
+          prices: Cupel.Cost.prices(),
           max_field_bytes: pos_integer(),
           max_writer_bytes: pos_integer(),
           max_span_bytes: pos_integer(),
@@ -285,14 +285,28 @@ defmodule Cupel.Config do
   defp normalize(_key, value), do: value
 
   defp normalize_price!(model, %{input: input, output: output} = entry) do
-    with {:ok, input} <- to_price(input), {:ok, output} <- to_price(output) do
-      %{input: input, output: output}
+    with {:ok, input} <- to_price(input),
+         {:ok, output} <- to_price(output),
+         {:ok, cache} <- cache_prices(entry) do
+      Map.merge(cache, %{input: input, output: output})
     else
       _ -> raise_price!(model, entry)
     end
   end
 
   defp normalize_price!(model, entry), do: raise_price!(model, entry)
+
+  # :cache_read and :cache_write are optional; one that is given must be a price.
+  defp cache_prices(entry) do
+    Enum.reduce_while([:cache_read, :cache_write], {:ok, %{}}, fn key, {:ok, acc} ->
+      with {:ok, given} <- Map.fetch(entry, key), {:ok, price} <- to_price(given) do
+        {:cont, {:ok, Map.put(acc, key, price)}}
+      else
+        :error when is_map_key(entry, key) -> {:halt, :error}
+        :error -> {:cont, {:ok, acc}}
+      end
+    end)
+  end
 
   defp to_price(%Decimal{} = d), do: finite_non_negative(d)
   defp to_price(n) when is_integer(n), do: finite_non_negative(Decimal.new(n))
@@ -312,8 +326,9 @@ defmodule Cupel.Config do
 
   defp raise_price!(model, entry) do
     raise ArgumentError,
-          "Cupel :prices for #{inspect(model)}: input and output must be non-negative " <>
-            "Decimals, integers or decimal strings (USD per 1M tokens), got: #{inspect(entry)}"
+          "Cupel :prices for #{inspect(model)}: input and output (and cache_read and " <>
+            "cache_write, when given) must be non-negative Decimals, integers or decimal " <>
+            "strings (USD per 1M tokens), got: #{inspect(entry)}"
   end
 
   defp describe(:module), do: "a module"

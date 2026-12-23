@@ -145,7 +145,12 @@ if Code.ensure_loaded?(:otel_exporter) do
       [_, _, oi_attrs] = by_name["oi-llm"]
       assert Jason.decode!(oi_attrs) == %{"llm.token_count.total" => 5}
       [_, _, genai_attrs] = by_name["genai-chat"]
-      assert Jason.decode!(genai_attrs) == %{"http.status_code" => 200}
+
+      assert Jason.decode!(genai_attrs) == %{
+               "gen_ai.operation.name" => "chat",
+               "http.status_code" => 200
+             }
+
       [_, _, retriever_attrs] = by_name["retriever"]
       assert Jason.decode!(retriever_attrs) == %{}
     end

@@ -142,6 +142,7 @@ defmodule Cupel.Web.TraceListLive do
       error?: Map.get(totals, :error?, root.status == :error),
       tokens: Map.get(totals, :total_tokens, 0),
       cost: Map.get(totals, :cost),
+      partial_cost?: Map.get(totals, :cost) != nil and Map.get(totals, :unpriced_calls, 0) > 0,
       duration_us: root.duration_us,
       started_at: root.started_at,
       scope: root.scope
@@ -355,7 +356,10 @@ defmodule Cupel.Web.TraceListLive do
           </td>
           <td class="cupel-cell-models">{row.models}</td>
           <td class="cupel-cell-tokens cupel-num">{Format.tokens(row.tokens)}</td>
-          <td class="cupel-cell-cost cupel-num">{Format.cost(row.cost)}</td>
+          <td
+            class="cupel-cell-cost cupel-num"
+            title={row.partial_cost? && "At least this much: some calls have no price"}
+          >{Format.cost(row.cost)}{if row.partial_cost?, do: "+"}</td>
           <td class="cupel-cell-latency cupel-num">{Format.duration(row.duration_us)}</td>
           <td class="cupel-cell-started">{Format.timestamp(row.started_at)}</td>
           <td class="cupel-cell-scope">{row.scope}</td>

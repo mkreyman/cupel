@@ -84,6 +84,24 @@ defmodule Cupel.Web.TraceListLiveTest do
     assert row_ids(view) == ["trace-#{id}"]
   end
 
+  # #17 item 1: a sum that leaves out a call without a price is marked.
+  test "a cost that leaves calls out reads as at least that much", %{conn: conn} do
+    [root, priced, unpriced] = trace(spans: 3)
+
+    insert!([
+      root,
+      %{priced | input_tokens: 10, cost: Decimal.new("0.01")},
+      %{unpriced | input_tokens: 10, cache_read_tokens: 900, cost: nil}
+    ])
+
+    none = root!(input_tokens: 5, cost: nil)
+
+    {:ok, view, _} = live(viewer(conn, :all), "/cupel")
+    assert text(view, "#trace-#{root.trace_id} .cupel-cell-cost") == "$0.0100+"
+    assert has_element?(view, "#trace-#{root.trace_id} .cupel-cell-cost[title]")
+    assert text(view, "#trace-#{none.trace_id} .cupel-cell-cost") == ""
+  end
+
   # Review #6 finding 8: a trace id with reserved URL characters still opens its own trace.
   describe "links to a trace id with reserved characters" do
     defp open_link(conn, list, selector) do

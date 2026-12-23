@@ -95,6 +95,8 @@ if Code.ensure_loaded?(:otel_exporter) do
     | `provider` | `gen_ai.provider.name`, `gen_ai.system` (deprecated), `llm.provider`, `llm.system` |
     | `input_tokens` | `gen_ai.usage.input_tokens`, `gen_ai.usage.prompt_tokens` (deprecated), `llm.token_count.prompt` |
     | `output_tokens` | `gen_ai.usage.output_tokens`, `gen_ai.usage.completion_tokens` (deprecated), `llm.token_count.completion` |
+    | `cache_read_tokens` | `gen_ai.usage.cache_read.input_tokens`, `llm.token_count.prompt_details.cache_read` |
+    | `cache_write_tokens` | `gen_ai.usage.cache_write.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (earlier name), `llm.token_count.prompt_details.cache_write` |
     | `input` | `gen_ai.input.messages`, `gen_ai.tool.call.arguments`, `input.value` |
     | `output` | `gen_ai.output.messages`, `gen_ai.tool.call.result`, `output.value` |
     | `name` | for a tool span `gen_ai.tool.name`, `tool.name`; else the span's name |
@@ -103,6 +105,15 @@ if Code.ensure_loaded?(:otel_exporter) do
     A string in `input` or `output` that is a JSON object or array is decoded; any other
     value, a string holding a JSON number or `true` included, is stored as given, so text
     stays text for the redactors. A token count given as an integer string is parsed.
+
+    Both conventions count cached tokens inside the input tokens, and Cupel's `input_tokens`
+    leaves them out (each count has its own price), so the cache counts are subtracted from
+    it. Two kinds of span are taken to leave them out already, and their input count is stored
+    as given: one with fewer input tokens than cached ones, and one from LangChain
+    (instrumentation scope `langchain`) for the provider `anthropic`, because
+    `LangChain.OpenTelemetry` (read at 0.18.0) copies Anthropic's own count, which leaves
+    cached tokens out. Another instrumentation that does the same is not recognised, and its
+    `input_tokens` come out too low.
 
     ## Content attributes
 
@@ -140,8 +151,9 @@ if Code.ensure_loaded?(:otel_exporter) do
 
     Every other attribute the table does not consume (`llm.token_count.total`,
     `llm.cost.*`, `llm.invocation_parameters`, `http.*`, ...) stays in `attributes` under its
-    original key; consumed keys, deprecated aliases included, do not. Cupel computes its own
-    cost.
+    original key; consumed keys, deprecated aliases included, do not. The one exception is
+    `gen_ai.operation.name`, which sets `kind` and stays too, so usage can be grouped by it.
+    Cupel computes its own cost.
 
     Sources, read 2026-11-12:
 
@@ -202,7 +214,7 @@ if Code.ensure_loaded?(:otel_exporter) do
       "invoke_workflow" => :chain
     }
 
-    @kind_keys ["openinference.span.kind", "gen_ai.operation.name"]
+    @openinference_kind_key "openinference.span.kind"
     @model_keys ["gen_ai.request.model", "gen_ai.response.model", "llm.model_name"]
     @provider_keys ["gen_ai.provider.name", "gen_ai.system", "llm.provider", "llm.system"]
     @input_token_keys [
@@ -215,16 +227,28 @@ if Code.ensure_loaded?(:otel_exporter) do
       "gen_ai.usage.completion_tokens",
       "llm.token_count.completion"
     ]
+    @cache_read_keys [
+      "gen_ai.usage.cache_read.input_tokens",
+      "llm.token_count.prompt_details.cache_read"
+    ]
+    @cache_write_keys [
+      "gen_ai.usage.cache_write.input_tokens",
+      "gen_ai.usage.cache_creation.input_tokens",
+      "llm.token_count.prompt_details.cache_write"
+    ]
     @input_keys ["gen_ai.input.messages", "gen_ai.tool.call.arguments", "input.value"]
     @output_keys ["gen_ai.output.messages", "gen_ai.tool.call.result", "output.value"]
     @tool_name_keys ["gen_ai.tool.name", "tool.name"]
     @error_type_key "error.type"
 
-    @always_consumed @kind_keys ++
+    # gen_ai.operation.name is not here: it stays in the attributes (see the moduledoc).
+    @always_consumed [@openinference_kind_key] ++
                        @model_keys ++
                        @provider_keys ++
                        @input_token_keys ++
-                       @output_token_keys
+                       @output_token_keys ++
+                       @cache_read_keys ++
+                       @cache_write_keys
 
     # Content attributes (see the moduledoc): every key that carries prompt, completion,
     # message, tool or document text, and the side whose redactors must see it. A prefix
@@ -337,6 +361,9 @@ if Code.ensure_loaded?(:otel_exporter) do
       {parent, remote} = parent(record)
       {error, error_consumed} = error(record, attrs)
       {name, name_consumed} = name(record, kind, attrs)
+      cache_read = attrs |> first(@cache_read_keys) |> tokens()
+      cache_write = attrs |> first(@cache_write_keys) |> tokens()
+      input_tokens = attrs |> first(@input_token_keys) |> tokens()
 
       consumed =
         [scope_attribute | @always_consumed] ++ error_consumed ++ name_consumed
@@ -355,8 +382,14 @@ if Code.ensure_loaded?(:otel_exporter) do
         provider: first(attrs, @provider_keys),
         input: place(inputs, @input_keys),
         output: place(outputs, @output_keys),
-        input_tokens: attrs |> first(@input_token_keys) |> tokens(),
+        input_tokens:
+          if(uncached_input?(record, attrs),
+            do: input_tokens,
+            else: uncached(input_tokens, (cache_read || 0) + (cache_write || 0))
+          ),
         output_tokens: attrs |> first(@output_token_keys) |> tokens(),
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
         cost: nil,
         status: if(error_status?(record), do: :error, else: :ok),
         error: error,
@@ -668,6 +701,21 @@ if Code.ensure_loaded?(:otel_exporter) do
     end
 
     defp decode(value), do: value
+
+    # Both conventions count the cached tokens in the input tokens; Cupel does not.
+    # LangChain copies Anthropic's input count, which leaves the cached tokens out.
+    defp uncached_input?(record, attrs) do
+      case span(record, :instrumentation_scope) do
+        {:instrumentation_scope, "langchain", _version, _schema_url} ->
+          first(attrs, @provider_keys) == "anthropic"
+
+        _ ->
+          false
+      end
+    end
+
+    defp uncached(input, cached) when is_integer(input) and input >= cached, do: input - cached
+    defp uncached(input, _cached), do: input
 
     defp tokens(nil), do: nil
     defp tokens(count) when is_integer(count) and count >= 0, do: count

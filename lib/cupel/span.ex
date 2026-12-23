@@ -50,6 +50,8 @@ defmodule Cupel.Span do
     field :output, Cupel.Types.JSON
     field :input_tokens, :integer
     field :output_tokens, :integer
+    field :cache_read_tokens, :integer
+    field :cache_write_tokens, :integer
     field :cost, :decimal
     field :status, Ecto.Enum, values: @statuses
     field :error, :string
@@ -82,6 +84,8 @@ defmodule Cupel.Span do
          {:ok, output} <- json(span, :output),
          {:ok, input_tokens} <- optional_int(span, :input_tokens, @int4_max),
          {:ok, output_tokens} <- optional_int(span, :output_tokens, @int4_max),
+         {:ok, cache_read_tokens} <- optional_int(span, :cache_read_tokens, @int4_max),
+         {:ok, cache_write_tokens} <- optional_int(span, :cache_write_tokens, @int4_max),
          {:ok, cost} <- cost(span),
          {:ok, status} <- member(span, :status, @statuses),
          {:ok, error} <- optional_text(span, :error),
@@ -102,6 +106,8 @@ defmodule Cupel.Span do
          output: output,
          input_tokens: input_tokens,
          output_tokens: output_tokens,
+         cache_read_tokens: cache_read_tokens,
+         cache_write_tokens: cache_write_tokens,
          cost: cost,
          status: status,
          error: error,

@@ -337,6 +337,11 @@ defmodule Cupel.MCPTest do
               model: model,
               input_tokens: 100 + i,
               output_tokens: 10 + i,
+              cache_read_tokens: 1_000,
+              attributes: %{
+                "gen_ai.operation.name" => if(rem(i, 3) == 0, do: "summary", else: "chat"),
+                "request_id" => "r-#{i}"
+              },
               cost: cost,
               duration_us: i * 10_000,
               status: if(i <= 4, do: :error, else: :ok),
@@ -371,7 +376,7 @@ defmodule Cupel.MCPTest do
       assert newest["name"] == "run-1"
       assert newest["models"] == ["claude-sonnet"]
       assert newest["status"] == "error"
-      assert newest["total_tokens"] == 101 + 11
+      assert newest["total_tokens"] == 101 + 11 + 1_000
       assert newest["cost"] == "0.05"
       assert newest["latency_ms"] == 1500.0
       assert {:ok, _, 0} = DateTime.from_iso8601(newest["started_at"])
@@ -411,6 +416,9 @@ defmodule Cupel.MCPTest do
             "errors" => Enum.count(spans, &(&1.status == :error)),
             "input_tokens" => spans |> Enum.map(& &1.input_tokens) |> Enum.sum(),
             "output_tokens" => spans |> Enum.map(& &1.output_tokens) |> Enum.sum(),
+            "cache_read_tokens" => spans |> Enum.map(& &1.cache_read_tokens) |> Enum.sum(),
+            "cache_write_tokens" => 0,
+            "unpriced_calls" => 0,
             "cost" =>
               spans
               |> Enum.map(& &1.cost)
@@ -431,6 +439,40 @@ defmodule Cupel.MCPTest do
                call_tool(conn, "usage_summary", %{"since" => "7d", "group_by" => "name"})
 
       assert [%{"group" => "llm.chat", "calls" => 30}] = by_name
+    end
+
+    # #17 item 2
+    test "usage by an attribute the redactors leave readable", %{conn: conn} do
+      conn = viewer(conn)
+      args = %{"since" => "7d", "group_by" => "attribute:gen_ai.operation.name"}
+
+      assert {false, %{"group_by" => "attribute:gen_ai.operation.name", "rows" => rows}} =
+               call_tool(conn, "usage_summary", args)
+
+      assert rows |> Enum.map(&{&1["group"], &1["calls"]}) |> Enum.sort() ==
+               [{"chat", 20}, {"summary", 10}]
+
+      # No span carries it: one group without a label.
+      assert {false, %{"rows" => [%{"group" => nil, "calls" => 30}]}} =
+               call_tool(conn, "usage_summary", %{
+                 "since" => "7d",
+                 "group_by" => "attribute:stop_reason"
+               })
+    end
+
+    test "usage refuses an attribute that can be hashed or names one call", %{conn: conn} do
+      for key <- [
+            "customer_name",
+            "error.type",
+            "request_id",
+            "gen_ai.usage.input_tokens",
+            "x' OR 1=1 --"
+          ] do
+        assert {true, "Invalid argument group_by: must be one of " <> _} =
+                 conn
+                 |> viewer()
+                 |> call_tool("usage_summary", %{"group_by" => "attribute:" <> key})
+      end
     end
   end
 
@@ -480,7 +522,7 @@ defmodule Cupel.MCPTest do
       refute Enum.any?(spans, &Map.has_key?(&1, "input"))
 
       assert Map.keys(hd(spans)) |> Enum.sort() ==
-               ~w(cost duration_ms error input_tokens kind model name output_tokens parent_span_id span_id status)
+               ~w(cache_read_tokens cache_write_tokens cost duration_ms error input_tokens kind model name output_tokens parent_span_id span_id status)
 
       args = %{"trace_id" => ctx.root.trace_id, "span_id" => ctx.llm.span_id}
 

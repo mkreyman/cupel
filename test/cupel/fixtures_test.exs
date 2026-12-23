@@ -4,7 +4,7 @@ defmodule Cupel.FixturesTest do
   import Cupel.Fixtures
 
   @span_keys ~w(trace_id span_id parent_span_id scope kind name model provider input output
-                input_tokens output_tokens cost status error started_at duration_us attributes)a
+                input_tokens output_tokens cache_read_tokens cache_write_tokens cost status error started_at duration_us attributes)a
 
   # TC-1.1.4
   test "trace/1 builds one root and its children under one trace id" do

@@ -22,11 +22,12 @@ defmodule Cupel.Store do
   import Ecto.Query
 
   alias Cupel.Config
+  alias Cupel.Redactor.HashContent
   alias Cupel.Span
 
   @insert_timeout 15_000
   @read_timeout 5_000
-  # 18 bound columns x 1,000 rows stays under Postgres's 65,535 parameters.
+  # 20 bound columns x 1,000 rows stays under Postgres's 65,535 parameters.
   @chunk_size 1_000
   @page_size 50
   @max_page_size 200
@@ -254,14 +255,16 @@ defmodule Cupel.Store do
           models: [String.t()],
           total_tokens: non_neg_integer(),
           cost: Decimal.t() | nil,
+          unpriced_calls: non_neg_integer(),
           error?: boolean()
         }
 
   @doc """
   Totals per trace for `trace_ids` (a page of at most a few hundred), in one grouped query
   over the spans the viewer can see (`:scopes`, as `get_trace/2`): the distinct models in
-  name order, input plus output tokens, the summed cost (`nil` when every visible span's
-  cost is `nil`) and whether any visible span errored. A trace with no visible span is
+  name order, every token counted (input, output and prompt-cache), the summed cost (`nil`
+  when every visible span's cost is `nil`), how many spans with tokens have no cost and so are
+  missing from that sum, and whether any visible span errored. A trace with no visible span is
   absent from the map, and so is an id that is not valid UTF-8 or holds a NUL byte.
   Options: `:config`, `:scopes`, `:timeout`.
   """
@@ -285,10 +288,19 @@ defmodule Cupel.Store do
             s.trace_id,
             fragment("array_agg(DISTINCT ?) FILTER (WHERE ? IS NOT NULL)", s.model, s.model),
             type(
-              sum(coalesce(s.input_tokens, 0) + coalesce(s.output_tokens, 0)),
+              sum(
+                coalesce(s.input_tokens, 0) + coalesce(s.output_tokens, 0) +
+                  coalesce(s.cache_read_tokens, 0) + coalesce(s.cache_write_tokens, 0)
+              ),
               :integer
             ),
             sum(s.cost),
+            filter(
+              count(s.id),
+              is_nil(s.cost) and
+                (s.input_tokens > 0 or s.output_tokens > 0 or s.cache_read_tokens > 0 or
+                   s.cache_write_tokens > 0)
+            ),
             fragment("bool_or(?)", s.status == ^:error)
           }
         )
@@ -304,12 +316,13 @@ defmodule Cupel.Store do
     end
   end
 
-  defp totals_row({trace_id, models, tokens, cost, error?}) do
+  defp totals_row({trace_id, models, tokens, cost, unpriced, error?}) do
     {trace_id,
      %{
        models: Enum.sort(models || []),
        total_tokens: tokens || 0,
        cost: cost,
+       unpriced_calls: unpriced,
        error?: error? == true
      }}
   end
@@ -321,7 +334,10 @@ defmodule Cupel.Store do
           errors: non_neg_integer(),
           input_tokens: non_neg_integer(),
           output_tokens: non_neg_integer(),
+          cache_read_tokens: non_neg_integer(),
+          cache_write_tokens: non_neg_integer(),
           cost: Decimal.t() | nil,
+          unpriced_calls: non_neg_integer(),
           p95_ms: float() | nil
         }
 
@@ -329,13 +345,16 @@ defmodule Cupel.Store do
 
   @doc """
   Token use and cost of the viewer's visible spans of kind `:llm`, in one grouped query:
-  per group the calls, errors, input and output tokens, summed cost (`nil` when no span
-  of the group has one) and the 95th percentile duration in ms, ordered by cost (highest
+  per group the calls, errors, input, output and prompt-cache tokens, summed cost (`nil`
+  when no span of the group has one), how many calls with tokens are missing from it because
+  they have no cost, and the 95th percentile duration in ms, ordered by cost (highest
   first, unpriced last) then calls, at most 100 groups.
 
   Options: `:config`, `:scopes` (as `get_trace/2`: a span's effective scope is its own or
   its root's), `:from` (inclusive, on the span's `started_at`), `:group_by` (`:model`
-  (default), `:name` or `:scope`, the effective scope) and `:timeout`.
+  (default), `:name`, `:scope`, the effective scope, or `{:attribute, key}` with a key of
+  `Cupel.Redactor.HashContent.groupable_attributes/0`, the span's attribute as text) and
+  `:timeout`.
   """
   @spec usage(keyword()) :: {:ok, [usage_row()]} | error()
   def usage(opts \\ []) do
@@ -371,7 +390,21 @@ defmodule Cupel.Store do
       errors: dynamic([span: s], filter(count(s.id), s.status == ^:error)),
       input_tokens: dynamic([span: s], type(sum(coalesce(s.input_tokens, 0)), :integer)),
       output_tokens: dynamic([span: s], type(sum(coalesce(s.output_tokens, 0)), :integer)),
+      cache_read_tokens:
+        dynamic([span: s], type(sum(coalesce(s.cache_read_tokens, 0)), :integer)),
+      cache_write_tokens:
+        dynamic([span: s], type(sum(coalesce(s.cache_write_tokens, 0)), :integer)),
       cost: dynamic([span: s], sum(s.cost)),
+      unpriced_calls:
+        dynamic(
+          [span: s],
+          filter(
+            count(s.id),
+            is_nil(s.cost) and
+              (s.input_tokens > 0 or s.output_tokens > 0 or s.cache_read_tokens > 0 or
+                 s.cache_write_tokens > 0)
+          )
+        ),
       p95_ms:
         dynamic(
           [span: s],
@@ -393,7 +426,17 @@ defmodule Cupel.Store do
 
   defp usage_group(:name), do: dynamic([span: s], s.name)
   defp usage_group(:scope), do: dynamic([span: s, root: r], coalesce(s.scope, r.scope))
-  defp usage_group(_model), do: dynamic([span: s], s.model)
+
+  # One clause per allowed key, the key a literal in the SQL: as a parameter it would be
+  # bound once in the select and once in the GROUP BY, which Postgres reads as two
+  # different expressions. A key off the list matches no clause, so a hashed value is never
+  # a group label.
+  for key <- HashContent.groupable_attributes() do
+    defp usage_group({:attribute, unquote(key)}),
+      do: dynamic([span: s], fragment(unquote("? ->> '#{key}'"), s.attributes))
+  end
+
+  defp usage_group(:model), do: dynamic([span: s], s.model)
 
   defp filter_span_from(query, %DateTime{} = from),
     do: where(query, [span: s], s.started_at >= ^from)

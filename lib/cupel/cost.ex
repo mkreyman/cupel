@@ -14,25 +14,42 @@ defmodule Cupel.Cost do
   # writer's state or flood the log.
   @max_warned 1_000
 
-  @type price :: %{input: Decimal.t(), output: Decimal.t()}
+  @type price :: %{
+          required(:input) => Decimal.t(),
+          required(:output) => Decimal.t(),
+          optional(:cache_read) => Decimal.t(),
+          optional(:cache_write) => Decimal.t()
+        }
   @type prices :: %{optional(String.t()) => price()}
 
+  # Each token count and the key of its price.
+  @counts [
+    input_tokens: :input,
+    output_tokens: :output,
+    cache_read_tokens: :cache_read,
+    cache_write_tokens: :cache_write
+  ]
+
   @doc """
-  `(input_tokens * price.input + output_tokens * price.output) / 1_000_000` as an exact
-  Decimal for the span's model (exact, case-sensitive), a nil count counting as 0; nil
-  when the span has no model, the model has no price, or both counts are nil.
+  The sum of each token count times its price (`input_tokens` at `:input`, `output_tokens`
+  at `:output`, `cache_read_tokens` at `:cache_read`, `cache_write_tokens` at
+  `:cache_write`) over 1,000,000, as an exact Decimal for the span's model (exact,
+  case-sensitive), a nil count counting as 0; nil when the span has no model, the model has
+  no price, every count is nil, or a count above 0 has no price (a cost that leaves cached
+  tokens out would read as the whole cost).
   """
   @spec compute(map(), prices()) :: Decimal.t() | nil
   def compute(%{model: model} = span, prices) when is_binary(model) and is_map(prices) do
-    input = Map.get(span, :input_tokens)
-    output = Map.get(span, :output_tokens)
+    counts = for {field, key} <- @counts, count = Map.get(span, field), do: {key, count}
 
-    with %{input: in_price, output: out_price} <- Map.get(prices, model),
-         true <- count?(input) and count?(output),
-         false <- is_nil(input) and is_nil(output) do
-      in_price
-      |> Decimal.mult(input || 0)
-      |> Decimal.add(Decimal.mult(out_price, output || 0))
+    with %{} = price <- Map.get(prices, model),
+         true <- counts != [] and Enum.all?(counts, fn {_key, count} -> count?(count) end),
+         true <- unpriced(counts, price) == [] do
+      counts
+      |> Enum.reject(fn {_key, count} -> count == 0 end)
+      |> Enum.reduce(Decimal.new(0), fn {key, count}, sum ->
+        Decimal.add(sum, Decimal.mult(Map.fetch!(price, key), count))
+      end)
       |> Decimal.div(@million)
     else
       _ -> nil
@@ -45,8 +62,9 @@ defmodule Cupel.Cost do
   Sets `:cost` to `compute/2` when the span's cost is nil and returns `{span, warned}`; a
   cost the caller set is kept. Logs `No price for model "<model>": cost is blank.` (the
   model inspected) once per model not in `warned` (a span with a model, a token count and
-  no price) and returns `warned` with it added, until `warned` holds 1,000 models; after
-  that it logs and adds nothing.
+  no price), or `No cache price for model "<model>": cost is blank.` when only the price of
+  its cached tokens is missing, and returns `warned` with the model added, until `warned`
+  holds 1,000 models; after that it logs and adds nothing.
   """
   @spec apply(term(), prices(), MapSet.t(String.t())) :: {term(), MapSet.t(String.t())}
   def apply(%{} = span, prices, warned) do
@@ -63,13 +81,13 @@ defmodule Cupel.Cost do
   def apply(span, _prices, warned), do: {span, warned}
 
   defp maybe_warn(%{model: model} = span, nil, prices, warned) when is_binary(model) do
-    tokens? = Map.get(span, :input_tokens) != nil or Map.get(span, :output_tokens) != nil
+    missing = missing_price(span, Map.get(prices, model))
 
-    if tokens? and not Map.has_key?(prices, model) and not MapSet.member?(warned, model) and
+    if missing != nil and not MapSet.member?(warned, model) and
          MapSet.size(warned) < @max_warned do
       # The model string is the caller's (an end user may choose it): quoted, so a newline
       # or an escape code cannot forge a log line.
-      Logger.warning("No price for model #{inspect(model)}: cost is blank.")
+      Logger.warning("No #{missing} for model #{inspect(model)}: cost is blank.")
       MapSet.put(warned, model)
     else
       warned
@@ -78,6 +96,22 @@ defmodule Cupel.Cost do
 
   defp maybe_warn(_span, _cost, _prices, warned), do: warned
 
-  defp count?(nil), do: true
+  # What the host's price table lacks for this span, or nil when the cost is blank for
+  # another reason (no token count, a malformed one).
+  defp missing_price(span, price) do
+    counts = for {field, key} <- @counts, count = Map.get(span, field), do: {key, count}
+
+    cond do
+      counts == [] -> nil
+      price == nil -> "price"
+      unpriced(counts, price) != [] -> "cache price"
+      true -> nil
+    end
+  end
+
+  # Only the cache prices are optional (Cupel.Config).
+  defp unpriced(counts, price),
+    do: for({key, count} <- counts, count != 0, not Map.has_key?(price, key), do: key)
+
   defp count?(n), do: is_integer(n) and n >= 0
 end
