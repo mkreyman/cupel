@@ -162,10 +162,9 @@ Every paginated screen (1.11, 1.16, 1.17): a `?page=` past the last page while t
    having seen the exact messages, tool calls and model of that request, and, in release 2,
    having copied it into a dataset and run an experiment that shows whether a prompt change
    fixes it without breaking the other examples.
-2. **Old way vs new way.** Today they read logs and hand-built eval mix tasks (HomeCareBilling:
-   `HomeCareBilling.Mcp.Eval`, `mix hcb.paper_capture.eval`). Cupel does not retire them in
-   this repo; HCB adopts it in an HCB epic. The one entry point is the trace list at the mount
-   path.
+2. **Old way vs new way.** Today they read logs and hand-built eval mix tasks. Cupel does
+   not retire them in this repo; the host application adopts it in its own work. The one entry
+   point is the trace list at the mount path.
 3. **Inputs mapped to the source.** A span's fields come from the instrumentation: OpenTelemetry
    GenAI attributes (`gen_ai.request.model`, `gen_ai.usage.input_tokens`, ...) or OpenInference
    attributes (`llm.model_name`, `llm.token_count.prompt`, `input.value`, ...), or the arguments

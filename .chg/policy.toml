@@ -5,7 +5,7 @@
 # `high`. Globs are repo-root anchored: `*` stays in one segment, `**` crosses `/`.
 #
 # Why these paths: Cupel stores LLM prompts and outputs in the host's database, and its
-# first host (HomeCareBilling) holds PHI (issue #5: redaction before storage is a hard
+# first host holds health data (issue #5: redaction before storage is a hard
 # requirement). Mark, 2026-11-12, after PR #8 merged without a /security-review: "it should
 # have". Overturned by Mark asking for a different set of paths or depth.
 [review]

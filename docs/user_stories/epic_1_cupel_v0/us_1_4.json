@@ -5,7 +5,7 @@
   "priority": "high",
   "phase": "release_1_traces",
   "story": {"as_a": "developer of an application that sends PHI or secrets to an LLM", "i_want_to": "configure redactors that drop keys, mask patterns or hash message content before any span is stored", "so_that": "sensitive content never reaches the database, and I am told at boot when nothing is redacting"},
-  "rationale": "Cupel stores prompts and completions, which in a host like HomeCareBilling carry patient data. DESIGN.md § Security says redaction runs before storage so redacted content never reaches the database. This story defines the contract and the three built-ins; the writer (US-1.5) runs them on every span. A redactor that fails must not let the unredacted span through, and a host with no redactor must hear about it once, in words that say what to do.",
+  "rationale": "Cupel stores prompts and completions, which in a health-care host carry patient data. DESIGN.md § Security says redaction runs before storage so redacted content never reaches the database. This story defines the contract and the three built-ins; the writer (US-1.5) runs them on every span. A redactor that fails must not let the unredacted span through, and a host with no redactor must hear about it once, in words that say what to do.",
   "acceptance_criteria": [
     {"id": "AC-1.4.1", "description": "Cupel.Config.validate!/1 accepts :redactors as a list of modules or {module, keyword} tuples, normalizes each to {module, opts} (a bare module gets []), and defaults to []."},
     {"id": "AC-1.4.2", "description": "Cupel.Config.validate!/1 raises ArgumentError \"Cupel redactor <inspect(module)> does not define redact/2\" for a :redactors entry whose module is not loaded or does not export redact/2."},
