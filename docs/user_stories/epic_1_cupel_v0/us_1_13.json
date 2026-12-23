@@ -5,7 +5,7 @@
   "priority": "high",
   "phase": "release_2_evals",
   "story": {"as_a": "developer of the host app", "i_want_to": "keep named datasets of examples in my own Postgres, many of them copied from real spans", "so_that": "a request that misbehaved in production becomes a test case I can score every new prompt or model against"},
-  "rationale": "Release 1 records what happened; release 2 starts with keeping chosen records as examples (DESIGN.md 'What it is made of', 8). Today the host hand-builds its eval inputs in code (HCB: lib/home_care_billing/mcp/eval.ex:3-4 reads a fixed RequestSet module), so a failing production request has no path into the eval set. Arize Phoenix keeps the same shape (dataset of examples with input, reference output and metadata; arize.com/docs/phoenix datasets overview, read 2026-11-12). This story adds the four release-2 tables in one migration version and the dataset context; experiments and their screens build on it.",
+  "rationale": "Release 1 records what happened; release 2 starts with keeping chosen records as examples (DESIGN.md 'What it is made of', 8). Today the host hand-builds its eval inputs in code (the first host reads a fixed module of requests), so a failing production request has no path into the eval set. Arize Phoenix keeps the same shape (dataset of examples with input, reference output and metadata; arize.com/docs/phoenix datasets overview, read 2026-11-12). This story adds the four release-2 tables in one migration version and the dataset context; experiments and their screens build on it.",
   "acceptance_criteria": [
     {"id": "AC-1.13.1", "description": "Cupel.Migration.up(version: 2) creates cupel_datasets, cupel_examples, cupel_experiments and cupel_results with the columns and indexes in technical_notes, and running up(version: 2) a second time, or down(version: 2) twice, succeeds and leaves the same schema; after up(version: 2) Cupel.Migration.migrated_version!/2 returns 2, after down(version: 2) it returns 1, and an up(version: 2) after that down creates the four tables again."},
     {"id": "AC-1.13.2", "description": "Cupel.Datasets.create_dataset(%{scope: s, name: n, description: d}, opts) returns {:ok, %Cupel.Dataset{}}; a second dataset with the same name in the same scope (nil scope counts as one scope) returns {:error, changeset} with the error \"has already been taken\" on :name."},
@@ -40,7 +40,7 @@
     "Cupel.Example.unwrap/1 returns v for a map whose only key is \"value\" (%{\"value\" => v}, the shape a copied span's non-map input or output is stored in) and the map itself otherwise: a map with \"value\" and other keys is real data, not a wrapper. Scorers and screens use it to compare and show values.",
     "Every timestamp column is timestamptz. A status read compares it with now() directly (never now() AT TIME ZONE 'UTC', which is a naive timestamp the session's TimeZone would shift), so Running and Stopped do not depend on the database session's time zone.",
     "Test helpers: Cupel.Fixtures.dataset/1 (README Names: test helpers) and Cupel.Fixtures.example/1 (new here) in test/support/fixtures.ex.",
-    "Prior art (inspiration, not a dependency): HCB keeps its eval cases as code (lib/home_care_billing/mcp/eval.ex:3-4) and recordings as files (lib/home_care_billing/ai/replay_llm.ex:6-8); Cupel keeps them as rows so a screen can add one."
+    "Prior art (inspiration, not a dependency): the first host keeps its eval cases as code and recordings as files; Cupel keeps them as rows so a screen can add one."
   ],
   "dependencies": [
     "US-1.3"

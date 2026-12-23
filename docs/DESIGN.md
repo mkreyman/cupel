@@ -221,9 +221,8 @@ root span is the one with no parent.
 - **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard, MCP trace tools.
 - **Release 2, evals:** datasets, experiments, scorers, eval screens, MCP eval tools.
 
-HomeCareBilling is the first host. Moving HCB's three eval tools (`HomeCareBilling.Mcp.Eval`,
-`mix hcb.paper_capture.eval`, `HomeCareBilling.AI.ReplayLLM`) onto Cupel is an HCB
-epic, written after release 2, not part of this repository.
+Moving the first host's own eval tools onto Cupel is work for that application, planned after
+release 2, not part of this repository.
 
 ## Defaults the owner may change
 
