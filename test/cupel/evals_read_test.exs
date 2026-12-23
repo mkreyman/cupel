@@ -51,8 +51,8 @@ defmodule Cupel.EvalsReadTest do
 
   describe "list_experiments/1 and count_experiments/1" do
     test "newest first, paged, with dataset name, result count and scope", %{cfg: cfg} do
-      d1 = dataset!(cfg, scope: "t1", name: "d1")
-      d2 = dataset!(cfg, scope: "t2", name: "d2")
+      d1 = dataset!(cfg, scope: "read-t1", name: "d1")
+      d2 = dataset!(cfg, scope: "read-t2", name: "d2")
       [ex | _] = examples!(d1, cfg, 2)
 
       old = experiment!(d1, name: "old", started_at: ago(60))
@@ -60,15 +60,15 @@ defmodule Cupel.EvalsReadTest do
       other = experiment!(d2, name: "other")
       result!(new, ex)
 
-      assert {:ok, [first, second]} = Evals.list_experiments(config: cfg, scopes: ["t1"])
+      assert {:ok, [first, second]} = Evals.list_experiments(config: cfg, scopes: ["read-t1"])
       assert {first.id, second.id} == {new, old}
       assert first.dataset_name == "d1"
       assert first.result_count == 1
       assert second.result_count == 0
-      assert {:ok, 2} = Evals.count_experiments(config: cfg, scopes: ["t1"])
+      assert {:ok, 2} = Evals.count_experiments(config: cfg, scopes: ["read-t1"])
 
       assert {:ok, [%{id: ^old}]} =
-               Evals.list_experiments(config: cfg, scopes: ["t1"], limit: 1, offset: 1)
+               Evals.list_experiments(config: cfg, scopes: ["read-t1"], limit: 1, offset: 1)
 
       assert {:ok, all} = Evals.list_experiments(config: cfg)
       assert other in Enum.map(all, & &1.id)
@@ -79,19 +79,25 @@ defmodule Cupel.EvalsReadTest do
     end
 
     test "the :dataset_id filter narrows and never widens the scopes", %{cfg: cfg} do
-      d1 = dataset!(cfg, scope: "t1")
-      d2 = dataset!(cfg, scope: "t1")
-      d3 = dataset!(cfg, scope: "t2")
+      d1 = dataset!(cfg, scope: "read-t1")
+      d2 = dataset!(cfg, scope: "read-t1")
+      d3 = dataset!(cfg, scope: "read-t2")
       experiment!(d1)
       b = experiment!(d2)
       experiment!(d3)
 
       assert {:ok, [%{id: ^b}]} =
-               Evals.list_experiments(config: cfg, scopes: ["t1"], dataset_id: d2.id)
+               Evals.list_experiments(config: cfg, scopes: ["read-t1"], dataset_id: d2.id)
 
-      assert {:ok, 1} = Evals.count_experiments(config: cfg, scopes: ["t1"], dataset_id: d2.id)
-      assert {:ok, []} = Evals.list_experiments(config: cfg, scopes: ["t1"], dataset_id: d3.id)
-      assert {:ok, 0} = Evals.count_experiments(config: cfg, scopes: ["t1"], dataset_id: d3.id)
+      assert {:ok, 1} =
+               Evals.count_experiments(config: cfg, scopes: ["read-t1"], dataset_id: d2.id)
+
+      assert {:ok, []} =
+               Evals.list_experiments(config: cfg, scopes: ["read-t1"], dataset_id: d3.id)
+
+      assert {:ok, 0} =
+               Evals.count_experiments(config: cfg, scopes: ["read-t1"], dataset_id: d3.id)
+
       assert {:ok, []} = Evals.list_experiments(config: cfg, dataset_id: "x")
       assert {:ok, 0} = Evals.count_experiments(config: cfg, dataset_id: -1)
     end
@@ -126,13 +132,13 @@ defmodule Cupel.EvalsReadTest do
 
   describe "get_experiment/2" do
     test "returns one visible experiment with its dataset name", %{cfg: cfg} do
-      ds = dataset!(cfg, scope: "t1", name: "tickets")
+      ds = dataset!(cfg, scope: "read-t1", name: "tickets")
       id = experiment!(ds, name: "v1")
 
       assert {:ok, %Experiment{id: ^id, name: "v1", dataset_name: "tickets", result_count: 0}} =
-               Evals.get_experiment(id, config: cfg, scopes: ["t1"])
+               Evals.get_experiment(id, config: cfg, scopes: ["read-t1"])
 
-      assert {:error, :not_found} = Evals.get_experiment(id, config: cfg, scopes: ["t2"])
+      assert {:error, :not_found} = Evals.get_experiment(id, config: cfg, scopes: ["read-t2"])
       assert {:error, :not_found} = Evals.get_experiment(id, config: cfg, scopes: [])
       assert {:error, :not_found} = Evals.get_experiment(999_999_999, config: cfg)
       assert {:error, :not_found} = Evals.get_experiment("1", config: cfg)
@@ -144,26 +150,26 @@ defmodule Cupel.EvalsReadTest do
 
   describe "list_results/2 and count_results/2" do
     test "by example id with the example, paged, scoped", %{cfg: cfg} do
-      ds = dataset!(cfg, scope: "t1")
+      ds = dataset!(cfg, scope: "read-t1")
       [e1, e2, e3] = examples!(ds, cfg, 3)
       x = experiment!(ds)
       result!(x, e3)
       result!(x, e1, status: :error, output: nil, error: ":rate_limited")
       result!(x, e2)
 
-      assert {:ok, [r1, r2, r3]} = Evals.list_results(x, config: cfg, scopes: ["t1"])
+      assert {:ok, [r1, r2, r3]} = Evals.list_results(x, config: cfg, scopes: ["read-t1"])
       assert Enum.map([r1, r2, r3], & &1.example_id) == [e1.id, e2.id, e3.id]
       assert r1.status == :error
       assert r1.example.input == e1.input
-      assert {:ok, 3} = Evals.count_results(x, config: cfg, scopes: ["t1"])
+      assert {:ok, 3} = Evals.count_results(x, config: cfg, scopes: ["read-t1"])
 
       assert {:ok, [%Result{example_id: id}]} =
                Evals.list_results(x, config: cfg, limit: 1, offset: 1)
 
       assert id == e2.id
 
-      assert {:ok, []} = Evals.list_results(x, config: cfg, scopes: ["t2"])
-      assert {:ok, 0} = Evals.count_results(x, config: cfg, scopes: ["t2"])
+      assert {:ok, []} = Evals.list_results(x, config: cfg, scopes: ["read-t2"])
+      assert {:ok, 0} = Evals.count_results(x, config: cfg, scopes: ["read-t2"])
       assert {:ok, []} = Evals.list_results("x", config: cfg)
 
       assert {:error, :timeout} =
@@ -173,7 +179,7 @@ defmodule Cupel.EvalsReadTest do
 
   describe "compare/3" do
     setup %{cfg: cfg} do
-      ds = dataset!(cfg, scope: "t1")
+      ds = dataset!(cfg, scope: "read-t1")
       exs = examples!(ds, cfg, 3)
       a = experiment!(ds, name: "a")
       b = experiment!(ds, name: "b")
@@ -187,7 +193,7 @@ defmodule Cupel.EvalsReadTest do
       result!(b, e2, scores: score(1.0))
       result!(b, e3, status: :error, output: nil, scores: %{})
 
-      assert {:ok, [r1, r2, r3]} = Evals.compare(a, b, config: cfg, scopes: ["t1"])
+      assert {:ok, [r1, r2, r3]} = Evals.compare(a, b, config: cfg, scopes: ["read-t1"])
       assert Enum.map([r1, r2, r3], & &1.example.id) == [e1.id, e2.id, e3.id]
       assert r1.a.scores == score(1.0)
       assert r1.b == nil
@@ -263,12 +269,12 @@ defmodule Cupel.EvalsReadTest do
 
     test "different datasets, unknown or hidden ids, and failures", ctx do
       %{cfg: cfg, a: a} = ctx
-      other = experiment!(dataset!(cfg, scope: "t1"))
-      hidden = experiment!(dataset!(cfg, scope: "t2"))
+      other = experiment!(dataset!(cfg, scope: "read-t1"))
+      hidden = experiment!(dataset!(cfg, scope: "read-t2"))
 
       assert {:error, :different_datasets} = Evals.compare(a, other, config: cfg)
       assert {:error, :not_found} = Evals.compare(a, 999_999_999, config: cfg)
-      assert {:error, :not_found} = Evals.compare(a, hidden, config: cfg, scopes: ["t1"])
+      assert {:error, :not_found} = Evals.compare(a, hidden, config: cfg, scopes: ["read-t1"])
       assert {:error, :not_found} = Evals.compare(a, a, config: cfg, scopes: [])
       assert {:error, :not_found} = Evals.compare("a", a, config: cfg)
       assert {:ok, _} = Evals.compare(a, a, config: cfg)

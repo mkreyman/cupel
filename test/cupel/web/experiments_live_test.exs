@@ -77,13 +77,13 @@ defmodule Cupel.Web.ExperimentsLiveTest do
   # TC-1.17.2 (AC-1.17.1)
   describe "the list" do
     test "paging, the dataset filter and scope", %{conn: conn} do
-      d1 = dataset!(scope: "t1", name: "d1")
-      d2 = dataset!(scope: "t1", name: "d2")
-      d3 = dataset!(scope: "t2", name: "d3")
+      d1 = dataset!(scope: "exp-t1", name: "d1")
+      d2 = dataset!(scope: "exp-t1", name: "d2")
+      d3 = dataset!(scope: "exp-t2", name: "d3")
       experiments!(d1, 51)
       [only_d2] = experiments!(d2, 1)
       [hidden] = experiments!(d3, 1)
-      conn = viewer(conn, ["t1"])
+      conn = viewer(conn, ["exp-t1"])
 
       {:ok, view, _} = live(conn, "/cupel/experiments")
       assert length(ids(view, "tr.cupel-experiment")) == 50
@@ -122,7 +122,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     end
 
     test "a row's cells", %{conn: conn} do
-      ds = dataset!(scope: "t1", name: "tickets")
+      ds = dataset!(scope: "exp-t1", name: "tickets")
       [ex1, ex2] = examples!(ds, 2)
       done = experiment!(ds, name: "v1", task_version: "p1", finished_at: DateTime.utc_now())
       result!(done, ex1)
@@ -130,7 +130,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
       running = experiment!(ds, name: "v2")
       stopped = experiment!(ds, name: "v3", started_at: ago(600))
 
-      {:ok, view, _} = live(viewer(conn, ["t1"]), "/cupel/experiments")
+      {:ok, view, _} = live(viewer(conn, ["exp-t1"]), "/cupel/experiments")
 
       assert has_element?(view, "#experiment-#{done} .cupel-cell-name", "v1")
       assert has_element?(view, "#experiment-#{done} .cupel-cell-version", "p1")
@@ -149,8 +149,8 @@ defmodule Cupel.Web.ExperimentsLiveTest do
       assert text(view, "#experiments-empty") == @empty
       refute has_element?(view, "#experiments-next")
 
-      d1 = dataset!(scope: "t1")
-      d2 = dataset!(scope: "t1")
+      d1 = dataset!(scope: "exp-t1")
+      d2 = dataset!(scope: "exp-t1")
       experiment!(d1)
 
       {:ok, view, _} = live(viewer(conn, :all), "/cupel/experiments?dataset_id=#{d2.id}")
@@ -165,7 +165,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     end
 
     test "a later page that fails keeps the first page's rows", %{conn: conn} do
-      ds = dataset!(scope: "t1")
+      ds = dataset!(scope: "exp-t1")
       experiments!(ds, 51)
       conn = viewer(conn, :all, %{repo: Cupel.Test.PagedFailingRepo})
 
@@ -180,7 +180,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     end
 
     test "results and compare keep their rows when a later page fails", %{conn: conn} do
-      ds = dataset!(scope: "t1")
+      ds = dataset!(scope: "exp-t1")
       exs = examples!(ds, 51)
       a = experiment!(ds, finished_at: DateTime.utc_now())
       b = experiment!(ds, finished_at: DateTime.utc_now())
@@ -205,7 +205,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     end
 
     test "an experiment deleted while it is shown turns into not found", %{conn: conn} do
-      ds = dataset!(scope: "t1")
+      ds = dataset!(scope: "exp-t1")
       [e1 | _] = examples!(ds, 2)
       x = experiment!(ds)
       result!(x, e1)
@@ -223,7 +223,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     end
 
     test "a first load that fails shows only the flash, on every screen", %{conn: conn} do
-      ds = dataset!(scope: "t1")
+      ds = dataset!(scope: "exp-t1")
       id = experiment!(ds)
 
       for {repo, message} <- [
@@ -247,7 +247,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
 
   # TC-1.17.4 (AC-1.17.3)
   test "result rows: ok, error, timeout and a scorer error; another scope's id", %{conn: conn} do
-    ds = dataset!(scope: "t1")
+    ds = dataset!(scope: "exp-t1")
     [e1, e2, e3, e4] = examples!(ds, 4)
     x = experiment!(ds, finished_at: DateTime.utc_now())
     long = String.duplicate("y", 300)
@@ -267,8 +267,8 @@ defmodule Cupel.Web.ExperimentsLiveTest do
     judge_error =
       result!(x, e4, scores: %{"judge" => %{"error" => ":unparseable_judgement"}})
 
-    other = experiment!(dataset!(scope: "t2"))
-    conn = viewer(conn, ["t1"])
+    other = experiment!(dataset!(scope: "exp-t2"))
+    conn = viewer(conn, ["exp-t1"])
 
     {:ok, view, _} = live(conn, "/cupel/experiments/#{x}")
 
@@ -305,7 +305,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
 
   # TC-1.17.5 (AC-1.17.4, AC-1.17.1)
   test "the summary is over all results, not the loaded page", %{conn: conn} do
-    ds = dataset!(scope: "t1")
+    ds = dataset!(scope: "exp-t1")
     exs = examples!(ds, 60)
     x = experiment!(ds, finished_at: DateTime.utc_now())
 
@@ -328,7 +328,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
       end)
 
     {60, _} = Repo.insert_all(Result, rows)
-    conn = viewer(conn, ["t1"])
+    conn = viewer(conn, ["exp-t1"])
 
     {:ok, view, _} = live(conn, "/cupel/experiments/#{x}")
     summary = text(view, "#experiment-summary")
@@ -346,13 +346,13 @@ defmodule Cupel.Web.ExperimentsLiveTest do
 
   # TC-1.17.6 (AC-1.17.5)
   test "Running, Stopped and Finished, with a refresh tick sent directly", %{conn: conn} do
-    ds = dataset!(scope: "t1")
+    ds = dataset!(scope: "exp-t1")
     [e1, e2, _e3] = examples!(ds, 3)
     running = experiment!(ds, started_at: ago(30))
     result!(running, e1)
     stopped = experiment!(ds, started_at: ago(900))
     result!(stopped, e1, inserted_at: ago(360))
-    conn = viewer(conn, ["t1"])
+    conn = viewer(conn, ["exp-t1"])
 
     {:ok, view, _} = live(conn, "/cupel/experiments/#{running}")
     assert text(view, "#experiment-status") == "Running: 1 of 3 examples"
@@ -391,7 +391,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
   # TC-1.17.7 (AC-1.17.6, AC-1.17.1)
   describe "compare" do
     setup do
-      ds = dataset!(scope: "t1")
+      ds = dataset!(scope: "exp-t1")
       [e1, e2, e3] = examples!(ds, 3)
       a = experiment!(ds, name: "a", finished_at: DateTime.utc_now())
       b = experiment!(ds, name: "b", finished_at: DateTime.utc_now())
@@ -401,13 +401,13 @@ defmodule Cupel.Web.ExperimentsLiveTest do
       result!(b, e1, scores: exact(1.0))
       result!(b, e2, scores: exact(1.0))
       result!(b, e3, status: :error, output: nil, error: "boom")
-      c = experiment!(dataset!(scope: "t1"), name: "c")
+      c = experiment!(dataset!(scope: "exp-t1"), name: "c")
       %{a: a, b: b, c: c, exs: [e1, e2, e3]}
     end
 
     test "two experiments of one dataset side by side", %{conn: conn} = ctx do
       %{a: a, b: b, c: c, exs: [e1, e2, e3]} = ctx
-      conn = viewer(conn, ["t1"])
+      conn = viewer(conn, ["exp-t1"])
 
       {:ok, view, _} = live(conn, "/cupel/experiments/#{a}")
       assert has_element?(view, "#compare-with option[value='#{b}']")
@@ -455,7 +455,7 @@ defmodule Cupel.Web.ExperimentsLiveTest do
       result!(partial, e1, scores: exact(0.5))
 
       {:ok, view, _} =
-        live(viewer(conn, ["t1"]), "/cupel/experiments/compare?a=#{a}&b=#{partial}")
+        live(viewer(conn, ["exp-t1"]), "/cupel/experiments/compare?a=#{a}&b=#{partial}")
 
       row2 = Enum.at(ids(view, "tr.cupel-compare-row"), 1)
       assert text(view, "##{row2} .cupel-compare-b") == "—"
@@ -466,10 +466,10 @@ defmodule Cupel.Web.ExperimentsLiveTest do
 
   # TC-1.17.8 (AC-1.17.7)
   test "compare refuses two datasets, an unknown id and another scope's id", %{conn: conn} do
-    a = experiment!(dataset!(scope: "t1"))
-    c = experiment!(dataset!(scope: "t1"))
-    x = experiment!(dataset!(scope: "t2"))
-    conn = viewer(conn, ["t1"])
+    a = experiment!(dataset!(scope: "exp-t1"))
+    c = experiment!(dataset!(scope: "exp-t1"))
+    x = experiment!(dataset!(scope: "exp-t2"))
+    conn = viewer(conn, ["exp-t1"])
 
     {:ok, view, _} = live(conn, "/cupel/experiments/compare?a=#{a}&b=#{c}")
     assert text(view, "#compare-refused") == @refused
