@@ -259,46 +259,6 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
   end
 
   # TC-1.7.4
-  # #17 item 1: both conventions count the cached tokens inside the input tokens.
-  test "cache token counts are taken out of the input tokens" do
-    keys = [:input_tokens, :cache_read_tokens, :cache_write_tokens, :attributes]
-
-    for attributes <- [
-          %{
-            "gen_ai.usage.input_tokens" => 1_200,
-            "gen_ai.usage.cache_read.input_tokens" => 900,
-            "gen_ai.usage.cache_write.input_tokens" => 100
-          },
-          %{
-            "gen_ai.usage.input_tokens" => 1_200,
-            "gen_ai.usage.cache_read.input_tokens" => 900,
-            "gen_ai.usage.cache_creation.input_tokens" => "100"
-          },
-          %{
-            "openinference.span.kind" => "LLM",
-            "llm.token_count.prompt" => 1_200,
-            "llm.token_count.prompt_details.cache_read" => 900,
-            "llm.token_count.prompt_details.cache_write" => 100
-          }
-        ] do
-      assert [attributes: attributes] |> record() |> export_one() |> Map.take(keys) == %{
-               input_tokens: 200,
-               cache_read_tokens: 900,
-               cache_write_tokens: 100,
-               attributes: %{}
-             }
-    end
-
-    # Fewer input tokens than cached ones: the count already leaves them out.
-    apart = %{
-      "gen_ai.usage.input_tokens" => 200,
-      "gen_ai.usage.cache_read.input_tokens" => 900
-    }
-
-    assert %{input_tokens: 200, cache_read_tokens: 900, cache_write_tokens: nil} =
-             [attributes: apart] |> record() |> export_one()
-  end
-
   test "GenAI and OpenInference attribute sets for one call map alike" do
     messages_in = ~s([{"role":"user","content":"hi"}])
     messages_out = ~s([{"role":"assistant","content":"hello"}])
@@ -426,7 +386,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert span.name == "create_ticket"
       assert span.input == %{"title" => "x"}
       assert span.output == %{"id" => 7}
-      assert span.attributes == %{}
+      assert span.attributes == %{"gen_ai.operation.name" => "execute_tool"}
 
       oi =
         export_one(
@@ -644,6 +604,73 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
       assert span.output == "true"
       assert span.attributes == %{}
     end
+  end
+
+  # #17 item 1: both conventions count the cached tokens inside the input tokens.
+  test "cache token counts are taken out of the input tokens" do
+    keys = [:input_tokens, :cache_read_tokens, :cache_write_tokens, :attributes]
+
+    for attributes <- [
+          %{
+            "gen_ai.usage.input_tokens" => 1_200,
+            "gen_ai.usage.cache_read.input_tokens" => 900,
+            "gen_ai.usage.cache_write.input_tokens" => 100
+          },
+          %{
+            "gen_ai.usage.input_tokens" => 1_200,
+            "gen_ai.usage.cache_read.input_tokens" => 900,
+            "gen_ai.usage.cache_creation.input_tokens" => "100"
+          },
+          %{
+            "openinference.span.kind" => "LLM",
+            "llm.token_count.prompt" => 1_200,
+            "llm.token_count.prompt_details.cache_read" => 900,
+            "llm.token_count.prompt_details.cache_write" => 100
+          }
+        ] do
+      assert [attributes: attributes] |> record() |> export_one() |> Map.take(keys) == %{
+               input_tokens: 200,
+               cache_read_tokens: 900,
+               cache_write_tokens: 100,
+               attributes: %{}
+             }
+    end
+
+    # Fewer input tokens than cached ones: the count already leaves them out.
+    apart = %{
+      "gen_ai.usage.input_tokens" => 200,
+      "gen_ai.usage.cache_read.input_tokens" => 900
+    }
+
+    assert %{input_tokens: 200, cache_read_tokens: 900, cache_write_tokens: nil} =
+             [attributes: apart] |> record() |> export_one()
+  end
+
+  # LangChain.OpenTelemetry copies Anthropic's input count, which leaves cached tokens out.
+  test "LangChain's Anthropic input tokens are stored as given" do
+    attributes = %{
+      "gen_ai.provider.name" => "anthropic",
+      "gen_ai.usage.input_tokens" => 5_000,
+      "gen_ai.usage.cache_read.input_tokens" => 1_000
+    }
+
+    langchain = {:instrumentation_scope, "langchain", "0.18.0", :undefined}
+    other = {:instrumentation_scope, "req_llm", "1.33.0", :undefined}
+    openai = %{attributes | "gen_ai.provider.name" => "openai"}
+
+    for {scope, attributes, expected} <- [
+          {langchain, attributes, 5_000},
+          {langchain, openai, 4_000},
+          {other, attributes, 4_000}
+        ] do
+      span = export_one(record(attributes: attributes, instrumentation_scope: scope))
+      assert {span.input_tokens, span.cache_read_tokens} == {expected, 1_000}
+    end
+  end
+
+  test "the operation name sets the kind and stays, so usage can be grouped by it" do
+    span = export_one(record(attributes: %{"gen_ai.operation.name" => "chat"}))
+    assert {span.kind, span.attributes} == {:llm, %{"gen_ai.operation.name" => "chat"}}
   end
 
   # TC-1.7.5

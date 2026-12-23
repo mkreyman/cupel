@@ -418,6 +418,7 @@ defmodule Cupel.MCPTest do
             "output_tokens" => spans |> Enum.map(& &1.output_tokens) |> Enum.sum(),
             "cache_read_tokens" => spans |> Enum.map(& &1.cache_read_tokens) |> Enum.sum(),
             "cache_write_tokens" => 0,
+            "unpriced_calls" => 0,
             "cost" =>
               spans
               |> Enum.map(& &1.cost)
@@ -455,12 +456,18 @@ defmodule Cupel.MCPTest do
       assert {false, %{"rows" => [%{"group" => nil, "calls" => 30}]}} =
                call_tool(conn, "usage_summary", %{
                  "since" => "7d",
-                 "group_by" => "attribute:error.type"
+                 "group_by" => "attribute:stop_reason"
                })
     end
 
     test "usage refuses an attribute that can be hashed or names one call", %{conn: conn} do
-      for key <- ["customer_name", "request_id", "gen_ai.usage.input_tokens", "x' OR 1=1 --"] do
+      for key <- [
+            "customer_name",
+            "error.type",
+            "request_id",
+            "gen_ai.usage.input_tokens",
+            "x' OR 1=1 --"
+          ] do
         assert {true, "Invalid argument group_by: must be one of " <> _} =
                  conn
                  |> viewer()

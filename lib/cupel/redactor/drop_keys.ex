@@ -29,8 +29,10 @@ defmodule Cupel.Redactor.DropKeys do
   values the failed call handled: frames show arity, an exception (Elixir's or a
   dependency's, such as Ecto's or Postgrex's) is described by the shape of its fields, and
   only a message raised in the host application's own code (the application of the
-  instance's repo) is stored as raised (cut to 1 KB). A span from `Cupel.OpenTelemetry.Exporter` stores the OTel status
-  message as the host sent it. Pair DropKeys with `Cupel.Redactor.Mask` or
+  instance's repo) is stored as raised (cut to 1 KB). An error the host
+  gives to `Cupel.annotate/1` or `Cupel.record_llm_call/1` is stored as given (a term that is
+  not a string is inspected, its keys and values included), and a span from
+  `Cupel.OpenTelemetry.Exporter` stores the OTel status message as the host sent it. Pair DropKeys with `Cupel.Redactor.Mask` or
   `Cupel.Redactor.HashContent` when that text can carry sensitive values. Other fields are
   never touched.
   """

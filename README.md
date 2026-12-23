@@ -185,7 +185,9 @@ Cupel ships no prices. Give it yours, in USD per 1M tokens, as Decimals, integer
 `input_tokens` counts only the input billed at the full price. Anthropic reports cached tokens
 apart from it, as above. OpenAI counts them inside its prompt tokens, so subtract them. A span
 with cached tokens whose model has no `cache_read` or `cache_write` price gets a blank cost
-and one logged warning, never a cost that leaves them out.
+and one logged warning, never a cost that leaves them out. A sum over calls does leave such
+a call out, and says so: `usage_summary` and `search_traces` return `unpriced_calls`, and the
+dashboard shows the trace's cost with a `+`.
 
 ## Redaction
 
@@ -299,7 +301,10 @@ default returns only the examples whose scores changed between two experiments.
 `load_guide` returns a markdown guide (`traces` or `evals`) on which tool answers which
 question. Span input and output, and example inputs, expected values and outputs, stay out
 of tool results unless you start Cupel with `mcp_include_content: true` (the dev-only
-`query_sql` refuses to run without it), and each result or error text is capped at
+`query_sql` refuses to run without it). The attribute values `usage_summary` groups by are
+returned either way: keep text out of `gen_ai.operation.name`, `gen_ai.output.type`, the
+finish and stop reasons and the HTTP status attributes. Each
+result or error text is capped at
 `mcp_max_result_bytes` (default 32,768).
 
 On a development host, mount with `allow_dev: true` and connect Claude Code with the

@@ -27,6 +27,8 @@ examples, `get_trace` for one of them.
   when the app has no price for the model or for its cached tokens).
 - `cache_read_tokens`, `cache_write_tokens`: prompt-cache tokens. `input_tokens` leaves them
   out, so add the three for the size of a prompt. A trace's `total_tokens` counts them all.
+- `unpriced_calls` (traces and usage rows): calls with tokens but no cost. Above 0, the summed
+  `cost` is too low: it leaves them out.
 - `status` (`ok` or `error`) and `error`, the error text. The error text can quote the
   content, so tool results show it only when the app sets `mcp_include_content`.
 - `started_at` and the duration (`duration_ms` in tool results).

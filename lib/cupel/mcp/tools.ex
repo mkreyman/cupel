@@ -114,7 +114,8 @@ defmodule Cupel.MCP.Tools do
           "LLM calls, errors, tokens, cost and p95 latency per model, name, scope or one of " <>
             "the listed attributes (attribute:<key>; null groups the calls without it), " <>
             "highest cost first. input_tokens leaves out the prompt-cache tokens, which " <>
-            "have counts of their own.",
+            "have counts of their own. cost leaves out the unpriced_calls: calls with " <>
+            "tokens but no price for them.",
         inputSchema:
           object(%{
             "since" => since_schema(),
@@ -252,7 +253,15 @@ defmodule Cupel.MCP.Tools do
   ## Rows
 
   defp trace_row(root, totals) do
-    totals = totals || %{models: [], total_tokens: 0, cost: nil, error?: root.status == :error}
+    totals =
+      totals ||
+        %{
+          models: [],
+          total_tokens: 0,
+          cost: nil,
+          unpriced_calls: 0,
+          error?: root.status == :error
+        }
 
     %{
       trace_id: root.trace_id,
@@ -261,6 +270,7 @@ defmodule Cupel.MCP.Tools do
       status: if(totals.error?, do: "error", else: "ok"),
       total_tokens: totals.total_tokens,
       cost: decimal(totals.cost),
+      unpriced_calls: totals.unpriced_calls,
       latency_ms: ms(root.duration_us),
       started_at: DateTime.to_iso8601(root.started_at)
     }
@@ -296,6 +306,7 @@ defmodule Cupel.MCP.Tools do
       cache_read_tokens: row.cache_read_tokens,
       cache_write_tokens: row.cache_write_tokens,
       cost: decimal(row.cost),
+      unpriced_calls: row.unpriced_calls,
       p95_ms: row.p95_ms && Float.round(row.p95_ms, 1)
     }
   end

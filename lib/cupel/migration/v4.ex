@@ -7,6 +7,8 @@ defmodule Cupel.Migration.V4 do
 
   use Ecto.Migration
 
+  import Cupel.Migration, only: [quote_ident: 1]
+
   @columns [:cache_read_tokens, :cache_write_tokens]
 
   @doc "Adds the prompt-cache token columns to `prefix`.cupel_spans."
@@ -22,8 +24,12 @@ defmodule Cupel.Migration.V4 do
   @doc "Drops the prompt-cache token columns from `prefix`.cupel_spans."
   @spec down(%{required(:prefix) => String.t(), optional(atom()) => term()}) :: :ok
   def down(%{prefix: prefix}) do
-    alter table(:cupel_spans, prefix: prefix) do
-      for column <- @columns, do: remove_if_exists(column, :integer)
+    # IF EXISTS on the table too: down after the tables are gone succeeds, as V3's does.
+    for column <- @columns do
+      execute(
+        "ALTER TABLE IF EXISTS #{quote_ident(prefix)}.cupel_spans " <>
+          "DROP COLUMN IF EXISTS #{column}"
+      )
     end
 
     :ok

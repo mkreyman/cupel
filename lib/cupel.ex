@@ -226,8 +226,8 @@ defmodule Cupel do
   current span when there is one and a new trace otherwise. `fields` needs `:model`; it
   may carry `:provider`, `:input`, `:output`, `:input_tokens`, `:output_tokens`,
   `:cache_read_tokens`, `:cache_write_tokens` (see `annotate/1`), `:cost`, `:duration_us`
-  (default 0), `:started_at` (default now minus the duration), `:error` (which makes the
-  status `:error`), `:name` (default `"llm"`), `:scope`, `:instance`, `:sink`; any other key goes into the attributes. `:scope` follows the rule of
+  (default 0), `:started_at` (default now minus the duration), `:error` and
+  `:status` (as in `annotate/1`), `:name` (default `"llm"`), `:scope`, `:instance`, `:sink`; any other key goes into the attributes. `:scope` follows the rule of
   `t:span_opts/0`: a value that rule refuses records nothing and emits
   `[:cupel, :internal_error]`. Returns `:ok`, or `{:error, {:missing, :model}}` without
   sending anything.
@@ -302,13 +302,8 @@ defmodule Cupel do
         _ -> DateTime.add(now(instance), -duration_us, :microsecond)
       end
 
-    {error, status} =
-      case Map.get(fields, :error) do
-        nil -> {nil, :ok}
-        reason -> {given_error(reason), :error}
-      end
-
-    known = @span_fields ++ [:duration_us, :started_at, :error, :name, :scope, :instance, :sink]
+    {outcome, fields} = Map.split(fields, [:status, :error])
+    known = @span_fields ++ [:duration_us, :started_at, :name, :scope, :instance, :sink]
 
     span =
       fields
@@ -320,12 +315,13 @@ defmodule Cupel do
         scope: scope,
         kind: :llm,
         name: to_string(Map.get(fields, :name, "llm")),
-        status: status,
-        error: error,
+        status: :ok,
+        error: nil,
         started_at: started_at,
         duration_us: duration_us,
         attributes: fields |> Map.drop(known) |> string_keys()
       })
+      |> merge_outcome(outcome)
 
     deliver(span, Map.get(fields, :sink), instance)
   end
@@ -543,8 +539,12 @@ defmodule Cupel do
     |> merge_known(fields)
   end
 
-  defp merge_outcome(span, %{error: reason}) when not is_nil(reason),
-    do: Map.merge(span, %{status: :error, error: given_error(reason)})
+  # The :error wins; a :status that is not an outcome is still kept as an attribute.
+  defp merge_outcome(span, %{error: reason} = outcome) when not is_nil(reason) do
+    span
+    |> merge_outcome(Map.delete(outcome, :error))
+    |> Map.merge(%{status: :error, error: given_error(reason)})
+  end
 
   defp merge_outcome(span, %{status: :error}), do: Map.put(span, :status, :error)
   defp merge_outcome(span, %{status: :ok}), do: Map.merge(span, %{status: :ok, error: nil})

@@ -13,9 +13,11 @@ All notable changes to this project are documented in this file. The format foll
   attributes (#14).
 - Prompt-cache tokens: the span fields `:cache_read_tokens` and `:cache_write_tokens`, the
   optional `:cache_read` and `:cache_write` prices, and both counts in the dashboard, the MCP
-  tools and trace totals. A span with cached tokens and no price for them has a blank cost
+  tools and trace totals. A summed cost that leaves calls out says so (`unpriced_calls` over
+  MCP, a `+` in the trace list). A span with cached tokens and no price for them has a blank cost
   and one warning. The OpenTelemetry exporter reads both counts and takes them out of
-  `input_tokens`, which used to include them. **Needs `Cupel.Migration.up(version: 4)`**
+  `input_tokens`, which used to include them, and it now keeps `gen_ai.operation.name` in the
+  attributes. **Needs `Cupel.Migration.up(version: 4)`**
   before this release starts: without its two columns no span is stored (#17).
 - The MCP tool `usage_summary` groups by `attribute:<key>` for the attributes that name a call
   and that `HashContent` leaves readable, such as `gen_ai.operation.name` (#17).

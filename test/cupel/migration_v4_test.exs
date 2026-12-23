@@ -90,6 +90,10 @@ defmodule Cupel.MigrationV4Test do
     end
   end
 
+  test "down succeeds when the tables are already gone", %{prefix: prefix} do
+    assert :ok = migrate(DownV4, prefix)
+  end
+
   test "up and down record versions 4 and 3", %{prefix: prefix} do
     migrate(UpV4, prefix)
     assert Migration.migrated_version!(Repo, prefix) == 4

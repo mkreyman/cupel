@@ -255,6 +255,7 @@ defmodule Cupel.Store do
           models: [String.t()],
           total_tokens: non_neg_integer(),
           cost: Decimal.t() | nil,
+          unpriced_calls: non_neg_integer(),
           error?: boolean()
         }
 
@@ -262,7 +263,8 @@ defmodule Cupel.Store do
   Totals per trace for `trace_ids` (a page of at most a few hundred), in one grouped query
   over the spans the viewer can see (`:scopes`, as `get_trace/2`): the distinct models in
   name order, every token counted (input, output and prompt-cache), the summed cost (`nil`
-  when every visible span's cost is `nil`) and whether any visible span errored. A trace with no visible span is
+  when every visible span's cost is `nil`), how many spans with tokens have no cost and so are
+  missing from that sum, and whether any visible span errored. A trace with no visible span is
   absent from the map, and so is an id that is not valid UTF-8 or holds a NUL byte.
   Options: `:config`, `:scopes`, `:timeout`.
   """
@@ -293,6 +295,12 @@ defmodule Cupel.Store do
               :integer
             ),
             sum(s.cost),
+            filter(
+              count(s.id),
+              is_nil(s.cost) and
+                (s.input_tokens > 0 or s.output_tokens > 0 or s.cache_read_tokens > 0 or
+                   s.cache_write_tokens > 0)
+            ),
             fragment("bool_or(?)", s.status == ^:error)
           }
         )
@@ -308,12 +316,13 @@ defmodule Cupel.Store do
     end
   end
 
-  defp totals_row({trace_id, models, tokens, cost, error?}) do
+  defp totals_row({trace_id, models, tokens, cost, unpriced, error?}) do
     {trace_id,
      %{
        models: Enum.sort(models || []),
        total_tokens: tokens || 0,
        cost: cost,
+       unpriced_calls: unpriced,
        error?: error? == true
      }}
   end
@@ -328,6 +337,7 @@ defmodule Cupel.Store do
           cache_read_tokens: non_neg_integer(),
           cache_write_tokens: non_neg_integer(),
           cost: Decimal.t() | nil,
+          unpriced_calls: non_neg_integer(),
           p95_ms: float() | nil
         }
 
@@ -336,7 +346,8 @@ defmodule Cupel.Store do
   @doc """
   Token use and cost of the viewer's visible spans of kind `:llm`, in one grouped query:
   per group the calls, errors, input, output and prompt-cache tokens, summed cost (`nil`
-  when no span of the group has one) and the 95th percentile duration in ms, ordered by cost (highest
+  when no span of the group has one), how many calls with tokens are missing from it because
+  they have no cost, and the 95th percentile duration in ms, ordered by cost (highest
   first, unpriced last) then calls, at most 100 groups.
 
   Options: `:config`, `:scopes` (as `get_trace/2`: a span's effective scope is its own or
@@ -384,6 +395,16 @@ defmodule Cupel.Store do
       cache_write_tokens:
         dynamic([span: s], type(sum(coalesce(s.cache_write_tokens, 0)), :integer)),
       cost: dynamic([span: s], sum(s.cost)),
+      unpriced_calls:
+        dynamic(
+          [span: s],
+          filter(
+            count(s.id),
+            is_nil(s.cost) and
+              (s.input_tokens > 0 or s.output_tokens > 0 or s.cache_read_tokens > 0 or
+                 s.cache_write_tokens > 0)
+          )
+        ),
       p95_ms:
         dynamic(
           [span: s],

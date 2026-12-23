@@ -79,31 +79,32 @@ defmodule Cupel.Redactor.HashContent do
   @kept_structs [DateTime, NaiveDateTime, Date, Time, Decimal]
 
   # Top-level attribute keys whose values identify the call, not its content (G1). Listed in
-  # the moduledoc; keep the two in step. The groupable ones have few distinct values, so
-  # usage can be summed by them (#17 item 2); a count, a cost or an id would give a group
-  # per call.
+  # the moduledoc; keep the two in step. The groupable ones have few distinct values and
+  # stay in the attributes whatever recorded the span, so usage can be summed by them (#17
+  # item 2). Not groupable: a count, a cost or an id (a group per call), and the keys
+  # Cupel.OpenTelemetry.Exporter moves into span fields (model, provider, error.type).
   @groupable_attributes [
-    "gen_ai.request.model",
-    "gen_ai.response.model",
-    "gen_ai.provider.name",
-    "gen_ai.system",
     "gen_ai.operation.name",
     "gen_ai.output.type",
-    "llm.model_name",
-    "llm.provider",
-    "llm.system",
-    "openinference.span.kind",
     "gen_ai.response.finish_reasons",
     "finish_reason",
     "stop_reason",
     "http.response.status_code",
-    "http.status_code",
-    "error.type"
+    "http.status_code"
   ]
   @kept_attributes MapSet.new(
                      @groupable_attributes ++
                        [
                          "cupel.remote_parent_span_id",
+                         "gen_ai.request.model",
+                         "gen_ai.response.model",
+                         "gen_ai.provider.name",
+                         "gen_ai.system",
+                         "llm.model_name",
+                         "llm.provider",
+                         "llm.system",
+                         "openinference.span.kind",
+                         "error.type",
                          "gen_ai.usage.input_tokens",
                          "gen_ai.usage.output_tokens",
                          "gen_ai.usage.prompt_tokens",

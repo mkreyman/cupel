@@ -262,6 +262,25 @@ defmodule Cupel.InstrumentationTest do
       assert {span.status, span.error, span.attributes} == {:ok, nil, %{}}
     end
 
+    test "a :status that is not an outcome is kept beside an :error", %{sink: sink} do
+      {_, span} = outcome(sink, fn -> Cupel.annotate(error: "rate limited", status: 429) end)
+      assert {span.status, span.error} == {:error, "rate limited"}
+      assert span.attributes == %{"status" => 429}
+    end
+
+    test "record_llm_call/1 reads :status and :error the same way", %{sink: sink} do
+      for {fields, expected} <- [
+            {[status: :error], {:error, nil, %{}}},
+            {[status: :ok], {:ok, nil, %{}}},
+            {[status: :ok, error: "e"], {:error, "e", %{}}},
+            {[status: 429, error: "e"], {:error, "e", %{"status" => 429}}}
+          ] do
+        :ok = Cupel.record_llm_call([model: "m", sink: sink] ++ fields)
+        assert_received {:span, span}
+        assert {span.status, span.error, span.attributes} == expected
+      end
+    end
+
     test "a raise is recorded over what was annotated", %{sink: sink} do
       for fields <- [[status: :ok], [error: "annotated"]] do
         assert_raise ArgumentError, fn ->

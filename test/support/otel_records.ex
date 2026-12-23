@@ -41,6 +41,7 @@ if Code.ensure_loaded?(:otel_exporter) do
         attributes: :otel_attributes.new(Keyword.get(opts, :attributes, %{}), 128, :infinity),
         events: [],
         links: [],
+        instrumentation_scope: Keyword.get(opts, :instrumentation_scope, :undefined),
         status: status_record(Keyword.get(opts, :status, :unset)),
         is_recording: false
       )
