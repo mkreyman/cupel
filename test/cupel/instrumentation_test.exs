@@ -2,6 +2,7 @@ defmodule Cupel.InstrumentationTest do
   use ExUnit.Case, async: true
 
   alias Cupel.Context
+  alias Cupel.Test.LogCapture
 
   setup do
     test_pid = self()
@@ -410,7 +411,7 @@ defmodule Cupel.InstrumentationTest do
   defp suspended_instance do
     inst = :"cupel_#{System.unique_integer([:positive])}"
 
-    ExUnit.CaptureLog.capture_log(fn ->
+    LogCapture.capture_log(fn ->
       start_supervised!({Cupel, repo: Cupel.Test.Repo, name: inst})
     end)
 

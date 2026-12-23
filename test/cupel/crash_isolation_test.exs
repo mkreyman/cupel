@@ -1,7 +1,7 @@
 defmodule Cupel.CrashIsolationTest do
   use Cupel.DataCase, async: true
 
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Guardian
   alias Cupel.Writer

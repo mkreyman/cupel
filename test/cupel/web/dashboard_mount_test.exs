@@ -1,7 +1,7 @@
 defmodule Cupel.Web.DashboardMountTest do
   use Cupel.ConnCase, async: true
 
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Web.{Assets, Auth}
 

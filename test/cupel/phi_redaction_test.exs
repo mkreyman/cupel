@@ -5,7 +5,7 @@ defmodule Cupel.PhiRedactionTest do
 
   require Ecto.Query
 
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Datasets
   alias Cupel.Evals
