@@ -221,8 +221,8 @@ root span is the one with no parent.
 - **Release 1, traces:** ingest, redaction, writer, store, cost, retention, dashboard, MCP trace tools.
 - **Release 2, evals:** datasets, experiments, scorers, eval screens, MCP eval tools.
 
-Moving the first host's own eval tools onto Cupel is work for that application, planned after
-release 2, not part of this repository.
+The first host is a private health-care application. Moving its own eval tools onto Cupel is work
+for that application, planned after release 2, not part of this repository.
 
 ## Defaults the owner may change
 
