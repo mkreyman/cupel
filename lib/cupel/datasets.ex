@@ -39,6 +39,11 @@ defmodule Cupel.Datasets do
   timeout `{:error, :timeout}`; no function raises because of Cupel's own code. An id that
   is not a positive 64-bit integer, or text Postgres would refuse (invalid UTF-8, a NUL
   byte), names no row and is answered without a query.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   import Ecto.Query

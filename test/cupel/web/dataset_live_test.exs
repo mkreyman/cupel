@@ -47,11 +47,11 @@ defmodule Cupel.Web.DatasetLiveTest do
   # TC-1.16.4 (AC-1.16.2)
   test "50 examples oldest first, cut cells, From trace, other scope and unknown ids",
        %{conn: conn} do
-    t1 = dataset!(scope: "t1", name: "tickets")
-    t2 = dataset!(scope: "t2", name: "hidden")
+    t1 = dataset!(scope: "live-t1", name: "tickets")
+    t2 = dataset!(scope: "live-t2", name: "hidden")
     example!(t2)
 
-    [span] = [span(scope: "t1", name: "create_ticket", input: %{"title" => "Printer"})]
+    [span] = [span(scope: "live-t1", name: "create_ticket", input: %{"title" => "Printer"})]
     {:ok, _} = Store.insert_all([span], config: config())
 
     {:ok, copied, :created} =
@@ -60,7 +60,7 @@ defmodule Cupel.Web.DatasetLiveTest do
     long = example!(t1, input: %{"text" => String.duplicate("x", 500)})
     rest = for _ <- 1..49, do: example!(t1)
 
-    conn = viewer(conn, ["t1"])
+    conn = viewer(conn, ["live-t1"])
     {:ok, view, _} = live(conn, path(t1))
 
     ids = Enum.map([copied, long | rest], &"example-#{&1.id}")
@@ -103,7 +103,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.4 (AC-1.16.2): the expected value is unwrapped and cut as well.
   test "expected shows the unwrapped value", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     example = example!(dataset, expected: %{"value" => "Ticket T-1 is open."})
 
     {:ok, view, _} = live(viewer(conn, :all), path(dataset))
@@ -112,7 +112,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # AC-1.16.2 (technical note): example values are text, never HTML.
   test "markup in an example is escaped", %{conn: conn} do
-    dataset = dataset!(scope: "t1", name: "<b>x</b>")
+    dataset = dataset!(scope: "live-t1", name: "<b>x</b>")
     example = example!(dataset, input: %{"q" => "<script>alert(1)</script>"})
 
     {:ok, view, _} = live(viewer(conn, :all), path(dataset))
@@ -127,7 +127,7 @@ defmodule Cupel.Web.DatasetLiveTest do
   # whether that load is a page change or the reload after a delete.
   test "a dataset deleted while its page is open shows the not-found state", %{conn: conn} do
     for reload <- [:patch, :delete] do
-      dataset = dataset!(scope: "t1")
+      dataset = dataset!(scope: "live-t1")
       example = example!(dataset)
       {:ok, view, _} = live(viewer(conn, :all), path(dataset))
       assert has_element?(view, "#example-#{example.id}")
@@ -148,7 +148,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.3 (AC-1.16.2)
   test "a dataset with no examples shows the defaults string", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     {:ok, view, _} = live(viewer(conn, :all), path(dataset))
 
     assert text(view, "#examples-empty") == @no_examples
@@ -157,7 +157,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.3 (AC-1.16.2): a viewer with no scopes gets the not-found page with no call.
   test "a viewer with no scopes gets the not-found page", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     {:ok, view, _} = live(viewer(conn, [], %{repo: Cupel.Test.FailingRepo}), path(dataset))
 
     assert text(view, "#dataset-not-found") == @not_found
@@ -167,14 +167,14 @@ defmodule Cupel.Web.DatasetLiveTest do
   # TC-1.16.5 (AC-1.16.3)
   test "delete, then a stale delete and another scope's example delete nothing",
        %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     [first, second] = [example!(dataset), example!(dataset)]
-    hidden = dataset!(scope: "t2")
+    hidden = dataset!(scope: "live-t2")
     hidden_example = example!(hidden)
 
     {:ok, view1, _} = live(viewer(conn, :all), path(dataset))
     {:ok, view2, _} = live(viewer(conn, :all), path(dataset))
-    {:ok, view3, _} = live(viewer(conn, ["t1"]), path(dataset))
+    {:ok, view3, _} = live(viewer(conn, ["live-t1"]), path(dataset))
 
     assert has_element?(view1, "#delete-example-#{first.id}[data-confirm='#{@confirm}']")
 
@@ -199,7 +199,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # AC-1.16.2, AC-1.16.3: deleting the last example of the last page moves to the page before.
   test "deleting the only row of the last page moves to the page before", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     examples = for _ <- 1..51, do: example!(dataset)
 
     {:ok, view, _} = live(viewer(conn, :all), path(dataset) <> "?page=2")
@@ -214,12 +214,12 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.6 (AC-1.16.4)
   test "the run-experiment panel carries this dataset's scope and name", %{conn: conn} do
-    scoped = dataset!(scope: "t1", name: "tickets")
+    scoped = dataset!(scope: "live-t1", name: "tickets")
     unscoped = dataset!(scope: nil, name: "tickets")
 
     for {dataset, line} <- [
           {scoped,
-           ~s(use Cupel.Eval, dataset: {"t1", "tickets"}, scorers: [Cupel.Scorers.ExactMatch])},
+           ~s(use Cupel.Eval, dataset: {"live-t1", "tickets"}, scorers: [Cupel.Scorers.ExactMatch])},
           {unscoped, ~s(use Cupel.Eval, dataset: "tickets", scorers: [Cupel.Scorers.ExactMatch])}
         ] do
       {:ok, view, _} = live(viewer(conn, :all), path(dataset))
@@ -243,7 +243,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.8 (AC-1.16.7)
   test "a failing later page keeps the rows", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     [a, b] = [example!(dataset), example!(dataset)]
 
     conn = viewer(conn, :all, %{repo: Cupel.Test.PagedFailingRepo})
@@ -259,7 +259,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # TC-1.16.8 (AC-1.16.7)
   test "a failing first load shows only the flash", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     example!(dataset)
 
     for {repo, message} <- [
@@ -278,7 +278,7 @@ defmodule Cupel.Web.DatasetLiveTest do
 
   # AC-1.16.7: a delete that cannot reach the database keeps the rows and says so.
   test "a delete that fails keeps the rows", %{conn: conn} do
-    dataset = dataset!(scope: "t1")
+    dataset = dataset!(scope: "live-t1")
     example = example!(dataset)
 
     conn = viewer(conn, :all, %{repo: Cupel.Test.WriteFailingRepo})

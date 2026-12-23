@@ -96,14 +96,15 @@ defmodule Cupel.MixProject do
     [
       licenses: ["Apache-2.0"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib priv/static priv/cupel .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
+      files:
+        ~w(lib priv/static priv/cupel .formatter.exs mix.exs README.md LICENSE CHANGELOG.md SECURITY.md)
     ]
   end
 
   defp docs do
     [
       main: "readme",
-      extras: ["README.md", "CHANGELOG.md"],
+      extras: ["README.md", "CHANGELOG.md", "SECURITY.md"],
       source_ref: "v#{@version}",
       # The changelog names internal modules by design; they are not linked.
       skip_undefined_reference_warnings_on: ["CHANGELOG.md"]

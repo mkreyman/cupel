@@ -4,6 +4,11 @@ defmodule Cupel.Scorers.ExactMatch do
   value, both unwrapped with `Cupel.Example.unwrap/1`. Takes no options.
 
       use Cupel.Eval, dataset: "tickets", scorers: [Cupel.Scorers.ExactMatch], ...
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # True when the unwrapped output equals the unwrapped expected value

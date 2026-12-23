@@ -76,26 +76,28 @@ defmodule Cupel.DatasetsTest do
   # TC-1.13.2
   describe "create_dataset/2" do
     test "a name is unique per scope, nil scope counting as one scope", %{cfg: cfg} do
-      assert {:ok, %Dataset{scope: "t1", name: "tickets", description: "d"} = t1} =
-               Datasets.create_dataset(%{scope: "t1", name: "tickets", description: "d"},
+      assert {:ok, %Dataset{scope: "t1", name: "crud-tickets", description: "d"} = t1} =
+               Datasets.create_dataset(%{scope: "t1", name: "crud-tickets", description: "d"},
                  config: cfg
                )
 
       assert is_integer(t1.id)
 
       assert {:error, %Ecto.Changeset{} = cs} =
-               Datasets.create_dataset(%{scope: "t1", name: "tickets"}, config: cfg)
+               Datasets.create_dataset(%{scope: "t1", name: "crud-tickets"}, config: cfg)
 
       assert name_errors(cs) == ["has already been taken"]
 
       assert {:ok, %Dataset{scope: nil}} =
-               Datasets.create_dataset(%{scope: nil, name: "tickets"}, config: cfg)
+               Datasets.create_dataset(%{scope: nil, name: "crud-tickets"}, config: cfg)
 
-      assert {:error, cs} = Datasets.create_dataset(%{scope: nil, name: "tickets"}, config: cfg)
+      assert {:error, cs} =
+               Datasets.create_dataset(%{scope: nil, name: "crud-tickets"}, config: cfg)
+
       assert name_errors(cs) == ["has already been taken"]
 
       assert {:ok, %Dataset{scope: "t2"}} =
-               Datasets.create_dataset(%{scope: "t2", name: "tickets"}, config: cfg)
+               Datasets.create_dataset(%{scope: "t2", name: "crud-tickets"}, config: cfg)
     end
 
     test "refuses a missing name and text Postgres would refuse, without a query" do

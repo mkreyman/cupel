@@ -27,6 +27,11 @@ defmodule Cupel.Eval do
 
   The module defines only `task/1`; `use` generates `dataset/0` (`{scope, name}`),
   `scorers/0` and `task_version/0`.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   @doc "Runs the task on one example's input (always a map; see `Cupel.Example`)."

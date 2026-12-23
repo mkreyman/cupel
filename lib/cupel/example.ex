@@ -5,6 +5,11 @@ defmodule Cupel.Example do
   a value that is not one is stored wrapped as `%{"value" => v}`, and `unwrap/1` gives it
   back. A `Cupel.Scorer` receives the example as the first argument of `score/3`.
   `source_trace_id` and `source_span_id` name the span it was copied from, if any.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # One row of cupel_examples: an input, the expected output and metadata, each a JSON

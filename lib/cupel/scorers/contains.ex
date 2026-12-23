@@ -5,6 +5,11 @@ defmodule Cupel.Scorers.Contains do
   expected value that is not a string scores `false`, with the reason in the details.
 
       scorers: [{Cupel.Scorers.Contains, case_sensitive: true}]
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # True when the output string contains the expected string, case-insensitively unless

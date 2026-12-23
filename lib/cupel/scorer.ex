@@ -36,6 +36,11 @@ defmodule Cupel.Scorer do
       with other text after it is the scorer error `:unparseable_judgement`. It is killed after `:timeout` (default 30,000 ms). `new/1` raises
       `ArgumentError` naming a missing or invalid option. Two judges in one eval need
       distinct `:name`s (default `"judge"`).
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   @doc "Scores `output` for `example`."

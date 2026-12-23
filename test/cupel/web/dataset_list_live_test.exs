@@ -37,9 +37,9 @@ defmodule Cupel.Web.DatasetListLiveTest do
   # TC-1.16.2 (AC-1.16.1)
   test "50 per page, the viewer's scopes only, a page past the end moves to the last",
        %{conn: conn} do
-    t1 = for i <- 1..51, do: dataset!(scope: "t1", name: "t1-#{i}")
-    other = dataset!(scope: "t2", name: "other")
-    conn = viewer(conn, ["t1"])
+    t1 = for i <- 1..51, do: dataset!(scope: "list-t1", name: "t1-#{i}")
+    other = dataset!(scope: "list-t2", name: "other")
+    conn = viewer(conn, ["list-t1"])
 
     {:ok, view, _} = live(conn, "/cupel/datasets")
     # Newest first.
@@ -70,7 +70,7 @@ defmodule Cupel.Web.DatasetListLiveTest do
   # TC-1.16.2 (AC-1.16.1): the row's fields, and the nav link.
   test "a row shows name, description, scope, example count and created date",
        %{conn: conn} do
-    dataset = dataset!(scope: "t1", name: "tickets", description: "Printer faults")
+    dataset = dataset!(scope: "list-t1", name: "tickets", description: "Printer faults")
     {:ok, _} = Datasets.add_example(dataset, example(), config: config())
     {:ok, _} = Datasets.add_example(dataset, example(), config: config())
 
@@ -83,7 +83,7 @@ defmodule Cupel.Web.DatasetListLiveTest do
     row = "#dataset-#{dataset.id}"
     assert has_element?(view, "#{row} a[href='/cupel/datasets/#{dataset.id}']", "tickets")
     assert has_element?(view, row, "Printer faults")
-    assert has_element?(view, row, "t1")
+    assert has_element?(view, row, "list-t1")
     assert text(view, "#{row} .cupel-cell-count") == "2"
     assert has_element?(view, row, Format.timestamp(dataset.inserted_at))
     assert has_element?(view, "#cupel-nav-datasets[aria-current='page']")
@@ -100,7 +100,7 @@ defmodule Cupel.Web.DatasetListLiveTest do
   # TC-1.16.3 (AC-1.16.1): no scope, no call. A failing repo would flash if it were called.
   test "a viewer with no scopes gets the no-scopes string and no Datasets call",
        %{conn: conn} do
-    dataset!(scope: "t1")
+    dataset!(scope: "list-t1")
     {:ok, view, _} = live(viewer(conn, [], %{repo: Cupel.Test.FailingRepo}), "/cupel/datasets")
 
     assert text(view, "#datasets-empty") == @no_scopes
@@ -112,7 +112,7 @@ defmodule Cupel.Web.DatasetListLiveTest do
 
   # TC-1.16.8 (AC-1.16.7): a failing first load shows only the flash.
   test "a failing first load shows the flash and no empty state", %{conn: conn} do
-    dataset!(scope: "t1")
+    dataset!(scope: "list-t1")
 
     for {repo, message} <- [
           {Cupel.Test.FailingRepo, @unavailable},
@@ -128,7 +128,7 @@ defmodule Cupel.Web.DatasetListLiveTest do
 
   # TC-1.16.8 (AC-1.16.7): a later page that fails keeps the rows of the last load.
   test "a failing later page keeps the last rows", %{conn: conn} do
-    for i <- 1..51, do: dataset!(scope: "t1", name: "p-#{i}")
+    for i <- 1..51, do: dataset!(scope: "list-t1", name: "p-#{i}")
     conn = viewer(conn, :all, %{repo: Cupel.Test.PagedFailingRepo})
 
     {:ok, view, _} = live(conn, "/cupel/datasets")

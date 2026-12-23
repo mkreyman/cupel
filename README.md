@@ -231,7 +231,8 @@ with `Cupel.Datasets.add_example/3` and over every stored eval result (output, e
 scorer details), and each stored field is bounded by `max_field_bytes` (default 65,536).
 A span, example or result whose redactor fails is never stored unredacted. With
 `HashContent`, an added example's text is stored hashed, so an eval task cannot read it:
-for evals over sensitive data, prefer `Mask` or `DropKeys`. See `Cupel.Redactor`.
+for evals over sensitive data, prefer `Mask` or `DropKeys` (see [Evals](#evals) for the
+limit). See `Cupel.Redactor`.
 
 ## Retention
 
@@ -241,6 +242,9 @@ deliberate, curated copies, so the pruner never touches them: datasets, their ex
 until you delete them. Their content was redacted when it was stored.
 
 ## Evals
+
+**Experimental.** Evals have not yet been used in a host application, so this part of the API
+may change in any 0.x release.
 
 Keep examples in a dataset (`Cupel.Datasets`, often copied from real spans), then declare
 an eval and run it:
@@ -272,6 +276,12 @@ the experiment and runs only the examples without a result. Change `task_version
 `--name`) to start a new experiment. `--instance` names the Cupel instance to run against
 (the `name:` it was started with, e.g. `MyApp.Cupel`); without it the instance named
 `Cupel` runs the eval.
+
+An eval needs readable text. An application that stores its messages hashed (`HashContent`),
+drops them (`DropKeys` with the key that holds the text, such as `content`) or never records
+`:input` and `:output` cannot build a useful dataset from its own traces, and the examples it
+adds by hand go through the same redactors. For evals over sensitive data, use redactors that
+remove only the sensitive parts: `Mask`, or `DropKeys` with the keys that hold them.
 
 ## Connecting a coding agent (MCP)
 
@@ -320,8 +330,12 @@ A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
 `describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
 (in a rolled-back `READ ONLY` transaction, with the dashboard query timeout; it refuses your
 own tables, the system catalogs, non-built-in functions and functions that read files or
-other databases), and the `sql` guide. Every viewer of such a mount already sees every scope; a router compiled
-in any other environment never lists these tools.
+other databases), and the `sql` guide. Cupel's own checks enforce that limit, not yet a
+PostgreSQL role ([#10](https://github.com/mkreyman/cupel/issues/10)): a statement that got
+past them could read whatever the application's database user can. Do not combine
+`allow_dev: true` with `mcp_include_content: true` on a database that holds real data. Every
+viewer of such a mount already sees every scope; a router compiled in any other environment
+never lists these tools.
 
 To teach Claude Code about Cupel without an MCP round trip, write a skill holding the
 same guides:
@@ -339,6 +353,7 @@ claude mcp add --transport http cupel https://myapp.example/cupel/mcp \
 ```
 
 Status: 0.1, the first public release. The API can change before 1.0; every change is listed
-in `CHANGELOG.md`. Report a security problem privately, as `SECURITY.md` says.
+in `CHANGELOG.md`. Report a security problem privately, as
+[SECURITY.md](SECURITY.md) says.
 
 License: Apache-2.0.

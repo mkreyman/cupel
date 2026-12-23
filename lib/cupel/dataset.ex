@@ -3,6 +3,11 @@ defmodule Cupel.Dataset do
   A named set of examples in one scope (table `cupel_datasets`), as the `Cupel.Datasets`
   functions return it. `example_count` is filled by `Cupel.Datasets.list_datasets/1` and
   `Cupel.Datasets.get_dataset/2`.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # One row of cupel_datasets: a named set of examples in one scope (nil is one scope).
