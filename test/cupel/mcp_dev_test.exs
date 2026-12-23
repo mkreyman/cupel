@@ -379,7 +379,9 @@ defmodule Cupel.MCPDevTest do
            ]},
           {"the owner of a table",
            ["create table LOGIN_owned (id int)", "alter table LOGIN_owned owner to LOGIN"]},
-          {"granted a table that is not Cupel's", ["grant select on schema_migrations to LOGIN"]}
+          {"granted a table that is not Cupel's", ["grant select on schema_migrations to LOGIN"]},
+          {"granted a column of a table that is not Cupel's",
+           ["grant select (version) on schema_migrations to LOGIN"]}
         ] do
       test "a query_sql_repo login that is #{label} is refused", %{conn: conn} do
         login = "cupel_probe_#{System.unique_integer([:positive])}_#{System.pid()}"

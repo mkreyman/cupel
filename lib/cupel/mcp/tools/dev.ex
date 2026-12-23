@@ -372,7 +372,8 @@ defmodule Cupel.MCP.Tools.Dev do
   # What makes a login more than a reader of Cupel's tables: it can become another role (a
   # superuser counts as a member of every role; a member switches with
   # set_config('role', ...)), it owns a relation, or it was granted a relation that is not
-  # Cupel's. What PUBLIC may read is the database's own choice and is not counted.
+  # Cupel's, or a column of one. What PUBLIC may read is the database's own choice and is
+  # not counted.
   @more_than_reader """
   SELECT EXISTS (
       SELECT 1 FROM pg_catalog.pg_roles r
@@ -385,6 +386,15 @@ defmodule Cupel.MCP.Tools.Dev do
       LEFT JOIN LATERAL pg_catalog.aclexplode(c.relacl) a ON a.grantee = me.oid
       WHERE c.relowner = me.oid
          OR (a.grantee IS NOT NULL AND NOT (n.nspname = $1 AND left(c.relname, 6) = 'cupel_')))
+    OR EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_attribute t
+      JOIN pg_catalog.pg_class c ON c.oid = t.attrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_roles me ON me.rolname = session_user
+      CROSS JOIN LATERAL pg_catalog.aclexplode(t.attacl) a
+      WHERE a.grantee = me.oid
+        AND NOT (n.nspname = $1 AND left(c.relname, 6) = 'cupel_'))
   """
 
   # Such a login as :query_sql_repo would make the option look like a boundary and be none.
@@ -595,8 +605,9 @@ defmodule Cupel.MCP.Tools.Dev do
   # for selectivity), so an error raised there can carry what a call read: a cast error
   # quoted a host table's XML back to the agent. Its text is kept only for errors parse
   # analysis raises (class 42: syntax, an unknown column or function; 0A: not supported),
-  # which name what the statement wrote and evaluate nothing; any other error is reported
-  # by its SQLSTATE alone. Errors after all checks pass keep their text.
+  # which name what the statement wrote (a few, such as an unknown setting or a text cast to
+  # regclass, quote the value of a call on the allow list instead); any other error is
+  # reported by its SQLSTATE alone. Errors after all checks pass keep their text.
   #
   # 42501 is PostgreSQL refusing what the login may not read, before check 3 sees the plan
   # (with :query_sql_repo, any table that is not Cupel's), so it says the rule as well.

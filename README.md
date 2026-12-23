@@ -363,10 +363,13 @@ MyApp.CupelReaderRepo,
 ```
 
 `query_sql` refuses a login that can do more: a superuser, a member of another role, the owner
-of a table (your application's own login, usually), or one granted other tables. The role can
-still use what your database grants to `PUBLIC`. That includes your `SECURITY DEFINER`
-functions, which `PUBLIC` may execute unless you revoke it. Without `query_sql_repo`, do not combine `allow_dev: true` with
-`mcp_include_content: true` on a database that holds real data.
+of a table (your application's own login, usually), or one granted other tables. It does not
+check grants on functions, or write grants on Cupel's own tables. The role can still use what
+your database grants to `PUBLIC`. That includes your `SECURITY DEFINER` functions, which
+`PUBLIC` may execute unless you revoke it.
+
+Without `query_sql_repo`, do not combine `allow_dev: true` with `mcp_include_content: true` on
+a database that holds real data.
 
 To teach Claude Code about Cupel without an MCP round trip, write a skill holding the
 same guides:
