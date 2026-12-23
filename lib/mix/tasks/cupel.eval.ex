@@ -27,6 +27,11 @@ defmodule Mix.Tasks.Cupel.Eval do
   the repo and prefix: the one started with
   `name: <NAME>` when `--instance <NAME>` is given (an alias such as `MyApp.Cupel` or a
   plain atom such as `my_cupel`), else the one named `Cupel` (the default name).
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   use Mix.Task

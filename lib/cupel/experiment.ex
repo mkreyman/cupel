@@ -5,6 +5,11 @@ defmodule Cupel.Experiment do
   the struct did (`run`, `skipped`, `errors`, `timeouts`); `dataset_name`, `result_count`
   and `stalled` are filled by `Cupel.Evals.list_experiments/1` and
   `Cupel.Evals.get_experiment/2`.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # One row of cupel_experiments: a named run of a task over a dataset. The scope is copied

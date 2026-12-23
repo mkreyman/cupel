@@ -18,6 +18,11 @@ defmodule Cupel.Evals do
   Each stored result emits `[:cupel, :eval, :example]` with measurements
   `%{duration_us: n}` and metadata `%{name: instance, experiment_id: id, example_id: id,
   status: :ok | :error | :timeout}`, after its row is written.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   import Ecto.Query

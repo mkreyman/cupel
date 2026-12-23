@@ -6,6 +6,11 @@ defmodule Cupel.Scorers.JsonMatch do
   mismatched keys. The output is compared as JSON, so atom keys match their strings.
 
       scorers: [{Cupel.Scorers.JsonMatch, keys: ["intent", "priority"]}]
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # The fraction of keys whose values match between the output (a map, or a string holding

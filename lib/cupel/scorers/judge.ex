@@ -21,6 +21,11 @@ defmodule Cupel.Scorers.Judge do
   is not fooled by them; an answer that does not end with a verdict is the scorer error
   `:unparseable_judgement`, not a score. It is killed after
   `:timeout`. The score and reason are stored; the raw answer is not.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # An LLM-judge scorer over a function the host supplies, so Cupel ships no HTTP client

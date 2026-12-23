@@ -4,6 +4,11 @@ defmodule Cupel.Result do
   `:error` or `:timeout`; `output` is the task's output wrapped as `%{"value" => output}`
   (read it with `Cupel.Example.unwrap/1`), nil for an error or a timeout; `scores` maps
   each scorer's name to `%{"score" => float, "details" => map}` or `%{"error" => reason}`.
+
+  > #### Experimental {: .warning}
+  >
+  > Evals have not yet been used in a host application. This API may change in any 0.x
+  > release.
   """
 
   # One row of cupel_results: one example's outcome in one experiment. `output` is the
