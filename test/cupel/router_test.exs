@@ -1,7 +1,7 @@
 defmodule Cupel.RouterTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Router
   alias Cupel.Web.Auth

@@ -1,14 +1,15 @@
 defmodule Cupel.Test.RepoErrors do
   @moduledoc false
-  # The exception shapes a real repo raises, pinned from db_connection 2.10.2 and
-  # postgrex 0.22.4 (the versions ecto_sql 3.14.0 resolves here):
+  # The exception shapes a real repo raises, pinned from db_connection 2.10.3 and
+  # postgrex 0.23.1 (the versions mix.lock resolves):
   #
   # - a query past its :timeout: the pool disconnects the connection and Postgrex cancels
   #   the statement, so the caller sees %Postgrex.Error{postgres: %{code: :query_canceled}}
   #   (measured against Postgres with `SELECT pg_sleep(2)` and `timeout: 200`). A caller
   #   holding a sandbox or ownership connection instead sees a DBConnection.ConnectionError
   #   whose message says it "timed out because it ... checked out the connection for
-  #   longer than <n>ms".
+  #   longer than <n>ms", and a caller whose :timeout passes before the pool hands it a
+  #   connection one that says "deadline reached while in queue".
   # - an unreachable database: DBConnection.ConnectionError, e.g. "tcp connect
   #   (localhost:5432): connection refused - :econnrefused".
 
@@ -38,6 +39,14 @@ defmodule Cupel.Test.RepoErrors do
   def checkout_timeout do
     DBConnection.ConnectionError.exception(
       "client #PID<0.1.0> timed out because it queued and checked out the connection for longer than 5000ms"
+    )
+  end
+
+  @doc "The error a query raises when its timeout passes while it waits for a connection."
+  @spec queue_timeout() :: Exception.t()
+  def queue_timeout do
+    DBConnection.ConnectionError.exception(
+      "connection not available because deadline reached while in queue"
     )
   end
 end

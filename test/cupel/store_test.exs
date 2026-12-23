@@ -88,10 +88,14 @@ defmodule Cupel.StoreTest do
       assert Store.count_traces(config: cfg) == {:error, :unavailable}
     end
 
-    test "a query past its timeout is :timeout in both shapes" do
+    test "a query past its timeout is :timeout in every shape" do
       cfg = config(repo: Cupel.Test.FailingRepo)
 
-      for error <- [RepoErrors.timeout(), RepoErrors.checkout_timeout()] do
+      for error <- [
+            RepoErrors.timeout(),
+            RepoErrors.checkout_timeout(),
+            RepoErrors.queue_timeout()
+          ] do
         assert Store.insert_all([span(%{})], config: cfg, raise: error) == {:error, :timeout}
         assert Store.list_traces(config: cfg, raise: error) == {:error, :timeout}
         assert Store.count_traces(config: cfg, raise: error) == {:error, :timeout}

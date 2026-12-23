@@ -2,7 +2,7 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
   use ExUnit.Case, async: true
 
   import Cupel.Test.OtelRecords, only: [record: 1, table: 1, span: 2]
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.OpenTelemetry.Exporter
 

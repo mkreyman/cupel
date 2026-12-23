@@ -2,7 +2,7 @@ defmodule Cupel.WriterCostTest do
   use Cupel.DataCase, async: true
 
   import Ecto.Query, only: [from: 2]
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Cost
   alias Cupel.Writer

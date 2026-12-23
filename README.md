@@ -32,6 +32,18 @@ access to the dashboard (CVE-2026-126334, CVE-2026-147458). A host on LiveView 1
 resolve Cupel's dependencies; upgrade it to 1.2 first. LiveView 1.3 is refused until Cupel
 ships a client built for it.
 
+What the upgrade from LiveView 1.1 touched in a Phoenix 1.8 application:
+
+- `mix deps.update phoenix_live_view` also unlocks LiveView's optional `igniter` dependency
+  tree, which can move `req` and `finch`. To move LiveView alone, change only its line in
+  `mix.lock`.
+- `type` is no longer a global attribute. A component that takes `type="submit"` through a
+  `:global` attribute warns until the attribute has `include: ~w(type)`, which fails a build
+  that uses `--warnings-as-errors`.
+- `Phoenix.LiveView.Tokenizer`, a private module that some HEEx linters use, is now
+  `Phoenix.LiveView.TagEngine.Tokenizer`.
+- `Phoenix.LiveViewTest` warns about each `phx-change` form that has no `id`.
+
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
 version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
