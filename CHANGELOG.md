@@ -373,7 +373,7 @@ All notable changes to this project are documented in this file. The format foll
 - CI runs the suite on Elixir 1.20 / OTP 28 with Postgres 16 and on Elixir 1.17 / OTP 26
   with Postgres 12, the latter once more with every runtime dependency at its floor
   (`CUPEL_LOWEST_DEPS=1`) (hardening, #11 item 42)
-- The lowest-deps job also pins `phoenix_live_view` at 1.2.0 and the optional
+- The lowest-deps job also pins `phoenix_live_view` at 1.2.17 and the optional
   `opentelemetry_api` 1.5.0 and `opentelemetry` 1.7.0, so every floor `mix.exs` states is a
   tested one (hardening, #12 review 16)
 - Every GitHub Action in CI is pinned to a full commit SHA, its release tag in a comment
@@ -455,9 +455,14 @@ All notable changes to this project are documented in this file. The format foll
 - `cupel_dashboard`'s `:resolver` and `:dashboard_repo` must be module names: `true`,
   `false` or a plain atom such as `:repo` now fails the router's compile instead of failing
   on the first mount (hardening, #12 review 7).
-- `phoenix_live_view` is required as `~> 1.2.0`, the minor release of the LiveView client
-  the dashboard bundles (1.2.13); 1.3 is unreleased, so its compatibility is unknown
-  (hardening, #11 item 25)
+- `phoenix_live_view` is required as `~> 1.2.17`, the minor release of the LiveView client
+  the dashboard bundles (1.2.18); 1.3 is unreleased, so its compatibility is unknown
+  (hardening, #11 item 25). Releases before 1.2.17 let a crafted join skip the `on_mount`
+  hook that checks a dashboard viewer's access (CVE-2026-126334, CVE-2026-147458). The
+  README states the requirement, and that a LiveView 1.1 host upgrades first (#13).
+- `mix.lock` moves to `db_connection` 2.10.3 (CVE-2026-133555, #16), `phoenix` 1.8.19,
+  `plug` 1.21.0, `hpax` 1.1.1, `decimal` 3.2.1 and `postgrex` 0.23.1, which clears every
+  advisory `mix hex.audit` reported.
 - `Cupel.Resolver` gains the optional `can_edit?/1`. A viewer it answers `false` for reads
   datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
   tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as

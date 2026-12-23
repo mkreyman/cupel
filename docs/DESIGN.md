@@ -85,23 +85,26 @@ maps, and processes exist only for batching, scheduling and concurrency. The epi
 ## Dependencies
 
 Every runtime dependency is one the host application almost certainly already has,
-and each is actively maintained. Figures from the Hex API on 2026-11-12.
+and each is actively maintained. Download figures from the Hex API on 2026-11-12,
+versions and release dates on 2026-12-23.
 
 | dependency | kind | latest | released | recent downloads | why it stays |
 |---|---|---|---|---|---|
 | `ecto_sql` | required | 3.14.0 | 2026-05-19 | 5.8M | the store |
-| `postgrex` | required | 0.22.4 | 2026-08-07 | 5.5M | the store; Postgres is the only supported database |
-| `phoenix_live_view` | required | 1.2.13 | 2026-10-20 | 5.1M | the dashboard; brings `phoenix` (1.8.16, 2026-10-20) |
-| `plug` | required | 1.20.3 | 2026-07-09 | 0.75M in 7 days | the MCP endpoint (`Cupel.MCP.Plug`) calls Plug directly; `phoenix` already depends on it, so declaring it fetches no new code |
+| `postgrex` | required | 0.23.1 | 2026-12-15 | 5.5M | the store; Postgres is the only supported database |
+| `phoenix_live_view` | required | 1.2.18 | 2026-12-15 | 5.1M | the dashboard; brings `phoenix` (1.8.19, 2026-12-14) |
+| `plug` | required | 1.21.0 | 2026-12-22 | 0.75M in 7 days | the MCP endpoint (`Cupel.MCP.Plug`) calls Plug directly; `phoenix` already depends on it, so declaring it fetches no new code |
 | `jason` | required | 1.4.5 | 2026-05-05 | 11.1M | JSON encoding of span attributes; Phoenix already needs it |
-| `decimal` | required | 3.2.0 | 2026-10-10 | 7.9M | cost arithmetic; Ecto already depends on it, and Cupel calls it directly |
-| `telemetry` | required | 1.4.2 | 2026-09-30 | 9.3M | Cupel's own events |
+| `decimal` | required | 3.2.1 | 2026-12-11 | 7.9M | cost arithmetic; Ecto already depends on it, and Cupel calls it directly |
+| `telemetry` | required | 1.4.3 | 2026-11-16 | 9.3M | Cupel's own events |
 | `opentelemetry_api` | optional | 1.5.0 | 2025-10-17 | 3.0M | the exporter only |
 | `opentelemetry` | optional | 1.7.0 | 2025-10-17 | 2.8M | the exporter's behaviour; the repo released `opentelemetry_exporter` 1.11.0 on 2026-09-16, so the project is active and the API is stable by design |
 
 The requirements in `mix.exs` state the lowest version each runtime dependency is tested
 at, not the latest: `ecto_sql ~> 3.12` (the first whose Ecto leaves the query prefix off a
-CTE name, which the pruner needs), `postgrex ~> 0.19`, `phoenix_live_view ~> 1.2.0`,
+CTE name, which the pruner needs), `postgrex ~> 0.19`, `phoenix_live_view ~> 1.2.17`
+(the first release where a crafted join cannot skip `Cupel.Web.Auth`, a `live_session`
+`on_mount` hook),
 `plug ~> 1.15`, `jason ~> 1.4`, `decimal ~> 2.0 or ~> 3.0` and `telemetry ~> 1.0`, and the
 optional `opentelemetry_api ~> 1.5` and `opentelemetry ~> 1.7`, on Elixir 1.17 and OTP 26
 or later. CI's lowest-deps job resolves each at exactly its floor. Several of those floor versions

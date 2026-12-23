@@ -25,6 +25,13 @@ uses a `MATERIALIZED` common table expression). CI tests the oldest and newest o
 once with every runtime dependency, the optional OpenTelemetry ones included, at the lowest
 version `mix.exs` allows.
 
+It also needs Phoenix LiveView 1.2.17 or a later 1.2 release (`~> 1.2.17`). The dashboard
+ships its own prebuilt LiveView 1.2 client, so the server library must be the same minor
+release, and releases before 1.2.17 let a crafted join skip the `on_mount` hook that checks
+access to the dashboard (CVE-2026-126334, CVE-2026-147458). A host on LiveView 1.1 cannot
+resolve Cupel's dependencies; upgrade it to 1.2 first. LiveView 1.3 is refused until Cupel
+ships a client built for it.
+
 Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration add_cupel`).
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
 version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
