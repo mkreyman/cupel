@@ -29,6 +29,7 @@ defmodule Cupel.MCPDevTest do
   alias Cupel.MCP.Result
   alias Cupel.MCP.Tools.Dev
   alias Cupel.Store
+  alias Cupel.Test.ReaderRepo
   alias Cupel.Web.Load
 
   @allowed %{"can_view" => true, "scopes" => :all}
@@ -321,6 +322,52 @@ defmodule Cupel.MCPDevTest do
                  "describe_tables",
                  %{}
                )
+    end
+
+    # #10: the statement runs as the restricted role, whatever :repo logs in as.
+    test "query_sql_repo runs the statement on its own login", %{conn: conn} do
+      reader = %{query_sql_repo: ReaderRepo}
+      role = ReaderRepo.role()
+
+      # Never the content of a row: only that the session is the reader's.
+      who = "select current_setting('session_authorization') as who, count(*) from cupel_spans"
+
+      assert {false, %{"rows" => [[^role, _count]]}} = sql(conn, who, %{}, reader)
+      assert {false, %{"rows" => [[other, _]]}} = sql(conn, who)
+      refute other == role
+
+      # The checks still run first, on both.
+      assert {true, message} = sql(conn, "select set_config('role', 'x', true)", %{}, reader)
+      assert message =~ "does not allow the function set_config"
+    end
+
+    test "the reader's login cannot read another table, nor change its role to one that can" do
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query("select * from public.schema_migrations", [])
+
+      # The escape that SET LOCAL ROLE on :repo leaves open.
+      escape = """
+      select query_to_xml('select * from public.schema_migrations', false, true, '')::text
+      from (select set_config('role', 'none', true) as r offset 0) s where s.r is not null
+      """
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query(escape, [])
+    end
+
+    test "a query_sql_repo that logs in as a superuser is refused", %{conn: conn} do
+      superuser = %{query_sql_repo: Cupel.Test.Repo}
+
+      assert {true, message} = sql(conn, "select 1 as one", %{}, superuser)
+      assert message =~ "query_sql_repo logs in as a superuser"
+    end
+
+    test "a query_sql_repo that is down is the dashboard's text, and :repo is not used instead",
+         %{conn: conn} do
+      down = %{query_sql_repo: Cupel.Test.FailingRepo}
+
+      assert {true, message} = sql(conn, "select 1 as one", %{}, down)
+      assert message == Load.unavailable_message()
     end
 
     # A Postgres error can quote a value whole; a tool error is cut to the cap too.

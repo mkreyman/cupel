@@ -330,12 +330,41 @@ A mount that lets viewers in through `allow_dev: true` in `:dev` also offers
 `describe_tables` and `query_sql`, which runs one read-only `SELECT` over Cupel's tables
 (in a rolled-back `READ ONLY` transaction, with the dashboard query timeout; it refuses your
 own tables, the system catalogs, non-built-in functions and functions that read files or
-other databases), and the `sql` guide. Cupel's own checks enforce that limit, not yet a
-PostgreSQL role ([#10](https://github.com/mkreyman/cupel/issues/10)): a statement that got
-past them could read whatever the application's database user can. Do not combine
-`allow_dev: true` with `mcp_include_content: true` on a database that holds real data. Every
-viewer of such a mount already sees every scope; a router compiled in any other environment
-never lists these tools.
+other databases), and the `sql` guide. Every viewer of such a mount already sees every scope;
+a router compiled in any other environment never lists these tools.
+
+By default only Cupel's own checks enforce that limit: a statement that got past them could
+read whatever the application's database user can. To have PostgreSQL enforce it, give
+`query_sql` a login of its own. Create a role that can read Cupel's tables and nothing else
+(with your schema, if Cupel does not use `public`):
+
+```sql
+CREATE ROLE cupel_reader LOGIN PASSWORD 'choose-one';
+GRANT USAGE ON SCHEMA public TO cupel_reader;
+GRANT SELECT ON cupel_spans, cupel_datasets, cupel_examples, cupel_experiments, cupel_results
+  TO cupel_reader;
+```
+
+Then add a repo that logs in as that role, start it before Cupel, and name it:
+
+```elixir
+defmodule MyApp.CupelReaderRepo do
+  use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.Postgres, read_only: true
+end
+
+# config/dev.exs
+config :my_app, MyApp.CupelReaderRepo,
+  url: "postgres://cupel_reader:choose-one@localhost/my_app_dev",
+  pool_size: 1
+
+# application.ex, in development
+MyApp.CupelReaderRepo,
+{Cupel, repo: MyApp.Repo, mcp_include_content: true, query_sql_repo: MyApp.CupelReaderRepo}
+```
+
+`query_sql` refuses a login that is a superuser. The role can still read what your database
+grants to `PUBLIC`. Without `query_sql_repo`, do not combine `allow_dev: true` with
+`mcp_include_content: true` on a database that holds real data.
 
 To teach Claude Code about Cupel without an MCP round trip, write a skill holding the
 same guides:

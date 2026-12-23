@@ -158,7 +158,8 @@ defmodule Cupel.Router do
   `experiment_summary` and `compare_experiments`, and `load_guide`. A mount
   with no resolver and `allow_dev: true`, compiled in `:dev`, also offers
   `describe_tables` and `query_sql` (read-only SQL over Cupel's `cupel_*` tables with
-  PostgreSQL's built-in functions; the `sql` guide lists what it refuses): every viewer
+  PostgreSQL's built-in functions; the `sql` guide lists what it refuses, and the instance
+  option `:query_sql_repo` runs it as a restricted database role): every viewer
   there already sees every scope. No other mount lists them.
   """
   defmacro cupel_mcp(path, opts \\ []) do

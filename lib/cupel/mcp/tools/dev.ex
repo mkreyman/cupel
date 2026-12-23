@@ -7,7 +7,8 @@ defmodule Cupel.MCP.Tools.Dev do
   # filter: query_sql runs the statement as a subquery inside a READ ONLY transaction with
   # the instance's statement_timeout and search_path, then always rolls back. Postgres
   # refuses a write or DDL statement as a subquery, and the outer LIMIT bounds what it
-  # sends to limit + 1 rows.
+  # sends to limit + 1 rows. With :query_sql_repo the same transaction runs on a connection
+  # logged in as a restricted role, so PostgreSQL refuses what the checks here might miss.
 
   alias Cupel.MCP.Tools
   alias Cupel.Store
@@ -314,7 +315,11 @@ defmodule Cupel.MCP.Tools.Dev do
   @max_row_chars 8_192
 
   defp run(body, code, limit, config) do
-    %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
+    %{prefix: prefix, dashboard_query_timeout: ms} = config
+    # #10: a login of its own, not SET LOCAL ROLE on :repo. A statement can undo a SET ROLE
+    # from inside its own SELECT (set_config('role', 'none', true)) and then read as the
+    # application's user; a session logged in as the restricted role has nothing to go back to.
+    repo = config.query_sql_repo || config.repo
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
     subquery = "FROM (\n" <> body <> "\n) AS cupel_q"
 
@@ -350,7 +355,7 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, statements, code, prefix, ms))
+            repo.rollback(checked_select(repo, statements, code, config))
           end,
           timeout: ms + 2_000
         )
@@ -364,10 +369,31 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  @superuser "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user"
+
+  # A superuser passes every permission check, so as :query_sql_repo's login it would make
+  # the option look like a boundary and be none.
+  defp restricted(_repo, nil, _ms), do: :ok
+
+  defp restricted(repo, _reader, ms) do
+    case repo.query!(@superuser, [], timeout: ms, log: false).rows do
+      [[false]] ->
+        :ok
+
+      _ ->
+        {:refused,
+         "query_sql is off: query_sql_repo logs in as a superuser, which no permission " <>
+           "limits. Give it a role that can only read Cupel's tables."}
+    end
+  end
+
   # The columns come from the statement with LIMIT 0 (to_json's keys would lose a result
   # with no rows); the rows from the to_json wrapper, the one the plan check reads.
-  defp checked_select(repo, statements, code, prefix, ms) do
-    with :ok <- attribute_calls(repo, code, prefix, ms),
+  defp checked_select(repo, statements, code, config) do
+    %{prefix: prefix, dashboard_query_timeout: ms} = config
+
+    with :ok <- restricted(repo, config.query_sql_repo, ms),
+         :ok <- attribute_calls(repo, code, prefix, ms),
          :ok <- catalog_checks(repo, code, prefix, ms),
          :ok <- cupel_relations(repo, statements.rows, prefix, ms),
          {:rows, %{columns: columns}} <- select(repo, statements.columns, ms),
