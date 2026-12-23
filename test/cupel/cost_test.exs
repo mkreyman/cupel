@@ -1,7 +1,7 @@
 defmodule Cupel.CostTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.Config
   alias Cupel.Cost

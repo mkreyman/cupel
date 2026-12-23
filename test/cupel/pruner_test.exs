@@ -2,7 +2,7 @@ defmodule Cupel.PrunerTest do
   use Cupel.DataCase, async: true
 
   import Ecto.Query
-  import ExUnit.CaptureLog
+  import Cupel.Test.LogCapture
 
   alias Cupel.{Config, Pruner, Span, Store}
   alias Ecto.Adapters.SQL.Sandbox

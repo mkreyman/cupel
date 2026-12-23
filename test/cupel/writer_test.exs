@@ -1,6 +1,7 @@
 defmodule Cupel.WriterTest do
   use Cupel.DataCase, async: true
 
+  alias Cupel.Test.LogCapture
   alias Cupel.Writer
   alias Ecto.Adapters.SQL.Sandbox
 
@@ -345,28 +346,29 @@ defmodule Cupel.WriterTest do
       assert_receive {:attempt, [_]}, 1_000
     end
 
-    @tag :capture_log
     test "a raising insert is a failure and the batch goes back to the front" do
-      test = self()
+      LogCapture.capture_log(fn ->
+        test = self()
 
-      agent = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
+        agent = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
 
-      insert = fn spans, _ ->
-        n = Agent.get_and_update(agent, &{&1, &1 + 1})
-        send(test, {:attempt, Enum.map(spans, & &1.name)})
-        if n == 0, do: raise("boom"), else: {:ok, %{inserted: length(spans), invalid: 0}}
-      end
+        insert = fn spans, _ ->
+          n = Agent.get_and_update(agent, &{&1, &1 + 1})
+          send(test, {:attempt, Enum.map(spans, & &1.name)})
+          if n == 0, do: raise("boom"), else: {:ok, %{inserted: length(spans), invalid: 0}}
+        end
 
-      writer = start_writer(insert_fun: insert, writer_batch_size: 2)
-      :sys.suspend(writer)
-      for i <- 1..3, do: enqueue(span(%{name: "s#{i}"}), server: writer)
-      :sys.resume(writer)
+        writer = start_writer(insert_fun: insert, writer_batch_size: 2)
+        :sys.suspend(writer)
+        for i <- 1..3, do: enqueue(span(%{name: "s#{i}"}), server: writer)
+        :sys.resume(writer)
 
-      assert_receive {:attempt, ["s1", "s2"]}, 1_000
-      assert %{buffered: 3, in_flight: 0, backoff_ms: ms} = wait_settled(writer)
-      assert is_integer(ms)
-      send(writer, :retry)
-      assert_receive {:attempt, ["s1", "s2"]}, 1_000
+        assert_receive {:attempt, ["s1", "s2"]}, 1_000
+        assert %{buffered: 3, in_flight: 0, backoff_ms: ms} = wait_settled(writer)
+        assert is_integer(ms)
+        send(writer, :retry)
+        assert_receive {:attempt, ["s1", "s2"]}, 1_000
+      end)
     end
 
     test "an unexpected insert answer is a failure" do
