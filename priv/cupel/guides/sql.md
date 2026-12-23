@@ -123,9 +123,12 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
   PostgreSQL; it cuts the tool error
   to `mcp_max_result_bytes` (default 32,768) before the agent sees it, but the whole
   message reaches the app's node first.
-- `query_sql` runs as the app's own database user, guarded by the checks above. A
-  dedicated read-only role with access to Cupel's tables alone (issue #10) is the stronger
-  boundary; until then keep these tools to `allow_dev` mounts on a development host.
+- Without the `query_sql_repo` option, `query_sql` runs as the app's own database user,
+  guarded only by the checks above. With it, `query_sql` logs in as a role that can read
+  Cupel's tables alone, and PostgreSQL refuses the rest, except what the database grants to
+  `PUBLIC` (`SECURITY DEFINER` functions included, unless revoked). "permission denied for table
+  cupel_..." means the developer has not granted that role the table yet. For any other table
+  the refusal is the point: do not ask for a grant.
 
 ## The cupel_spans table
 

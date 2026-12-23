@@ -22,10 +22,13 @@ All notable changes to this project are documented in this file. The format foll
 - The MCP tool `usage_summary` groups by `attribute:<key>` for the attributes that name a call
   and that `HashContent` leaves readable, such as `gen_ai.operation.name` (#17).
 - README: how to record a failed call, usage from a stream, and prices (#17).
+- The option `query_sql_repo:` gives the dev tool `query_sql` a database login of its own, a
+  role that can read Cupel's tables only, so PostgreSQL enforces the limit that Cupel's checks
+  alone did. It is optional; without it nothing changes. A login that can do more is refused
+  (#10).
 - Evals are marked experimental in the README and the module docs: no host application has used
   them yet (#19). The README says why a host that hashes or drops content cannot build datasets
-  from its traces, and that `query_sql` is limited by Cupel's own checks, not by a database role
-  (#10). `SECURITY.md` ships in the package and the docs (#18).
+  from its traces. `SECURITY.md` ships in the package and the docs (#18).
 - `{Cupel, repo: MyApp.Repo}` child spec and `Cupel.Config`, which validates every option at
   start and names the bad one (US-1.1).
 - `cupel_dashboard "/cupel", resolver: MyApp.CupelResolver` mounts the dashboard in the

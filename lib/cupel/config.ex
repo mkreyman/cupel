@@ -47,6 +47,9 @@ defmodule Cupel.Config do
     # and every result is capped in bytes.
     mcp_include_content: [type: :boolean, default: false],
     mcp_max_result_bytes: [type: :pos_integer, default: 32_768],
+    # #10: the repo the dev tool query_sql reads through, nil for :repo. It logs in as a role
+    # that can read Cupel's tables only, so PostgreSQL refuses the rest.
+    query_sql_repo: [type: :optional_module, default: nil],
     # US-1.14: an eval run's examples in flight at once, and each one's timeout (task and
     # scorers together).
     eval_concurrency: [type: :pos_integer, default: 4],
@@ -93,6 +96,7 @@ defmodule Cupel.Config do
           restart_rand: (pos_integer() -> pos_integer()),
           mcp_include_content: boolean(),
           mcp_max_result_bytes: pos_integer(),
+          query_sql_repo: module() | nil,
           eval_concurrency: pos_integer(),
           eval_timeout_ms: pos_integer(),
           now: (-> DateTime.t()),
@@ -101,6 +105,7 @@ defmodule Cupel.Config do
 
   @type type ::
           :module
+          | :optional_module
           | :atom
           | :string
           | :boolean
@@ -142,6 +147,7 @@ defmodule Cupel.Config do
 
     Enum.each(opts, fn {key, value} -> check_type!(key, value, @schema[key][:type]) end)
     check_adapter!(Keyword.fetch!(opts, :repo))
+    if reader = opts[:query_sql_repo], do: check_adapter!(reader)
 
     opts = Enum.map(opts, fn {key, value} -> {key, normalize(key, value)} end)
 
@@ -232,6 +238,7 @@ defmodule Cupel.Config do
   end
 
   defp valid?(value, :module), do: is_atom(value) and not is_nil(value) and not is_boolean(value)
+  defp valid?(value, :optional_module), do: is_nil(value) or valid?(value, :module)
   defp valid?(value, :atom), do: is_atom(value) and value not in [nil, true, false]
   defp valid?(value, :string), do: is_binary(value)
   defp valid?(value, :boolean), do: is_boolean(value)
@@ -332,6 +339,7 @@ defmodule Cupel.Config do
   end
 
   defp describe(:module), do: "a module"
+  defp describe(:optional_module), do: "a module or nil"
   defp describe(:atom), do: "an atom other than nil, true or false"
   defp describe(:string), do: "a string"
   defp describe(:boolean), do: "a boolean"

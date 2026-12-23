@@ -29,6 +29,7 @@ defmodule Cupel.MCPDevTest do
   alias Cupel.MCP.Result
   alias Cupel.MCP.Tools.Dev
   alias Cupel.Store
+  alias Cupel.Test.ReaderRepo
   alias Cupel.Web.Load
 
   @allowed %{"can_view" => true, "scopes" => :all}
@@ -321,6 +322,98 @@ defmodule Cupel.MCPDevTest do
                  "describe_tables",
                  %{}
                )
+    end
+
+    # #10: the statement runs as the restricted role, whatever :repo logs in as.
+    test "query_sql_repo runs the statement on its own login", %{conn: conn} do
+      reader = %{query_sql_repo: ReaderRepo}
+      role = ReaderRepo.role()
+
+      # Never the content of a row: only that the session is the reader's.
+      who = "select current_setting('session_authorization') as who, count(*) from cupel_spans"
+
+      assert {false, %{"rows" => [[^role, _count]]}} = sql(conn, who, %{}, reader)
+      assert {false, %{"rows" => [[other, _]]}} = sql(conn, who)
+      refute other == role
+
+      # The checks still run first, on both.
+      assert {true, message} = sql(conn, "select set_config('role', 'x', true)", %{}, reader)
+      assert message =~ "does not allow the function set_config"
+    end
+
+    test "the reader's login cannot read another table, nor change its role to one that can" do
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query("select * from public.schema_migrations", [])
+
+      # The escape that SET LOCAL ROLE on :repo leaves open.
+      escape = """
+      select query_to_xml('select * from public.schema_migrations', false, true, '')::text
+      from (select set_config('role', 'none', true) as r offset 0) s where s.r is not null
+      """
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query(escape, [])
+
+      %{rows: [[main]]} = Repo.query!("select session_user::text")
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query("select set_config('role', $1, true)", [main])
+    end
+
+    test "a host table is refused with the rule and PostgreSQL's reason", %{conn: conn} do
+      reader = %{query_sql_repo: ReaderRepo}
+
+      assert {true, message} = sql(conn, "select * from schema_migrations", %{}, reader)
+      assert message =~ "query_sql reads only Cupel's tables (cupel_*) in schema public."
+      assert message =~ "permission denied for table schema_migrations"
+    end
+
+    # Each login is made in the sandbox transaction, so none exists outside its test.
+    for {label, statements} <- [
+          {"a superuser", ["alter role LOGIN superuser"]},
+          {"a member of a role, at any depth",
+           [
+             "create role LOGIN_top",
+             "create role LOGIN_mid noinherit in role LOGIN_top",
+             "grant LOGIN_mid to LOGIN"
+           ]},
+          {"the owner of a table",
+           ["create table LOGIN_owned (id int)", "alter table LOGIN_owned owner to LOGIN"]},
+          {"granted a table that is not Cupel's", ["grant select on schema_migrations to LOGIN"]},
+          {"granted a column of a table that is not Cupel's",
+           ["grant select (version) on schema_migrations to LOGIN"]}
+        ] do
+      test "a query_sql_repo login that is #{label} is refused", %{conn: conn} do
+        login = "cupel_probe_#{System.unique_integer([:positive])}_#{System.pid()}"
+        Repo.query!("create role #{login} noinherit")
+        Repo.query!("grant select on cupel_spans to #{login}")
+
+        for statement <- unquote(statements),
+            do: Repo.query!(String.replace(statement, "LOGIN", login))
+
+        Repo.query!("set local session authorization #{login}")
+
+        assert {true, message} = sql(conn, "select 1 as one", %{}, %{query_sql_repo: Repo})
+        assert message =~ "can do more than read Cupel's tables"
+      end
+    end
+
+    test "a query_sql_repo login granted Cupel's tables alone is accepted", %{conn: conn} do
+      login = "cupel_probe_#{System.unique_integer([:positive])}_#{System.pid()}"
+      Repo.query!("create role #{login}")
+      Repo.query!("grant select on cupel_spans to #{login}")
+      Repo.query!("set local session authorization #{login}")
+
+      assert {false, %{"rows" => [[_count]]}} =
+               sql(conn, "select count(*) from cupel_spans", %{}, %{query_sql_repo: Repo})
+    end
+
+    test "a query_sql_repo that is down is the dashboard's text, and :repo is not used instead",
+         %{conn: conn} do
+      down = %{query_sql_repo: Cupel.Test.FailingRepo}
+
+      assert {true, message} = sql(conn, "select 1 as one", %{}, down)
+      assert message == Load.unavailable_message()
     end
 
     # A Postgres error can quote a value whole; a tool error is cut to the cap too.

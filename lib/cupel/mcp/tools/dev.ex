@@ -7,7 +7,8 @@ defmodule Cupel.MCP.Tools.Dev do
   # filter: query_sql runs the statement as a subquery inside a READ ONLY transaction with
   # the instance's statement_timeout and search_path, then always rolls back. Postgres
   # refuses a write or DDL statement as a subquery, and the outer LIMIT bounds what it
-  # sends to limit + 1 rows.
+  # sends to limit + 1 rows. With :query_sql_repo the same transaction runs on a connection
+  # logged in as a restricted role, so PostgreSQL refuses what the checks here might miss.
 
   alias Cupel.MCP.Tools
   alias Cupel.Store
@@ -314,7 +315,11 @@ defmodule Cupel.MCP.Tools.Dev do
   @max_row_chars 8_192
 
   defp run(body, code, limit, config) do
-    %{repo: repo, prefix: prefix, dashboard_query_timeout: ms} = config
+    %{prefix: prefix, dashboard_query_timeout: ms} = config
+    # #10: a login of its own, not SET LOCAL ROLE on :repo. A statement can undo a SET ROLE
+    # from inside its own SELECT (set_config('role', 'none', true)) and then read as the
+    # application's user; a session logged in as the restricted role has nothing to go back to.
+    repo = config.query_sql_repo || config.repo
     # The newlines keep a trailing -- comment in `body` from swallowing the closing paren.
     subquery = "FROM (\n" <> body <> "\n) AS cupel_q"
 
@@ -350,7 +355,7 @@ defmodule Cupel.MCP.Tools.Dev do
               log: false
             )
 
-            repo.rollback(checked_select(repo, statements, code, prefix, ms))
+            repo.rollback(checked_select(repo, statements, code, config))
           end,
           timeout: ms + 2_000
         )
@@ -364,10 +369,57 @@ defmodule Cupel.MCP.Tools.Dev do
     end
   end
 
+  # What makes a login more than a reader of Cupel's tables: it can become another role (a
+  # superuser counts as a member of every role; a member switches with
+  # set_config('role', ...)), it owns a relation, or it was granted a relation that is not
+  # Cupel's, or a column of one. What PUBLIC may read is the database's own choice and is
+  # not counted.
+  @more_than_reader """
+  SELECT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_roles r
+      WHERE r.rolname <> session_user AND pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER'))
+    OR EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_roles me ON me.rolname = session_user
+      LEFT JOIN LATERAL pg_catalog.aclexplode(c.relacl) a ON a.grantee = me.oid
+      WHERE c.relowner = me.oid
+         OR (a.grantee IS NOT NULL AND NOT (n.nspname = $1 AND left(c.relname, 6) = 'cupel_')))
+    OR EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_attribute t
+      JOIN pg_catalog.pg_class c ON c.oid = t.attrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_roles me ON me.rolname = session_user
+      CROSS JOIN LATERAL pg_catalog.aclexplode(t.attacl) a
+      WHERE a.grantee = me.oid
+        AND NOT (n.nspname = $1 AND left(c.relname, 6) = 'cupel_'))
+  """
+
+  # Such a login as :query_sql_repo would make the option look like a boundary and be none.
+  defp restricted(_repo, nil, _prefix, _ms), do: :ok
+
+  defp restricted(repo, _reader, prefix, ms) do
+    case repo.query!(@more_than_reader, [prefix], timeout: ms, log: false).rows do
+      [[false]] ->
+        :ok
+
+      _ ->
+        {:refused,
+         "query_sql is off: the login of query_sql_repo can do more than read Cupel's " <>
+           "tables. It is a superuser, a member of another role, the owner of a table, or " <>
+           "was granted a table that is not Cupel's. Give it a role of its own (README, MCP)."}
+    end
+  end
+
   # The columns come from the statement with LIMIT 0 (to_json's keys would lose a result
   # with no rows); the rows from the to_json wrapper, the one the plan check reads.
-  defp checked_select(repo, statements, code, prefix, ms) do
-    with :ok <- attribute_calls(repo, code, prefix, ms),
+  defp checked_select(repo, statements, code, config) do
+    %{prefix: prefix, dashboard_query_timeout: ms} = config
+
+    with :ok <- restricted(repo, config.query_sql_repo, prefix, ms),
+         :ok <- attribute_calls(repo, code, prefix, ms),
          :ok <- catalog_checks(repo, code, prefix, ms),
          :ok <- cupel_relations(repo, statements.rows, prefix, ms),
          {:rows, %{columns: columns}} <- select(repo, statements.columns, ms),
@@ -541,7 +593,7 @@ defmodule Cupel.MCP.Tools.Dev do
 
   defp cupel_relations(repo, wrapped, prefix, ms) do
     with {:rows, _} <- select(repo, "SELECT set_config('cupel.explain', $1, true)", [wrapped], ms),
-         {:rows, _} <- planned(select(repo, @bounded_explain, [], ms)),
+         {:rows, _} <- planned(select(repo, @bounded_explain, [], ms), prefix),
          {:rows, %{rows: [[plan]]}} <-
            select(repo, "SELECT current_setting('cupel.explain')", [], ms) do
       checked_plan(repo, plan, prefix, ms)
@@ -553,18 +605,28 @@ defmodule Cupel.MCP.Tools.Dev do
   # for selectivity), so an error raised there can carry what a call read: a cast error
   # quoted a host table's XML back to the agent. Its text is kept only for errors parse
   # analysis raises (class 42: syntax, an unknown column or function; 0A: not supported),
-  # which name what the statement wrote and evaluate nothing; any other error is reported
-  # by its SQLSTATE alone. Errors after all checks pass keep their text.
-  defp planned({:postgres, _message, "42" <> _} = error), do: error
-  defp planned({:postgres, _message, "0A" <> _} = error), do: error
+  # which name what the statement wrote (a few, such as an unknown setting or a text cast to
+  # regclass, quote the value of a call on the allow list instead); any other error is
+  # reported by its SQLSTATE alone. Errors after all checks pass keep their text.
+  #
+  # 42501 is PostgreSQL refusing what the login may not read, before check 3 sees the plan
+  # (with :query_sql_repo, any table that is not Cupel's), so it says the rule as well.
+  defp planned({:postgres, message, "42501"}, prefix) do
+    {:refused,
+     "query_sql reads only Cupel's tables (cupel_*) in schema #{prefix}. " <>
+       "PostgreSQL refused this statement: #{message}"}
+  end
 
-  defp planned({:postgres, _message, sqlstate}) do
+  defp planned({:postgres, _message, "42" <> _} = error, _prefix), do: error
+  defp planned({:postgres, _message, "0A" <> _} = error, _prefix), do: error
+
+  defp planned({:postgres, _message, sqlstate}, _prefix) do
     {:refused,
      "query_sql: PostgreSQL raised SQLSTATE #{sqlstate} while planning the statement. " <>
        "Planning evaluates expressions before the checks finish, so its message is withheld."}
   end
 
-  defp planned(result), do: result
+  defp planned(result, _prefix), do: result
 
   defp checked_plan(_repo, "", _prefix, _ms) do
     {:refused,

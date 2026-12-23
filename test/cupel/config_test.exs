@@ -34,6 +34,21 @@ defmodule Cupel.ConfigTest do
       end
     end
 
+    # #10
+    test "query_sql_repo defaults to nil and must be a module or nil" do
+      assert %Config{query_sql_repo: nil} = Config.validate!(repo: Cupel.Test.Repo)
+
+      assert %Config{query_sql_repo: Cupel.Test.ReaderRepo} =
+               Config.validate!(repo: Cupel.Test.Repo, query_sql_repo: Cupel.Test.ReaderRepo)
+
+      assert %Config{query_sql_repo: nil} =
+               Config.validate!(repo: Cupel.Test.Repo, query_sql_repo: nil)
+
+      assert_raise ArgumentError, ~r/:query_sql_repo must be a module or nil/, fn ->
+        Config.validate!(repo: Cupel.Test.Repo, query_sql_repo: "reader")
+      end
+    end
+
     test "refuses a missing :repo" do
       assert_raise ArgumentError,
                    "Cupel needs :repo, the Ecto repo it writes to, for example {Cupel, repo: MyApp.Repo}",

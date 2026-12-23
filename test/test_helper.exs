@@ -18,6 +18,20 @@ Ecto.Migrator.run(Cupel.Test.Repo, Path.join(["test", "support", "migrations"]),
   log: false
 )
 
+# The restricted login query_sql can read through (#10).
+:ok = Cupel.Test.ReaderRepo.setup!(Cupel.Test.Repo)
+
+{:ok, _} =
+  repo_config
+  |> Keyword.drop([:name, :telemetry_prefix])
+  |> Keyword.merge(
+    username: Cupel.Test.ReaderRepo.role(),
+    password: Cupel.Test.ReaderRepo.role(),
+    pool: DBConnection.ConnectionPool,
+    pool_size: 2
+  )
+  |> Cupel.Test.ReaderRepo.start_link()
+
 Sandbox.mode(Cupel.Test.Repo, :manual)
 
 # The dashboard tests' port-less endpoint (US-1.10).
