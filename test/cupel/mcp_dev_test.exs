@@ -353,13 +353,57 @@ defmodule Cupel.MCPDevTest do
 
       assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
                ReaderRepo.query(escape, [])
+
+      %{rows: [[main]]} = Repo.query!("select session_user::text")
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :insufficient_privilege}}} =
+               ReaderRepo.query("select set_config('role', $1, true)", [main])
     end
 
-    test "a query_sql_repo that logs in as a superuser is refused", %{conn: conn} do
-      superuser = %{query_sql_repo: Cupel.Test.Repo}
+    test "a host table is refused with the rule and PostgreSQL's reason", %{conn: conn} do
+      reader = %{query_sql_repo: ReaderRepo}
 
-      assert {true, message} = sql(conn, "select 1 as one", %{}, superuser)
-      assert message =~ "query_sql_repo logs in as a superuser"
+      assert {true, message} = sql(conn, "select * from schema_migrations", %{}, reader)
+      assert message =~ "query_sql reads only Cupel's tables (cupel_*) in schema public."
+      assert message =~ "permission denied for table schema_migrations"
+    end
+
+    # Each login is made in the sandbox transaction, so none exists outside its test.
+    for {label, statements} <- [
+          {"a superuser", ["alter role LOGIN superuser"]},
+          {"a member of a role, at any depth",
+           [
+             "create role LOGIN_top",
+             "create role LOGIN_mid noinherit in role LOGIN_top",
+             "grant LOGIN_mid to LOGIN"
+           ]},
+          {"the owner of a table",
+           ["create table LOGIN_owned (id int)", "alter table LOGIN_owned owner to LOGIN"]},
+          {"granted a table that is not Cupel's", ["grant select on schema_migrations to LOGIN"]}
+        ] do
+      test "a query_sql_repo login that is #{label} is refused", %{conn: conn} do
+        login = "cupel_probe_#{System.unique_integer([:positive])}_#{System.pid()}"
+        Repo.query!("create role #{login} noinherit")
+        Repo.query!("grant select on cupel_spans to #{login}")
+
+        for statement <- unquote(statements),
+            do: Repo.query!(String.replace(statement, "LOGIN", login))
+
+        Repo.query!("set local session authorization #{login}")
+
+        assert {true, message} = sql(conn, "select 1 as one", %{}, %{query_sql_repo: Repo})
+        assert message =~ "can do more than read Cupel's tables"
+      end
+    end
+
+    test "a query_sql_repo login granted Cupel's tables alone is accepted", %{conn: conn} do
+      login = "cupel_probe_#{System.unique_integer([:positive])}_#{System.pid()}"
+      Repo.query!("create role #{login}")
+      Repo.query!("grant select on cupel_spans to #{login}")
+      Repo.query!("set local session authorization #{login}")
+
+      assert {false, %{"rows" => [[_count]]}} =
+               sql(conn, "select count(*) from cupel_spans", %{}, %{query_sql_repo: Repo})
     end
 
     test "a query_sql_repo that is down is the dashboard's text, and :repo is not used instead",

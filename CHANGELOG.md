@@ -24,7 +24,8 @@ All notable changes to this project are documented in this file. The format foll
 - README: how to record a failed call, usage from a stream, and prices (#17).
 - The option `query_sql_repo:` gives the dev tool `query_sql` a database login of its own, a
   role that can read Cupel's tables only, so PostgreSQL enforces the limit that Cupel's checks
-  alone did. It is optional; without it nothing changes. A superuser login is refused (#10).
+  alone did. It is optional; without it nothing changes. A login that can do more is refused
+  (#10).
 - Evals are marked experimental in the README and the module docs: no host application has used
   them yet (#19). The README says why a host that hashes or drops content cannot build datasets
   from its traces. `SECURITY.md` ships in the package and the docs (#18).

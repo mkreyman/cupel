@@ -44,7 +44,7 @@
     "`mix cupel.gen.skill` in the demo host writes .claude/skills/cupel/SKILL.md, and a new Claude Code session there lists the cupel skill."
   ],
   "defaults": [
-    "query_sql_repo is nil: query_sql then runs on :repo with Cupel's checks alone. A host sets it to a repo that logs in as a role with SELECT on Cupel's tables only; a superuser login is refused (#10; owner may change).",
+    "query_sql_repo is nil: query_sql then runs on :repo with Cupel's checks alone. A host sets it to a repo that logs in as a role with SELECT on Cupel's tables only; a login that can do more (superuser, member of another role, owner of a table, granted another table) is refused. PostgreSQL then refuses a host table while planning, so the tool error is \"query_sql reads only Cupel's tables (cupel_*) in schema <prefix>. PostgreSQL refused this statement: <message>\" instead of AC-1.21.3's text (#10; owner may change).",
     "query_sql limit 100, maximum 500; the dev tools exist only on an allow_dev mount in :dev (owner may change).",
     "load_guide is on every mount; its sql topic only on a dev mount (owner may change).",
     "initialize's instructions carry the sentence \"load_guide explains the tools and what a span holds.\", after US-1.19's trace-tool sentence and before US-1.20's evals sentence (gap analysis G15; owner may change).",

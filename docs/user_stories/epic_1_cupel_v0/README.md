@@ -46,7 +46,7 @@ event outside this epic.
 | hub file | owner story | other stories that edit it |
 |---|---|---|
 | `mix.exs` | 1.1 | 1.7 (optional deps), 1.10 (dev-only `esbuild` and `bandit`, test-only `lazy_html`) |
-| `lib/cupel/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18, 1.19 (each adds its keys) |
+| `lib/cupel/config.ex` | 1.1 | 1.4, 1.5, 1.8, 1.9, 1.10, 1.14, 1.18, 1.19, 1.21 (each adds its keys) |
 | `lib/cupel.ex` (supervisor and public API) | 1.1 | 1.4 (the boot warning), 1.5, 1.6, 1.9, 1.18 (child_spec, the Guardian tree, the rescue boundary) |
 | `lib/cupel/migration.ex` | 1.2 | 1.13 (version 2) |
 | `lib/cupel/store.ex` | 1.3 | 1.11 (`trace_totals/2`, the `:name` filter), 1.19 (`usage/1`) |

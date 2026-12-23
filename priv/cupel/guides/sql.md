@@ -125,8 +125,10 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
   message reaches the app's node first.
 - Without the `query_sql_repo` option, `query_sql` runs as the app's own database user,
   guarded only by the checks above. With it, `query_sql` logs in as a role that can read
-  Cupel's tables alone, and PostgreSQL refuses the rest. "permission denied for table
-  cupel_..." means the developer has not granted that role the table yet.
+  Cupel's tables alone, and PostgreSQL refuses the rest, except what the database grants to
+  `PUBLIC` (`SECURITY DEFINER` functions included, unless revoked). "permission denied for table
+  cupel_..." means the developer has not granted that role the table yet. For any other table
+  the refusal is the point: do not ask for a grant.
 
 ## The cupel_spans table
 

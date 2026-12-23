@@ -16,10 +16,17 @@ defmodule Cupel.Test.ReaderRepo do
   @spec role() :: String.t()
   def role, do: @role
 
-  # Two suites on one server may both find the role missing; the second CREATE is a no-op.
-  # The grants are made once per database.
+  # Two suites may run this at once. On one server both can find the role missing: the second
+  # CREATE is a no-op. In one database they take turns, since two GRANTs on a table collide.
   @spec setup!(module()) :: :ok
   def setup!(repo) do
+    {:ok, :ok} = repo.transaction(fn -> create_and_grant!(repo) end)
+    :ok
+  end
+
+  defp create_and_grant!(repo) do
+    repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", [@role])
+
     repo.query!("""
     DO $$ BEGIN
       CREATE ROLE #{@role} LOGIN PASSWORD '#{@role}';
