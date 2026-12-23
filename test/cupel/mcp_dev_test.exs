@@ -262,7 +262,7 @@ defmodule Cupel.MCPDevTest do
       assert message =~ ~s(column "nope" does not exist)
 
       # Raised while the rows are read, after every check passed: the text is kept.
-      assert {true, message} = sql(conn, "select (span_id || 'x')::int from cupel_spans")
+      assert {true, message} = sql(conn, "select ('x' || span_id)::int from cupel_spans")
       assert message =~ "invalid input syntax for type integer"
     end
 
