@@ -459,10 +459,12 @@ All notable changes to this project are documented in this file. The format foll
   the dashboard bundles (1.2.18); 1.3 is unreleased, so its compatibility is unknown
   (hardening, #11 item 25). Releases before 1.2.17 let a crafted join skip the `on_mount`
   hook that checks a dashboard viewer's access (CVE-2026-126334, CVE-2026-147458). The
-  README states the requirement, and that a LiveView 1.1 host upgrades first (#13).
+  README states the requirement and what the upgrade from LiveView 1.1 touches (#13).
 - `mix.lock` moves to `db_connection` 2.10.3 (CVE-2026-133555, #16), `phoenix` 1.8.19,
   `plug` 1.21.0, `hpax` 1.1.1, `decimal` 3.2.1 and `postgrex` 0.23.1, which clears every
-  advisory `mix hex.audit` reported.
+  advisory `mix hex.audit` reported. A query whose timeout passes while it waits for a
+  connection, a new error in `db_connection` 2.10.3, reads as `:timeout`, not
+  `:unavailable`.
 - `Cupel.Resolver` gains the optional `can_edit?/1`. A viewer it answers `false` for reads
   datasets but sees no Delete or Add to dataset, a forged event writes nothing, and the MCP
   tool `add_span_to_dataset` refuses; a resolver without it lets every viewer edit, as

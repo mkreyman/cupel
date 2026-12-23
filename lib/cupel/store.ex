@@ -614,11 +614,13 @@ defmodule Cupel.Store do
   @spec guard((-> result)) :: result | {:error, :timeout | :unavailable} when result: term()
   def guard(fun), do: wrap(fun)
 
-  # db_connection 2.10.2 / postgrex 0.22.4: a query past its :timeout makes the pool
+  # db_connection 2.10.3 / postgrex 0.23.1: a query past its :timeout makes the pool
   # disconnect and Postgrex cancel the statement, so the caller sees a Postgrex.Error with
   # code :query_canceled (a statement_timeout gives the same code); on an owned (sandbox)
   # connection it sees a ConnectionError saying the client "timed out because it ...
-  # checked out the connection". Every other connection or Postgres error is :unavailable,
+  # checked out the connection", and a query whose :timeout passes before the pool hands it
+  # a connection sees one saying the "deadline reached while in queue" (since 2.10.3).
+  # Every other connection or Postgres error is :unavailable,
   # and so is a repo that is not started. A value the driver cannot encode
   # (DBConnection.EncodeError), a parameter Ecto cannot cast (Ecto.Query.CastError) and a
   # sandbox or pool with no connection for this process (DBConnection.OwnershipError) are
@@ -627,7 +629,9 @@ defmodule Cupel.Store do
     fun.()
   rescue
     e in DBConnection.ConnectionError ->
-      if e.message =~ "timed out because it", do: {:error, :timeout}, else: {:error, :unavailable}
+      if e.message =~ ~r/timed out because it|deadline reached while in queue/,
+        do: {:error, :timeout},
+        else: {:error, :unavailable}
 
     e in Postgrex.Error ->
       case e do
