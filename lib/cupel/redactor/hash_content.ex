@@ -54,6 +54,7 @@ defmodule Cupel.Redactor.HashContent do
       `"openinference.span.kind"`
     * token counts and cost: `"gen_ai.usage.input_tokens"`, `"gen_ai.usage.output_tokens"`,
       `"gen_ai.usage.prompt_tokens"`, `"gen_ai.usage.completion_tokens"`,
+      `"gen_ai.usage.cache_read.input_tokens"`, `"gen_ai.usage.cache_write.input_tokens"`,
       `"llm.token_count.prompt"`, `"llm.token_count.completion"`, `"llm.token_count.total"`,
       `"llm.cost.prompt"`, `"llm.cost.completion"`, `"llm.cost.total"`
     * finish reason and ids: `"gen_ai.response.finish_reasons"`, `"gen_ai.response.id"`,
@@ -78,38 +79,47 @@ defmodule Cupel.Redactor.HashContent do
   @kept_structs [DateTime, NaiveDateTime, Date, Time, Decimal]
 
   # Top-level attribute keys whose values identify the call, not its content (G1). Listed in
-  # the moduledoc; keep the two in step.
-  @kept_attributes MapSet.new([
-                     "cupel.remote_parent_span_id",
-                     "gen_ai.request.model",
-                     "gen_ai.response.model",
-                     "gen_ai.provider.name",
-                     "gen_ai.system",
-                     "gen_ai.operation.name",
-                     "gen_ai.output.type",
-                     "llm.model_name",
-                     "llm.provider",
-                     "llm.system",
-                     "openinference.span.kind",
-                     "gen_ai.usage.input_tokens",
-                     "gen_ai.usage.output_tokens",
-                     "gen_ai.usage.prompt_tokens",
-                     "gen_ai.usage.completion_tokens",
-                     "llm.token_count.prompt",
-                     "llm.token_count.completion",
-                     "llm.token_count.total",
-                     "llm.cost.prompt",
-                     "llm.cost.completion",
-                     "llm.cost.total",
-                     "gen_ai.response.finish_reasons",
-                     "gen_ai.response.id",
-                     "finish_reason",
-                     "stop_reason",
-                     "request_id",
-                     "http.response.status_code",
-                     "http.status_code",
-                     "error.type"
-                   ])
+  # the moduledoc; keep the two in step. The groupable ones have few distinct values, so
+  # usage can be summed by them (#17 item 2); a count, a cost or an id would give a group
+  # per call.
+  @groupable_attributes [
+    "gen_ai.request.model",
+    "gen_ai.response.model",
+    "gen_ai.provider.name",
+    "gen_ai.system",
+    "gen_ai.operation.name",
+    "gen_ai.output.type",
+    "llm.model_name",
+    "llm.provider",
+    "llm.system",
+    "openinference.span.kind",
+    "gen_ai.response.finish_reasons",
+    "finish_reason",
+    "stop_reason",
+    "http.response.status_code",
+    "http.status_code",
+    "error.type"
+  ]
+  @kept_attributes MapSet.new(
+                     @groupable_attributes ++
+                       [
+                         "cupel.remote_parent_span_id",
+                         "gen_ai.usage.input_tokens",
+                         "gen_ai.usage.output_tokens",
+                         "gen_ai.usage.prompt_tokens",
+                         "gen_ai.usage.completion_tokens",
+                         "gen_ai.usage.cache_read.input_tokens",
+                         "gen_ai.usage.cache_write.input_tokens",
+                         "llm.token_count.prompt",
+                         "llm.token_count.completion",
+                         "llm.token_count.total",
+                         "llm.cost.prompt",
+                         "llm.cost.completion",
+                         "llm.cost.total",
+                         "gen_ai.response.id",
+                         "request_id"
+                       ]
+                   )
 
   # Roles that name a speaker; any other role value is hashed like content.
   @known_roles ["system", "user", "assistant", "tool", "function", "developer", "model"]
@@ -118,6 +128,11 @@ defmodule Cupel.Redactor.HashContent do
   @type_name ~r/\A[a-z][a-z0-9_]{0,31}\z/
 
   @time_structs [DateTime, NaiveDateTime, Date, Time]
+
+  @doc false
+  # The kept attribute keys usage can be grouped by (Cupel.Store.usage/1, MCP usage_summary).
+  @spec groupable_attributes() :: [String.t()]
+  def groupable_attributes, do: @groupable_attributes
 
   @impl Cupel.Redactor
   @doc """

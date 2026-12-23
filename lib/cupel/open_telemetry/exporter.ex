@@ -95,6 +95,8 @@ if Code.ensure_loaded?(:otel_exporter) do
     | `provider` | `gen_ai.provider.name`, `gen_ai.system` (deprecated), `llm.provider`, `llm.system` |
     | `input_tokens` | `gen_ai.usage.input_tokens`, `gen_ai.usage.prompt_tokens` (deprecated), `llm.token_count.prompt` |
     | `output_tokens` | `gen_ai.usage.output_tokens`, `gen_ai.usage.completion_tokens` (deprecated), `llm.token_count.completion` |
+    | `cache_read_tokens` | `gen_ai.usage.cache_read.input_tokens`, `llm.token_count.prompt_details.cache_read` |
+    | `cache_write_tokens` | `gen_ai.usage.cache_write.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (earlier name), `llm.token_count.prompt_details.cache_write` |
     | `input` | `gen_ai.input.messages`, `gen_ai.tool.call.arguments`, `input.value` |
     | `output` | `gen_ai.output.messages`, `gen_ai.tool.call.result`, `output.value` |
     | `name` | for a tool span `gen_ai.tool.name`, `tool.name`; else the span's name |
@@ -103,6 +105,11 @@ if Code.ensure_loaded?(:otel_exporter) do
     A string in `input` or `output` that is a JSON object or array is decoded; any other
     value, a string holding a JSON number or `true` included, is stored as given, so text
     stays text for the redactors. A token count given as an integer string is parsed.
+
+    Both conventions count cached tokens inside the input tokens, and Cupel's `input_tokens`
+    leaves them out (each count has its own price), so the cache counts are subtracted from
+    it. An instrumentation that reports fewer input tokens than cached ones does not follow
+    the convention, and its input count is stored as given.
 
     ## Content attributes
 
@@ -215,6 +222,15 @@ if Code.ensure_loaded?(:otel_exporter) do
       "gen_ai.usage.completion_tokens",
       "llm.token_count.completion"
     ]
+    @cache_read_keys [
+      "gen_ai.usage.cache_read.input_tokens",
+      "llm.token_count.prompt_details.cache_read"
+    ]
+    @cache_write_keys [
+      "gen_ai.usage.cache_write.input_tokens",
+      "gen_ai.usage.cache_creation.input_tokens",
+      "llm.token_count.prompt_details.cache_write"
+    ]
     @input_keys ["gen_ai.input.messages", "gen_ai.tool.call.arguments", "input.value"]
     @output_keys ["gen_ai.output.messages", "gen_ai.tool.call.result", "output.value"]
     @tool_name_keys ["gen_ai.tool.name", "tool.name"]
@@ -224,7 +240,9 @@ if Code.ensure_loaded?(:otel_exporter) do
                        @model_keys ++
                        @provider_keys ++
                        @input_token_keys ++
-                       @output_token_keys
+                       @output_token_keys ++
+                       @cache_read_keys ++
+                       @cache_write_keys
 
     # Content attributes (see the moduledoc): every key that carries prompt, completion,
     # message, tool or document text, and the side whose redactors must see it. A prefix
@@ -337,6 +355,9 @@ if Code.ensure_loaded?(:otel_exporter) do
       {parent, remote} = parent(record)
       {error, error_consumed} = error(record, attrs)
       {name, name_consumed} = name(record, kind, attrs)
+      cache_read = attrs |> first(@cache_read_keys) |> tokens()
+      cache_write = attrs |> first(@cache_write_keys) |> tokens()
+      input_tokens = attrs |> first(@input_token_keys) |> tokens()
 
       consumed =
         [scope_attribute | @always_consumed] ++ error_consumed ++ name_consumed
@@ -355,8 +376,10 @@ if Code.ensure_loaded?(:otel_exporter) do
         provider: first(attrs, @provider_keys),
         input: place(inputs, @input_keys),
         output: place(outputs, @output_keys),
-        input_tokens: attrs |> first(@input_token_keys) |> tokens(),
+        input_tokens: uncached(input_tokens, (cache_read || 0) + (cache_write || 0)),
         output_tokens: attrs |> first(@output_token_keys) |> tokens(),
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
         cost: nil,
         status: if(error_status?(record), do: :error, else: :ok),
         error: error,
@@ -668,6 +691,10 @@ if Code.ensure_loaded?(:otel_exporter) do
     end
 
     defp decode(value), do: value
+
+    # Both conventions count the cached tokens in the input tokens; Cupel does not.
+    defp uncached(input, cached) when is_integer(input) and input >= cached, do: input - cached
+    defp uncached(input, _cached), do: input
 
     defp tokens(nil), do: nil
     defp tokens(count) when is_integer(count) and count >= 0, do: count

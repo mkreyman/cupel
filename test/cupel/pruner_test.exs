@@ -9,11 +9,11 @@ defmodule Cupel.PrunerTest do
 
   @cutoff ~U[2026-01-01 00:00:00.000000Z]
 
-  defmodule MigrateV1 do
+  defmodule Migrate do
     @moduledoc false
     use Ecto.Migration
     @spec up() :: :ok
-    def up, do: Cupel.Migration.up(version: 1, prefix: prefix())
+    def up, do: Cupel.Migration.up(prefix: prefix())
   end
 
   defp insert!(spans, config \\ config()) do
@@ -29,7 +29,7 @@ defmodule Cupel.PrunerTest do
     |> Repo.all(prefix: prefix)
   end
 
-  # A schema of its own, migrated to version 1 (as TC-1.2.1 does), so the test's rows
+  # A schema of its own, migrated to the current version, so the test's rows
   # never meet another test's.
   defp migrate_prefix!(repo \\ Repo) do
     prefix = "sl_prune_#{System.unique_integer([:positive])}"
@@ -37,7 +37,7 @@ defmodule Cupel.PrunerTest do
     version = 99_000_000_000_000 + System.unique_integer([:positive, :monotonic])
 
     :ok =
-      Ecto.Migrator.up(repo, version, MigrateV1,
+      Ecto.Migrator.up(repo, version, Migrate,
         prefix: prefix,
         log: false,
         migration_lock: false

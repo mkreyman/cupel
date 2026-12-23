@@ -13,6 +13,7 @@ defmodule Cupel.MCP.Tools do
   alias Cupel.MCP.Tools.Dev
   alias Cupel.MCP.Tools.Evals
   alias Cupel.MCP.Tools.Guide
+  alias Cupel.Redactor.HashContent
   alias Cupel.Store
   alias Cupel.Web.Load
 
@@ -20,6 +21,11 @@ defmodule Cupel.MCP.Tools do
   @omitted "omitted: mcp_include_content is false"
   # search_traces counts at most this many traces (hardening #11 item 20).
   @count_cap 10_000
+  # usage_summary's group_by argument and what Store.usage/1 takes for it.
+  @group_by Map.merge(
+              %{"model" => :model, "name" => :name, "scope" => :scope},
+              Map.new(HashContent.groupable_attributes(), &{"attribute:" <> &1, {:attribute, &1}})
+            )
   @since %{"1h" => 3_600, "24h" => 86_400, "7d" => 604_800, "30d" => 2_592_000}
 
   @type tool :: %{
@@ -105,12 +111,14 @@ defmodule Cupel.MCP.Tools do
       %{
         name: "usage_summary",
         description:
-          "LLM calls, errors, tokens, cost and p95 latency per model, name or scope, " <>
-            "highest cost first.",
+          "LLM calls, errors, tokens, cost and p95 latency per model, name, scope or one of " <>
+            "the listed attributes (attribute:<key>; null groups the calls without it), " <>
+            "highest cost first. input_tokens leaves out the prompt-cache tokens, which " <>
+            "have counts of their own.",
         inputSchema:
           object(%{
             "since" => since_schema(),
-            "group_by" => %{type: "string", enum: ["model", "name", "scope"], default: "model"}
+            "group_by" => %{type: "string", enum: Map.keys(@group_by), default: "model"}
           }),
         handler: {__MODULE__, :usage_summary},
         list_key: :rows
@@ -233,7 +241,7 @@ defmodule Cupel.MCP.Tools do
 
     opts =
       store_opts(context) ++
-        [from: since(args, context), group_by: String.to_existing_atom(group_by)]
+        [from: since(args, context), group_by: Map.fetch!(@group_by, group_by)]
 
     case context.config.dashboard_store.usage(opts) do
       {:ok, rows} -> {:ok, %{group_by: group_by, rows: Enum.map(rows, &usage_row/1)}}
@@ -271,6 +279,8 @@ defmodule Cupel.MCP.Tools do
       error: span.error && if(content?, do: span.error, else: @omitted),
       input_tokens: span.input_tokens,
       output_tokens: span.output_tokens,
+      cache_read_tokens: span.cache_read_tokens,
+      cache_write_tokens: span.cache_write_tokens,
       cost: decimal(span.cost),
       duration_ms: ms(span.duration_us)
     }
@@ -283,6 +293,8 @@ defmodule Cupel.MCP.Tools do
       errors: row.errors,
       input_tokens: row.input_tokens,
       output_tokens: row.output_tokens,
+      cache_read_tokens: row.cache_read_tokens,
+      cache_write_tokens: row.cache_write_tokens,
       cost: decimal(row.cost),
       p95_ms: row.p95_ms && Float.round(row.p95_ms, 1)
     }

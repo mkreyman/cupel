@@ -36,7 +36,8 @@ Create Cupel's tables with a migration in your own repo (`mix ecto.gen.migration
 Call `up` and `down` from `up/0` and `down/0`, not from `change/0`. Version 1 holds traces;
 version 2 adds the eval tables (datasets, examples, experiments, results) in a second migration;
 version 3 adds the trace list's indexes, built `CONCURRENTLY` so a large table keeps taking
-inserts, which needs a migration without a DDL transaction or migration lock:
+inserts, which needs a migration without a DDL transaction or migration lock; version 4 adds
+the prompt-cache token columns, which this release of Cupel needs before it can store a span:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.AddCupel do
@@ -60,6 +61,13 @@ defmodule MyApp.Repo.Migrations.AddCupelTraceIndexes do
 
   def up, do: Cupel.Migration.up(version: 3)
   def down, do: Cupel.Migration.down(version: 3)
+end
+
+defmodule MyApp.Repo.Migrations.AddCupelCacheTokens do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 4)
+  def down, do: Cupel.Migration.down(version: 4)
 end
 ```
 
@@ -85,6 +93,87 @@ that exits right after its work calls `Cupel.flush()` first. While the database 
 unreachable Cupel buffers up to `max_writer_bytes` (default 32 MiB, the batch being
 inserted included) and drops the oldest spans past it; size it for the node, since an
 instance can hold about twice that (the buffer, and the spans on their way to it).
+
+## Recording calls
+
+Wrap a call in `Cupel.trace/3` or `Cupel.span/3` and fill the open span with
+`Cupel.annotate/1`. A span is an error when its function raises. A client that returns
+`{:error, reason}` instead marks the span itself:
+
+```elixir
+def chat(feature, messages) do
+  opts = [kind: :llm, attributes: %{"gen_ai.operation.name" => feature}]
+
+  Cupel.span("anthropic.messages", opts, fn ->
+    case MyApp.Anthropic.create(messages) do
+      {:ok, reply} ->
+        Cupel.annotate(
+          model: reply.model,
+          input_tokens: reply.usage.input_tokens,
+          output_tokens: reply.usage.output_tokens,
+          cache_read_tokens: reply.usage.cache_read_input_tokens,
+          cache_write_tokens: reply.usage.cache_creation_input_tokens
+        )
+
+        {:ok, reply}
+
+      {:error, reason} = error ->
+        Cupel.annotate(error: reason)
+        error
+    end
+  end)
+end
+```
+
+The MCP tool `usage_summary` sums tokens and cost per model, name, scope, or an attribute that
+names the call, here per feature with `group_by: "attribute:gen_ai.operation.name"`.
+
+### Streaming
+
+A streamed reply has no usage when the request returns: the counts arrive in the stream's
+events. Read the stream inside the span and annotate from the event loop. Anthropic sends the
+input counts in `message_start` and the output count, a running total, in `message_delta`:
+
+```elixir
+Cupel.span("anthropic.messages", [kind: :llm], fn ->
+  Enum.each(MyApp.Anthropic.stream(messages), fn
+    %{"type" => "message_start", "message" => %{"model" => model, "usage" => usage}} ->
+      Cupel.annotate(
+        model: model,
+        input_tokens: usage["input_tokens"],
+        cache_read_tokens: usage["cache_read_input_tokens"],
+        cache_write_tokens: usage["cache_creation_input_tokens"]
+      )
+
+    %{"type" => "message_delta", "usage" => usage} ->
+      Cupel.annotate(output_tokens: usage["output_tokens"])
+
+    event ->
+      handle_event(event)
+  end)
+end)
+```
+
+The loop must run in the process that opened the span: `Cupel.annotate/1` does nothing in
+another one. A lazy stream returned from the span is read after the span has closed, and its
+usage is lost.
+
+### Cost
+
+Cupel ships no prices. Give it yours, in USD per 1M tokens, as Decimals, integers or strings:
+
+```elixir
+{Cupel,
+ repo: MyApp.Repo,
+ prices: %{
+   "my-model" => %{input: "3.00", output: "15.00", cache_read: "0.30", cache_write: "3.75"}
+ }}
+```
+
+`input_tokens` counts only the input billed at the full price. Anthropic reports cached tokens
+apart from it, as above. OpenAI counts them inside its prompt tokens, so subtract them. A span
+with cached tokens whose model has no `cache_read` or `cache_write` price gets a blank cost
+and one logged warning, never a cost that leaves them out.
 
 ## Redaction
 
@@ -118,8 +207,9 @@ stored as raised, cut to 1 KB, only when it was raised in your application's own
 the top stack frame's module belongs to the application of the repo Cupel was started
 with (`raise "..."` or your exception's `message/1` there). With no instance started, as
 with `Cupel.Evals.score_example/3` or `Cupel.Scorers.Judge` called directly, no message
-is kept. A span that comes in through
-`Cupel.OpenTelemetry.Exporter` stores the OTel status message as your instrumentation set
+is kept. An error you pass to `Cupel.annotate/1` or `Cupel.record_llm_call/1` is stored as
+you give it (a term that is not a string is inspected, so it can quote your data), and a
+span that comes in through `Cupel.OpenTelemetry.Exporter` stores the OTel status message as your instrumentation set
 it: `Mask` or `HashContent` cover that text, `DropKeys` does not. `HashContent` keeps a
 short allowlist of attributes that name the call (model, provider, token counts, cost,
 finish reason, request ids) readable. The same redactors run over the examples you add

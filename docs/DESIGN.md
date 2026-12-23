@@ -141,7 +141,7 @@ root span is the one with no parent.
 | `name` | what the host or instrumentation called it |
 | `model`, `provider` | for an `llm` span |
 | `input`, `output` | JSON, after redaction: messages in, message out, or a tool's arguments and result |
-| `input_tokens`, `output_tokens`, `cost` | counts, and cost from the price table (null when unpriced) |
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost` | counts (`input_tokens` leaves out the prompt-cache tokens, which have prices of their own), and cost from the price table (null when a count above 0 has no price) |
 | `status`, `error` | `ok` or `error`, and the error text |
 | `started_at`, `duration_us` | wall clock start, duration |
 | `attributes` | every other attribute, JSON |

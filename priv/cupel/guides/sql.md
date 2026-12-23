@@ -132,7 +132,8 @@ On a dev mount, `describe_tables` lists Cupel's tables and `query_sql` runs one 
 One row per span. Columns: `trace_id`, `span_id`, `parent_span_id` (null on the root),
 `scope` (set on the root; children inherit the root's), `kind` (`llm`, `tool`, `agent`,
 `chain`, `retriever`, `embedding`, `other`), `name`, `model`, `provider`, `input` and
-`output` (jsonb, redacted), `input_tokens`, `output_tokens`, `cost` (numeric, USD),
+`output` (jsonb, redacted), `input_tokens` (without the cached ones), `output_tokens`,
+`cache_read_tokens`, `cache_write_tokens`, `cost` (numeric, USD),
 `status` (`ok` or `error`), `error`, `started_at` (timestamptz), `duration_us` (bigint,
 microseconds), `attributes` (jsonb), `inserted_at`.
 

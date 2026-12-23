@@ -42,7 +42,17 @@ defmodule Cupel do
   alias Cupel.ErrorText
   alias Cupel.InternalError
 
-  @span_fields [:model, :provider, :input, :output, :input_tokens, :output_tokens, :cost]
+  @span_fields [
+    :model,
+    :provider,
+    :input,
+    :output,
+    :input_tokens,
+    :output_tokens,
+    :cache_read_tokens,
+    :cache_write_tokens,
+    :cost
+  ]
   @kinds [:llm, :tool, :agent, :chain, :retriever, :embedding, :other]
 
   require Logger
@@ -61,6 +71,8 @@ defmodule Cupel do
           output: term(),
           input_tokens: non_neg_integer() | nil,
           output_tokens: non_neg_integer() | nil,
+          cache_read_tokens: non_neg_integer() | nil,
+          cache_write_tokens: non_neg_integer() | nil,
           cost: Decimal.t() | nil,
           status: :ok | :error,
           error: String.t() | nil,
@@ -160,11 +172,38 @@ defmodule Cupel do
 
   @doc """
   Merges `fields` into the innermost span this process has open: `:model`, `:provider`,
-  `:input`, `:output`, `:input_tokens`, `:output_tokens` and `:cost` set those fields, any
-  other key goes into the span's attributes under its string name. Returns `:ok`, and does
+  `:input`, `:output`, `:input_tokens`, `:output_tokens`, `:cache_read_tokens`,
+  `:cache_write_tokens` and `:cost` set those fields, any other key but `:status` and
+  `:error` goes into the span's attributes under its string name. Returns `:ok`, and does
   nothing outside a span.
 
       Cupel.annotate(model: "claude-sonnet-4-5", input_tokens: 812, temperature: 0.2)
+
+  `:input_tokens` counts the input the provider bills at its full input price. Tokens read
+  from or written to a prompt cache go in `:cache_read_tokens` and `:cache_write_tokens`.
+  Anthropic reports the three apart. OpenAI's prompt token count includes the cached ones,
+  so subtract them first.
+
+  ## Marking a span failed
+
+  A span is an error when its function raises, throws or exits. A call that returns
+  `{:error, reason}` instead marks its span itself:
+
+      case MyApp.LLM.chat(messages) do
+        {:ok, reply} -> {:ok, reply}
+        {:error, reason} = error ->
+          Cupel.annotate(error: reason)
+          error
+      end
+
+  A non-nil `:error` sets the error text (a string as given, any other term inspected) and
+  the status `:error`. `status: :error` alone fails the span without a text, and
+  `status: :ok` clears an earlier failure, for a retry that succeeded; with both in one
+  call, `:error` wins. The redactors run over the text, but an inspected term can quote your
+  data and `DropKeys` does not touch error text: when the reason can carry any, annotate its
+  kind (`error: "rate_limited"`). A `:status` other than `:ok`, `:error` or nil goes into the
+  attributes. A function that raises is recorded with its exception, whatever was annotated
+  before.
   """
   @spec annotate(keyword() | map()) :: :ok
   def annotate(fields) when is_list(fields) or is_map(fields) do
@@ -185,10 +224,10 @@ defmodule Cupel do
   @doc """
   Records an LLM call that already finished, as one span of kind `:llm`, parented on the
   current span when there is one and a new trace otherwise. `fields` needs `:model`; it
-  may carry `:provider`, `:input`, `:output`, `:input_tokens`, `:output_tokens`, `:cost`,
-  `:duration_us` (default 0), `:started_at` (default now minus the duration), `:error`
-  (which makes the status `:error`), `:name` (default `"llm"`), `:scope`, `:instance`,
-  `:sink`; any other key goes into the attributes. `:scope` follows the rule of
+  may carry `:provider`, `:input`, `:output`, `:input_tokens`, `:output_tokens`,
+  `:cache_read_tokens`, `:cache_write_tokens` (see `annotate/1`), `:cost`, `:duration_us`
+  (default 0), `:started_at` (default now minus the duration), `:error` (which makes the
+  status `:error`), `:name` (default `"llm"`), `:scope`, `:instance`, `:sink`; any other key goes into the attributes. `:scope` follows the rule of
   `t:span_opts/0`: a value that rule refuses records nothing and emits
   `[:cupel, :internal_error]`. Returns `:ok`, or `{:error, {:missing, :model}}` without
   sending anything.
@@ -266,8 +305,7 @@ defmodule Cupel do
     {error, status} =
       case Map.get(fields, :error) do
         nil -> {nil, :ok}
-        text when is_binary(text) -> {text, :error}
-        other -> {inspect(other), :error}
+        reason -> {given_error(reason), :error}
       end
 
     known = @span_fields ++ [:duration_us, :started_at, :error, :name, :scope, :instance, :sink]
@@ -402,14 +440,17 @@ defmodule Cupel do
     duration_us =
       System.convert_time_unit(System.monotonic_time() - started, :native, :microsecond)
 
-    {status, error_text, error_attrs} =
+    # A raise, throw or exit is merged over whatever annotate/1 said about the outcome.
+    {failure, error_attrs} =
       case outcome do
         :ok ->
-          {:ok, nil, %{}}
+          {%{}, %{}}
 
         {:error, kind, reason, stacktrace} ->
-          {:error, ErrorText.banner(kind, reason, stacktrace, host_app(ctx.instance)),
-           %{"exception.stacktrace" => ErrorText.stacktrace(stacktrace)}}
+          {%{
+             status: :error,
+             error: ErrorText.banner(kind, reason, stacktrace, host_app(ctx.instance))
+           }, %{"exception.stacktrace" => ErrorText.stacktrace(stacktrace)}}
       end
 
     base = %{
@@ -425,9 +466,11 @@ defmodule Cupel do
       output: nil,
       input_tokens: nil,
       output_tokens: nil,
+      cache_read_tokens: nil,
+      cache_write_tokens: nil,
       cost: nil,
-      status: status,
-      error: error_text,
+      status: :ok,
+      error: nil,
       started_at: started_at,
       duration_us: max(duration_us, 0),
       attributes: opts |> Keyword.get(:attributes, %{}) |> string_keys()
@@ -436,6 +479,7 @@ defmodule Cupel do
     base
     |> Map.merge(Map.new(Keyword.take(opts, [:input, :model, :provider])))
     |> merge_fields(annotated)
+    |> Map.merge(failure)
     |> Map.update!(:attributes, &Map.merge(&1, error_attrs))
   end
 
@@ -489,8 +533,32 @@ defmodule Cupel do
     end
   end
 
-  # Known span fields replace the span's, every other key goes into its attributes.
+  # Known span fields replace the span's, every other key goes into its attributes. The
+  # outcome (:status, :error) is read from the whole call, so its keys' order never matters.
   defp merge_fields(span, fields) do
+    {outcome, fields} = fields |> Map.new() |> Map.split([:status, :error])
+
+    span
+    |> merge_outcome(outcome)
+    |> merge_known(fields)
+  end
+
+  defp merge_outcome(span, %{error: reason}) when not is_nil(reason),
+    do: Map.merge(span, %{status: :error, error: given_error(reason)})
+
+  defp merge_outcome(span, %{status: :error}), do: Map.put(span, :status, :error)
+  defp merge_outcome(span, %{status: :ok}), do: Map.merge(span, %{status: :ok, error: nil})
+
+  # Not an outcome (an HTTP status code): an attribute, as any other key.
+  defp merge_outcome(span, %{status: status}) when not is_nil(status),
+    do: merge_known(span, %{status: status})
+
+  defp merge_outcome(span, _outcome), do: span
+
+  defp given_error(text) when is_binary(text), do: text
+  defp given_error(reason), do: inspect(reason)
+
+  defp merge_known(span, fields) do
     Enum.reduce(fields, span, fn
       {:attributes, %{} = attrs}, acc ->
         Map.update(acc, :attributes, string_keys(attrs), &Map.merge(&1, string_keys(attrs)))

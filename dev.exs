@@ -67,6 +67,14 @@ defmodule Demo.MigrationV3 do
   def down, do: Cupel.Migration.down(version: 3)
 end
 
+# The fourth: the prompt-cache token columns (#17).
+defmodule Demo.MigrationV4 do
+  use Ecto.Migration
+
+  def up, do: Cupel.Migration.up(version: 4)
+  def down, do: Cupel.Migration.down(version: 4)
+end
+
 # The demo eval (US-1.14): dataset "support-tickets" in scope "acme", five examples, the
 # last designed to fail (its task returns an error). Run it with
 # CUPEL_DEMO_EVAL=Cupel.Dev.DemoEval mix dev, which runs the eval as mix cupel.eval does
@@ -347,6 +355,7 @@ defmodule Demo.Seed do
         },
         input_tokens: 1_210,
         output_tokens: 312,
+        cache_read_tokens: 4_096,
         cost: Decimal.new("0.008310"),
         started_at: at.(4),
         duration_us: 1_934_000
@@ -644,6 +653,7 @@ Task.async(fn ->
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_000, Demo.Migration, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_001, Demo.MigrationV2, log: false)
   Ecto.Migrator.up(Demo.Repo, 20_261_112_000_002, Demo.MigrationV3, log: false)
+  Ecto.Migrator.up(Demo.Repo, 20_261_223_000_000, Demo.MigrationV4, log: false)
   seed = System.get_env("CUPEL_DEMO_SEED", "week")
   Demo.Seed.run(seed)
   # CUPEL_DEMO_SEED=none seeds nothing, the eval dataset included, so a fresh database

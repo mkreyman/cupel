@@ -31,6 +31,11 @@ defmodule Cupel.Migration do
 
   Without them, version 3 still builds on an empty `cupel_spans` (a first install) and
   raises `ArgumentError` naming the two attributes when the table holds rows.
+
+  Version 4 adds the nullable columns `cache_read_tokens` and `cache_write_tokens` to
+  `cupel_spans`, which rewrites no row. Cupel writes and reads both columns, so apply it
+  before the release that needs it starts: until then no span is stored and the dashboard
+  reads as unavailable.
   """
 
   # The host generates one migration per Cupel version and calls these functions from its
@@ -51,8 +56,13 @@ defmodule Cupel.Migration do
 
   use Ecto.Migration
 
-  @current_version 3
-  @versions %{1 => Cupel.Migration.V1, 2 => Cupel.Migration.V2, 3 => Cupel.Migration.V3}
+  @current_version 4
+  @versions %{
+    1 => Cupel.Migration.V1,
+    2 => Cupel.Migration.V2,
+    3 => Cupel.Migration.V3,
+    4 => Cupel.Migration.V4
+  }
   @prefix_format "^[A-Za-z_][A-Za-z0-9_]{0,62}$"
 
   @doc "The newest migration version this release of Cupel ships."

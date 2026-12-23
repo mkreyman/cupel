@@ -259,6 +259,46 @@ defmodule Cupel.OpenTelemetry.ExporterTest do
   end
 
   # TC-1.7.4
+  # #17 item 1: both conventions count the cached tokens inside the input tokens.
+  test "cache token counts are taken out of the input tokens" do
+    keys = [:input_tokens, :cache_read_tokens, :cache_write_tokens, :attributes]
+
+    for attributes <- [
+          %{
+            "gen_ai.usage.input_tokens" => 1_200,
+            "gen_ai.usage.cache_read.input_tokens" => 900,
+            "gen_ai.usage.cache_write.input_tokens" => 100
+          },
+          %{
+            "gen_ai.usage.input_tokens" => 1_200,
+            "gen_ai.usage.cache_read.input_tokens" => 900,
+            "gen_ai.usage.cache_creation.input_tokens" => "100"
+          },
+          %{
+            "openinference.span.kind" => "LLM",
+            "llm.token_count.prompt" => 1_200,
+            "llm.token_count.prompt_details.cache_read" => 900,
+            "llm.token_count.prompt_details.cache_write" => 100
+          }
+        ] do
+      assert [attributes: attributes] |> record() |> export_one() |> Map.take(keys) == %{
+               input_tokens: 200,
+               cache_read_tokens: 900,
+               cache_write_tokens: 100,
+               attributes: %{}
+             }
+    end
+
+    # Fewer input tokens than cached ones: the count already leaves them out.
+    apart = %{
+      "gen_ai.usage.input_tokens" => 200,
+      "gen_ai.usage.cache_read.input_tokens" => 900
+    }
+
+    assert %{input_tokens: 200, cache_read_tokens: 900, cache_write_tokens: nil} =
+             [attributes: apart] |> record() |> export_one()
+  end
+
   test "GenAI and OpenInference attribute sets for one call map alike" do
     messages_in = ~s([{"role":"user","content":"hi"}])
     messages_out = ~s([{"role":"assistant","content":"hello"}])

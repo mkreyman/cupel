@@ -8,7 +8,7 @@ one model call with its model, tokens, cost and latency.
 
 | Question | Tool |
 |---|---|
-| Where do tokens and cost go? Which model or feature costs most? | `usage_summary` with `group_by` `model`, `name` or `scope` |
+| Where do tokens and cost go? Which model or feature costs most? | `usage_summary` with `group_by` `model`, `name`, `scope` or `attribute:<key>` (such as `attribute:gen_ai.operation.name`) |
 | Which calls failed, or were slow, in the last hour or day? | `search_traces` with `status: "error"` or `since` |
 | What happened inside one request? | `get_trace` with its `trace_id` |
 | What did the model receive and answer? | `get_trace` with `trace_id` and `span_id` (content only when the app allows it) |
@@ -24,7 +24,9 @@ examples, `get_trace` for one of them.
 - `name`: what the app called the step, such as `support-agent` or `chat gpt-4o`.
 - `scope`: the tenant or area the trace belongs to; set on the root, inherited by children.
 - `model`, `provider`, `input_tokens`, `output_tokens`, `cost` (USD, a decimal string; blank
-  when the app has no price for the model).
+  when the app has no price for the model or for its cached tokens).
+- `cache_read_tokens`, `cache_write_tokens`: prompt-cache tokens. `input_tokens` leaves them
+  out, so add the three for the size of a prompt. A trace's `total_tokens` counts them all.
 - `status` (`ok` or `error`) and `error`, the error text. The error text can quote the
   content, so tool results show it only when the app sets `mcp_include_content`.
 - `started_at` and the duration (`duration_ms` in tool results).

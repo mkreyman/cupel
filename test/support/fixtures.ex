@@ -37,6 +37,8 @@ defmodule Cupel.Fixtures do
       output: nil,
       input_tokens: nil,
       output_tokens: nil,
+      cache_read_tokens: nil,
+      cache_write_tokens: nil,
       cost: nil,
       status: :ok,
       error: nil,

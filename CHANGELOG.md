@@ -7,6 +7,19 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- `Cupel.annotate/1` takes `:error` and `:status`, so a client that returns
+  `{:error, reason}` can mark its span failed without raising; `status: :ok` clears an
+  earlier failure. An `:error` or `:status` of `:ok` or `:error` no longer lands in the
+  attributes (#14).
+- Prompt-cache tokens: the span fields `:cache_read_tokens` and `:cache_write_tokens`, the
+  optional `:cache_read` and `:cache_write` prices, and both counts in the dashboard, the MCP
+  tools and trace totals. A span with cached tokens and no price for them has a blank cost
+  and one warning. The OpenTelemetry exporter reads both counts and takes them out of
+  `input_tokens`, which used to include them. **Needs `Cupel.Migration.up(version: 4)`**
+  before this release starts: without its two columns no span is stored (#17).
+- The MCP tool `usage_summary` groups by `attribute:<key>` for the attributes that name a call
+  and that `HashContent` leaves readable, such as `gen_ai.operation.name` (#17).
+- README: how to record a failed call, usage from a stream, and prices (#17).
 - `{Cupel, repo: MyApp.Repo}` child spec and `Cupel.Config`, which validates every option at
   start and names the bad one (US-1.1).
 - `cupel_dashboard "/cupel", resolver: MyApp.CupelResolver` mounts the dashboard in the

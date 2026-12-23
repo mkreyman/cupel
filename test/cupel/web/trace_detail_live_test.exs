@@ -57,6 +57,7 @@ defmodule Cupel.Web.TraceDetailLiveTest do
             provider: "anthropic",
             input_tokens: 1200,
             output_tokens: 300,
+            cache_read_tokens: 45_000,
             cost: Decimal.new("0.0123"),
             input: [
               %{"role" => "system", "content" => "You are support"},
@@ -145,6 +146,9 @@ defmodule Cupel.Web.TraceDetailLiveTest do
     assert has_element?(view, "#span-provider", "anthropic")
     assert has_element?(view, "#span-input-tokens", "1,200")
     assert has_element?(view, "#span-output-tokens", "300")
+    # Shown only for a span that has them (#17).
+    assert has_element?(view, "#span-cache-read-tokens", "45,000")
+    refute has_element?(view, "#span-cache-write-tokens")
     assert has_element?(view, "#span-cost", "$0.0123")
     assert has_element?(view, "#span-duration", "1.5 ms")
     assert has_element?(view, "#span-status", "OK")

@@ -6,7 +6,7 @@ defmodule Cupel.SpanTest do
   alias Cupel.Span
 
   @insertable ~w(trace_id span_id parent_span_id scope kind name model provider input output
-                 input_tokens output_tokens cost status error started_at duration_us attributes)a
+                 input_tokens output_tokens cache_read_tokens cache_write_tokens cost status error started_at duration_us attributes)a
 
   # TC-1.2.4
   describe "to_row/1" do
@@ -78,6 +78,12 @@ defmodule Cupel.SpanTest do
     test "rejects token counts and durations that are not non-negative integers in range" do
       assert Span.to_row(span(%{input_tokens: -1})) == {:error, {:invalid, :input_tokens}}
       assert Span.to_row(span(%{output_tokens: 1.5})) == {:error, {:invalid, :output_tokens}}
+
+      assert Span.to_row(span(%{cache_read_tokens: -1})) ==
+               {:error, {:invalid, :cache_read_tokens}}
+
+      assert Span.to_row(span(%{cache_write_tokens: "9"})) ==
+               {:error, {:invalid, :cache_write_tokens}}
 
       assert Span.to_row(span(%{input_tokens: 2_147_483_648})) ==
                {:error, {:invalid, :input_tokens}}

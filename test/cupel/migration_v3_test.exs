@@ -179,10 +179,6 @@ defmodule Cupel.MigrationV3Test do
     assert {_, true} = indexes(prefix)[@roots]
   end
 
-  test "the current version is 3" do
-    assert Migration.current_version() == 3
-  end
-
   test "down(version: 3) drops the root indexes and records version 2", %{prefix: prefix} do
     assert :ok = migrate(UpV3, prefix)
     insert_span!(prefix)
